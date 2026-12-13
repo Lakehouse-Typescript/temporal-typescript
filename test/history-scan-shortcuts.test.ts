@@ -1,0 +1,188 @@
+/**
+ * History scans that workflow task processing runs on every operation and that now stop early or skip events:
+ * each must give the result of the full forward scan it replaced. Also covers the History read shared by the
+ * callbacks of one task-start transaction, and remembered event headers.
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { WorkflowKey, WorkflowRecord } from '../src/domain.js';
+import {
+  EventType,
+  historyEvent,
+  historyEventHeader,
+  rememberHistoryEventHeader,
+} from '../src/history/events.js';
+import { taskStartTransactionHistory } from '../src/history/workflows/task-start-history.js';
+import { WorkerRegistry, type WorkerRegistryHost } from '../src/history/workflows/workers.js';
+import { historyState, type WorkflowUpdateUsage } from '../src/history/workflows/workflow-service-support.js';
+import { WorkflowUpdates, type WorkflowUpdatesHost } from '../src/history/workflows/workflow-updates.js';
+import type { AsyncTaskStartTransactionContext } from '../src/persistence/store.js';
+import { temporal } from '../src/temporal-proto.js';
+
+const workflowTaskEventTypes = [
+  EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+  EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+  EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+  EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED,
+  EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT,
+  EventType.EVENT_TYPE_MARKER_RECORDED,
+  EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+];
+
+/** Events carrying only an ID and a type: enough for header scans. */
+function bareEvent(eventId: number, eventType: number): Uint8Array {
+  return historyEvent(eventId, eventType, 'markerRecordedEventAttributes', {}, 1_700_000_000_000);
+}
+
+/** The forward scan historyState used to run. */
+function historyStateForward(events: Uint8Array[]): 'none' | 'scheduled' | 'started' {
+  let state: 'none' | 'scheduled' | 'started' = 'none';
+  for (const data of events) {
+    const { eventType } = historyEventHeader(data);
+    if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED) state = 'scheduled';
+    else if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED) state = 'started';
+    else if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED ||
+      eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED ||
+      eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT) state = 'none';
+  }
+  return state;
+}
+
+test('historyState scanning backward agrees with the forward scan', () => {
+  let seed = 7;
+  const random = (bound: number): number => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+    return seed % bound;
+  };
+  assert.equal(historyState([]), 'none');
+  for (let sample = 0; sample < 500; sample++) {
+    const events = Array.from({ length: random(12) }, (_, index) =>
+      bareEvent(index + 1, workflowTaskEventTypes[random(workflowTaskEventTypes.length)]!));
+    assert.equal(historyState(events), historyStateForward(events));
+  }
+});
+
+test('session info comes from the last workflow task started, else from the inherited session', () => {
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const started = (attributes: Record<string, unknown>) =>
+    historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 'workflowExecutionStartedEventAttributes', {
+      workflowType: { name: 'session-workflow' }, taskQueue: { name: 'queue' }, ...attributes,
+    });
+  const taskStarted = (eventId: number, sessionInfo?: Record<string, unknown>) =>
+    historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED, 'workflowTaskStartedEventAttributes', {
+      scheduledEventId: eventId - 1, identity: 'worker', ...(sessionInfo ? { sessionInfo } : {}),
+    });
+  const scheduled = (eventId: number) => bareEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED);
+  const inherited = { workerQueue: 'inherited-queue', exclusiveWorker: true };
+  const session = { workerQueue: 'session-queue' };
+  const workerQueue = (history: Uint8Array[]): unknown => workers.workflowSessionInfoAtHistoryPoint(history)?.workerQueue;
+
+  assert.equal(workerQueue([]), undefined);
+  assert.equal(workerQueue([started({})]), undefined);
+  assert.equal(workerQueue([started({ inheritedSessionInfo: inherited }), scheduled(2)]), 'inherited-queue');
+  assert.equal(workers.workflowSessionInfoAtHistoryPoint([started({ inheritedSessionInfo: inherited })])?.exclusiveWorker, true);
+  // A started workflow task replaces the inherited session, even without session info of its own.
+  assert.equal(workerQueue([started({ inheritedSessionInfo: inherited }), scheduled(2), taskStarted(3)]), undefined);
+  assert.equal(workerQueue([started({ inheritedSessionInfo: inherited }), scheduled(2), taskStarted(3, session)]),
+    'session-queue');
+  // The last started task decides.
+  assert.equal(workerQueue([started({}), scheduled(2), taskStarted(3, session), scheduled(4), taskStarted(5)]), undefined);
+  assert.equal(workerQueue([started({}), scheduled(2), taskStarted(3), scheduled(4), taskStarted(5, session), scheduled(6)]),
+    'session-queue');
+  // Event 1 only counts when it is the workflow's started event.
+  assert.equal(workerQueue([bareEvent(1, EventType.EVENT_TYPE_MARKER_RECORDED)]), undefined);
+});
+
+test('Update usage counts only Update events, whatever else the History holds', () => {
+  const host = { workflowUpdates: new Map() } as unknown as WorkflowUpdatesHost;
+  const usage = (history: Uint8Array[]): WorkflowUpdateUsage =>
+    (new WorkflowUpdates(host) as unknown as {
+      workflowUpdateUsage(history: Uint8Array[], key: WorkflowKey): WorkflowUpdateUsage;
+    }).workflowUpdateUsage(history, { namespaceId: 'namespace', workflowId: 'workflow', runId: 'run' });
+  const { UpdateAdmittedEventOrigin } = temporal.api.enums.v1;
+  const updateEvents: Array<(eventId: number) => Uint8Array> = [
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+      'workflowExecutionUpdateAdmittedEventAttributes', { request: { meta: { updateId: 'u1' }, input: { name: 'go' } } }),
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+      'workflowExecutionUpdateAdmittedEventAttributes', { request: { meta: { updateId: 'u2' }, input: { name: 'go' } } }),
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+      'workflowExecutionUpdateAcceptedEventAttributes', { protocolInstanceId: 'u1' }),
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+      'workflowExecutionUpdateCompletedEventAttributes', { meta: { updateId: 'u1' }, outcome: { success: {} } }),
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED,
+      'workflowExecutionUpdateRejectedEventAttributes', { protocolInstanceId: 'u3', failure: { message: 'no' } }),
+    eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+      'workflowExecutionUpdateAdmittedEventAttributes', {
+        request: { meta: { updateId: 'u4' }, input: { name: 'go' } },
+        origin: UpdateAdmittedEventOrigin.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY,
+      }),
+  ];
+  const updatesOnly = updateEvents.map((event, index) => event(index + 1));
+  const interleaved: Uint8Array[] = [];
+  for (const event of updateEvents) {
+    for (const eventType of workflowTaskEventTypes) interleaved.push(bareEvent(interleaved.length + 1, eventType));
+    interleaved.push(event(interleaved.length + 1));
+  }
+  const expected = usage(updatesOnly);
+  assert.equal(expected.total, 3, 'u1 (completed), u2 and u4; the rejected u3 does not count');
+  assert.equal(expected.inFlight, 1, 'u2; the reapplied u4 is not in flight');
+  assert.ok(expected.payloadBytes > 0);
+  assert.deepEqual(usage(interleaved), expected);
+  // Without admissions only u1, completed, counts.
+  assert.deepEqual(usage(interleaved.filter(data =>
+    historyEventHeader(data).eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED)),
+  { total: 1, inFlight: 0, payloadBytes: 0 });
+});
+
+test('the callbacks of one task-start transaction share one History read of an unchanged record', async () => {
+  let reads = 0;
+  let failNext = false;
+  const transaction = {
+    async listHistory(): Promise<Uint8Array[]> {
+      reads++;
+      if (failNext) {
+        failNext = false;
+        throw new Error('read failed');
+      }
+      return [bareEvent(1, EventType.EVENT_TYPE_MARKER_RECORDED)];
+    },
+  } as unknown as AsyncTaskStartTransactionContext;
+  const record = { namespaceId: 'namespace', workflowId: 'workflow', runId: 'run', nextEventId: 2 } as WorkflowRecord;
+
+  const first = await taskStartTransactionHistory(transaction, record);
+  const second = await taskStartTransactionHistory(transaction, record);
+  assert.equal(reads, 1);
+  assert.notEqual(first, second, 'each caller gets its own array');
+  first.length = 0;
+  assert.equal((await taskStartTransactionHistory(transaction, record)).length, 1);
+  assert.equal(reads, 1);
+
+  // Another record object, a record whose next event ID moved, or another transaction reads again.
+  await taskStartTransactionHistory(transaction, { ...record });
+  assert.equal(reads, 2);
+  record.nextEventId = 3;
+  await taskStartTransactionHistory(transaction, record);
+  assert.equal(reads, 3);
+  const otherTransaction = { listHistory: transaction.listHistory } as unknown as AsyncTaskStartTransactionContext;
+  await taskStartTransactionHistory(otherTransaction, record);
+  assert.equal(reads, 4);
+
+  // A failed read is not shared: the next caller reads again.
+  const fresh = { ...record };
+  failNext = true;
+  await assert.rejects(taskStartTransactionHistory(transaction, fresh), /read failed/);
+  assert.equal((await taskStartTransactionHistory(transaction, fresh)).length, 1);
+  assert.equal(reads, 6);
+});
+
+test('a remembered header is returned for its event bytes without parsing', () => {
+  const event = bareEvent(4, EventType.EVENT_TYPE_TIMER_FIRED);
+  const parsed = historyEventHeader(event);
+  assert.deepEqual({ ...parsed }, { eventId: 4, eventType: EventType.EVENT_TYPE_TIMER_FIRED });
+  rememberHistoryEventHeader(event, parsed);
+  const remembered = historyEventHeader(event);
+  assert.deepEqual({ ...remembered }, { ...parsed });
+  assert.ok(Object.isFrozen(remembered), 'a shared header cannot be changed by a caller');
+  // Other arrays, even with the same bytes, are parsed.
+  assert.notEqual(historyEventHeader(event.slice()), remembered);
+});

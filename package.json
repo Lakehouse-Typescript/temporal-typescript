@@ -1,0 +1,73 @@
+{
+  "name": "temporal-typescript",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A TypeScript implementation of the Temporal service",
+  "license": "Apache-2.0",
+  "keywords": ["temporal", "workflow", "durable-execution", "server"],
+  "bin": {
+    "temporal-typescript": "./bin/temporal-typescript.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "src/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint src test bench",
+    "bench": "node --import tsx bench/workflow-throughput.ts",
+    "bench:store": "node --import tsx bench/store-append-scaling.ts",
+    "bench:signals": "node --import tsx bench/signal-scaling.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck:tests": "tsc --noEmit -p tsconfig.test.json",
+    "check": "npm run lint && npm run typecheck && npm run typecheck:tests && npm test",
+    "test": "tsx --test test/*.test.ts",
+    "test:coverage": "node --import tsx --test --experimental-test-coverage --test-coverage-include='src/**/*.ts' --test-coverage-lines=66 test/*.test.ts",
+    "test:databases": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts 'test/{sql,mysql,postgres}-*.test.ts' 'test/*-contract*.test.ts' test/versioning-search-attribute-folds.test.ts test/history-read-cache.test.ts test/matching-task-outbox-deletes.test.ts test/outbox-pending-indexes.test.ts",
+    "start": "node dist/server.js",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@temporalio/proto": "^1.28.0",
+    "better-sqlite3": "^13.2.0",
+    "farmhashjs": "1.0.1",
+    "jose": "^6.3.0",
+    "mysql2": "^3.26.1",
+    "pg": "^8.23.1",
+    "semver": "^7.8.6",
+    "yaml": "^2.9.1"
+  },
+  "optionalDependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "^3.1186.0",
+    "@aws-sdk/client-bedrock-agentcore-control": "^3.1186.0",
+    "@aws-sdk/client-ecs": "^3.1186.0",
+    "@aws-sdk/client-lambda": "^3.1185.0",
+    "@aws-sdk/client-s3": "^3.1185.0",
+    "@aws-sdk/client-sts": "^3.1186.0",
+    "@aws-sdk/credential-providers": "^3.1185.0",
+    "@google-cloud/run": "^4.4.0",
+    "@google-cloud/storage": "^9.0.0",
+    "@smithy/node-http-handler": "^4.14.2",
+    "cassandra-driver": "^4.10.0",
+    "google-auth-library": "^11.4.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.10.1",
+    "@types/pg": "^8.23.1",
+    "eslint": "^10.17.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

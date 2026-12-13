@@ -1,0 +1,77 @@
+/**
+ * Settings that can change while the server runs: the dynamic config file and the Nexus retry policy and
+ * circuit breaker files, plus the limiters built on them.
+ */
+import { BusinessIdReuseLimiter } from '../history/business-id-reuse-limiter.js';
+import {
+  NexusCircuitBreakerSettingsProvider,
+  NexusDestinationCircuitBreaker,
+  nexusCircuitBreakerSettingsFromEnvironment,
+} from '../history/nexus-circuit-breaker.js';
+import { NexusRetryPolicyProvider, nexusRetryPolicyFromEnvironment } from '../history/nexus-retry-policy.js';
+import { WorkflowTaskCompletionPaginationConfigProvider } from '../history/workflow-task-completion-pagination.js';
+import type { NativeAsyncEventStore } from '../persistence/store.js';
+import { FrontendRateLimiter } from '../transport/frontend-rate-limiter.js';
+import type { PrometheusRpcMetrics } from '../transport/metrics.js';
+import type { ServerConfig } from './config.js';
+
+export interface DynamicConfig {
+  /** Per-namespace dynamic config (TEMPORAL_DYNAMIC_CONFIG_FILE_PATH); not watched until startDynamicSettings. */
+  provider: WorkflowTaskCompletionPaginationConfigProvider;
+  businessIdReuseLimiter: BusinessIdReuseLimiter;
+  frontendRateLimiter: FrontendRateLimiter;
+}
+
+/**
+ * Builds the dynamic config provider and the limiters that read it. The frontend rate limiter divides its global
+ * limits by the live frontend host count, which is only known once frontend membership starts.
+ */
+export function createDynamicConfig(frontendHostCount: () => number): DynamicConfig {
+  const provider = new WorkflowTaskCompletionPaginationConfigProvider();
+  const businessIdReuseLimiter = new BusinessIdReuseLimiter(provider);
+  const frontendRateLimiter = new FrontendRateLimiter(provider, frontendHostCount);
+  return { provider, businessIdReuseLimiter, frontendRateLimiter };
+}
+
+export interface NexusSettings {
+  nexusRetryPolicyProvider: NexusRetryPolicyProvider | undefined;
+  nexusCircuitBreakerSettingsProvider: NexusCircuitBreakerSettingsProvider | undefined;
+  nexusCircuitBreaker: NexusDestinationCircuitBreaker | undefined;
+}
+
+/**
+ * Starts the settings file watchers. The Nexus providers exist only on roles with a History store; the dynamic
+ * config file is watched on every role.
+ */
+export function startDynamicSettings(
+  config: ServerConfig,
+  dynamicConfig: DynamicConfig,
+  asyncStore: NativeAsyncEventStore | undefined,
+  prometheusMetrics: PrometheusRpcMetrics,
+): NexusSettings {
+  const nexusRetryPolicyProvider = asyncStore
+    ? new NexusRetryPolicyProvider(nexusRetryPolicyFromEnvironment())
+    : undefined;
+  const nexusRetryPolicyFile = config.nexus.retryPolicyFile;
+  if (nexusRetryPolicyProvider && nexusRetryPolicyFile) nexusRetryPolicyProvider.watch(nexusRetryPolicyFile);
+  const nexusCircuitBreakerSettingsProvider = asyncStore
+    ? new NexusCircuitBreakerSettingsProvider(nexusCircuitBreakerSettingsFromEnvironment())
+    : undefined;
+  const dynamicConfigFilePath = config.dynamicConfigFilePath;
+  if (dynamicConfigFilePath) {
+    dynamicConfig.provider.watch(dynamicConfigFilePath);
+  }
+  dynamicConfig.businessIdReuseLimiter.initializeCacheSettings();
+  const nexusCircuitBreakerSettingsFile = config.nexus.circuitBreakerSettingsFile;
+  if (nexusCircuitBreakerSettingsProvider && nexusCircuitBreakerSettingsFile) {
+    nexusCircuitBreakerSettingsProvider.watch(nexusCircuitBreakerSettingsFile);
+  }
+  const nexusCircuitBreaker = nexusCircuitBreakerSettingsProvider
+    ? new NexusDestinationCircuitBreaker(
+      nexusCircuitBreakerSettingsProvider,
+      () => prometheusMetrics.recordOutboundCircuitBreakerBlocked(),
+      () => prometheusMetrics.recordOutboundCircuitBreakerUntracked(),
+    )
+    : undefined;
+  return { nexusRetryPolicyProvider, nexusCircuitBreakerSettingsProvider, nexusCircuitBreaker };
+}

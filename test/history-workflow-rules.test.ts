@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { status } from '@grpc/grpc-js';
+import type { google, temporal as Temporal } from '@temporalio/proto';
+import type { NamespaceRecord, WorkflowRuleRecord } from '../src/domain.js';
+import { decodeMessage, encodeMessage } from '../src/history/workflow-service-helpers.js';
+import { temporal } from '../src/temporal-proto.js';
+import {
+  compileActivityPredicate,
+  WorkflowRuleService,
+  type WorkflowRuleServiceDependencies,
+  type WorkflowRuleStore,
+} from '../src/history/workflow-rules/workflow-rule-service.js';
+import type { RpcError } from '../src/transport/grpc.js';
+
+const namespace = {
+  id: 'namespace-id',
+  name: 'default',
+  state: 1,
+  isGlobalNamespace: false,
+  replicationConfig: { activeClusterName: 'active', clusters: ['active'] },
+  customSearchAttributeAliases: {},
+} as unknown as NamespaceRecord;
+
+const seconds = (milliseconds: number) => ({ seconds: Math.floor(milliseconds / 1000), nanos: 0 });
+
+function ruleSpec(id: string, expiresAt?: number): Temporal.api.rules.v1.IWorkflowRuleSpec {
+  return {
+    id,
+    activityStart: { predicate: "ActivityType = 'charge' AND Attempts >= 3" },
+    actions: [{ activityPause: {} }],
+    // An in-process int64 is a plain number; the generated type says Long, which protobufjs encodes the same way.
+    ...(expiresAt === undefined ? {} : { expirationTime: seconds(expiresAt) as unknown as google.protobuf.ITimestamp }),
+  };
+}
+
+/** An in-memory rule table with the store's conditional-delete semantics. */
+function fakeStore() {
+  const rules = new Map<string, WorkflowRuleRecord>();
+  const deletes: string[] = [];
+  const store: Partial<WorkflowRuleStore> = {
+    async listNamespaces() {
+      return [namespace];
+    },
+    async createWorkflowRule(rule, maxRules) {
+      if (rules.size >= maxRules) return 'max-rules';
+      if (rules.has(rule.ruleId)) return 'already-exists';
+      rules.set(rule.ruleId, rule);
+      return 'created';
+    },
+    async getWorkflowRule(_namespaceId, ruleId) {
+      return rules.get(ruleId);
+    },
+    async getWorkflowRuleByRequest(_namespaceId, requestId) {
+      return [...rules.values()].find(rule => requestId && rule.createRequestId === requestId);
+    },
+    async deleteWorkflowRule(_namespaceId, ruleId, expectedRuleData?: Uint8Array) {
+      const current = rules.get(ruleId);
+      if (!current || (expectedRuleData && !Buffer.from(current.ruleData).equals(Buffer.from(expectedRuleData)))) {
+        return false;
+      }
+      deletes.push(ruleId);
+      return rules.delete(ruleId);
+    },
+    async listWorkflowRules(_namespaceId, limit, offset) {
+      return [...rules.values()].slice(offset, offset + limit);
+    },
+    async listDueWorkflowRules(now, _limit, namespaceIds) {
+      return [...rules.values()].filter(rule => namespaceIds?.includes(rule.namespaceId) &&
+        (rule.expirationTime ?? 0) > 0 && (rule.expirationTime ?? 0) <= now);
+    },
+  };
+  return { store: store as WorkflowRuleStore, rules, deletes };
+}
+
+function ruleService(store: WorkflowRuleStore, rulesApiEnabled = true, maxRules = 10) {
+  const notUsed = () => {
+    throw new Error('not expected');
+  };
+  const deps: WorkflowRuleServiceDependencies = {
+    store,
+    config: {
+      workflowRulesApisEnabledForNamespace: () => rulesApiEnabled,
+      maxWorkflowRulesPerNamespace: () => maxRules,
+    },
+    clusterName: 'active',
+    clusterRuntimeInfo: { persistenceStore: 'sqlite' },
+    async getNamespaceAsync() {
+      return namespace;
+    },
+    resolveExecutionAsync: notUsed,
+    parseVisibilityQueryWithAttributes: notUsed,
+    pendingActivitiesAsync: notUsed,
+    activityOptionsForAsync: notUsed,
+    activityRetryDelay: notUsed,
+    activityCancelRequested: notUsed,
+    activityAttemptIsRunning: notUsed,
+    activityRuleStartedTime: notUsed,
+  };
+  return new WorkflowRuleService(deps);
+}
+
+test('activity predicates compile to matchers and malformed predicates are rejected', () => {
+  const matches = compileActivityPredicate("ActivityType = 'charge' AND Attempts >= 3");
+  assert.equal(matches({ activitytype: 'charge', attempts: 3 }), true);
+  assert.equal(matches({ activitytype: 'charge', attempts: 2 }), false);
+  assert.equal(matches({ activitytype: 'refund', attempts: 5 }), false);
+  assert.throws(() => compileActivityPredicate('Bogus = 1'),
+    (error: RpcError) => error.code === status.INVALID_ARGUMENT && /Unsupported activity predicate field/.test(error.message));
+});
+
+test('rule creation is gated, validated, idempotent per request ID and bounded per namespace', async () => {
+  const { store, rules } = fakeStore();
+  const service = ruleService(store, true, 1);
+  const create = (id: string, requestId: string) => service.withWorkflowRulesApiEnabled(
+    { namespace: 'default' }, 'CreateWorkflowRule',
+    () => service.createWorkflowRule({ namespace: 'default', spec: ruleSpec(id), requestId, identity: 'operator' }),
+  ) as Promise<{ rule: { spec: { id: string } } }>;
+
+  const created = await create('pause-charges', 'request-1');
+  assert.equal(created.rule.spec.id, 'pause-charges');
+  assert.equal((await create('pause-charges', 'request-1')).rule.spec.id, 'pause-charges');
+  assert.equal(rules.size, 1);
+  await assert.rejects(create('second-rule', 'request-2'),
+    (error: RpcError) => error.code === status.INVALID_ARGUMENT && error.message === 'Workflow Rule limit exceeded. Max: 1');
+  await assert.rejects(service.createWorkflowRule({ namespace: 'default', spec: { ...ruleSpec('x'), actions: [] } }),
+    /spec.actions must contain at least one action/);
+
+  const disabled = ruleService(store, false);
+  await assert.rejects(
+    disabled.withWorkflowRulesApiEnabled({ namespace: 'default' }, 'CreateWorkflowRule', async () => assert.fail()),
+    (error: RpcError) => error.code === status.UNIMPLEMENTED,
+  );
+});
+
+test('expired rules read as absent and are removed by the expiration processor', async () => {
+  const { store, rules, deletes } = fakeStore();
+  const service = ruleService(store);
+  const expiresAt = Date.now() + 60_000;
+  await service.createWorkflowRule({ namespace: 'default', spec: ruleSpec('short-lived', expiresAt), requestId: 'r' });
+  assert.equal(rules.get('short-lived')?.expirationTime, Math.floor(expiresAt / 1000) * 1000);
+
+  const described = await service.describeWorkflowRule({ namespace: 'default', ruleId: 'short-lived' }) as Record<string, any>;
+  assert.equal(described.rule.spec.id, 'short-lived');
+
+  // Expire it in place; the processor deletes it and reads no longer return it.
+  const stored = rules.get('short-lived')!;
+  const rule = decodeMessage<Record<string, any>>(temporal.api.rules.v1.WorkflowRule, stored.ruleData);
+  rule.spec.expirationTime = seconds(Date.now() - 1_000);
+  rules.set('short-lived', {
+    ...stored,
+    ruleData: encodeMessage(temporal.api.rules.v1.WorkflowRule, rule),
+    expirationTime: Date.now() - 1_000,
+  });
+
+  assert.equal(await service.processDueWorkflowRuleExpirations(), 1);
+  assert.deepEqual(deletes, ['short-lived']);
+  await assert.rejects(service.describeWorkflowRule({ namespace: 'default', ruleId: 'short-lived' }),
+    (error: RpcError) => error.code === status.NOT_FOUND);
+  assert.deepEqual((await service.listWorkflowRules({ namespace: 'default' }) as { rules: unknown[] }).rules, []);
+});

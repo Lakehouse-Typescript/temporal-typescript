@@ -1,0 +1,562 @@
+import type { temporal as Temporal } from '@temporalio/proto';
+import { temporal } from '../../temporal-proto.js';
+import { nexusMaxResponseBytes, nexusRequestTimeoutMs } from '../../config/runtime-settings.js';
+import type { LeasedTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
+import { decodeHistoryEvent, durationMilliseconds, eventAttributes, EventType, historyEventId } from '../events.js';
+import { exactHostAllowList } from '../../transport/ssrf-guard.js';
+import { callbackAddressPatternMatchesUrl } from '../workflow-task-completion-pagination.js';
+import { historyEventType, timestampMilliseconds } from '../workflow-service-helpers.js';
+import {
+  internalNexusHttpCallbackHeadersField,
+  internalNexusHttpCallbackUrlField,
+  NEXUS_FAILURE_MAX_DEPTH,
+  type NexusFailure,
+  type NexusOperationScheduledAttributes,
+  nexusOperationStarted,
+} from './nexus-history.js';
+
+/**
+ * Pure helpers for the Nexus HTTP protocol as the History service speaks it, in both directions:
+ * the `NexusHttpResponse` shape returned to inbound HTTP callers, handler-error and operation-error
+ * response bodies, `Request-Timeout` / `Operation-Timeout` parsing, `Nexus-Link` header encoding and
+ * decoding, mapping HTTP statuses to handler error types (and back), converting Nexus failure JSON to
+ * Temporal failures for outbound requests to external endpoints, bounded response-body reading, and
+ * the `nx1.` operation tokens handed to inbound callers of worker endpoints.
+ *
+ * Invariants:
+ * - Response bodies from external endpoints and callbacks are read with a byte cap
+ *   (TEMPORAL_NEXUS_MAX_RESPONSE_BYTES); exceeding it raises a RangeError, which callers treat as a
+ *   non-retryable, non-circuit-breaking outcome.
+ * - Request timeouts are capped at 5 minutes, whether parsed from a header or derived from the
+ *   operation's schedule-to-start / schedule-to-close deadlines.
+ * - Internal callback header fields stored on the scheduled event are never forwarded to workers.
+ * - External endpoints may be reached at a non-public address only when a
+ *   TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES rule names the host exactly
+ *   (`nexusExternalExactHosts`); wildcard rules are refused when the variable is parsed.
+ */
+
+export interface NexusHttpResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+}
+
+/**
+ * A Nexus failure as JSON: the body of a Nexus error response, a failure callback, or one this server sends. Every
+ * field is as the sender wrote it, so each is read defensively.
+ */
+export interface NexusFailureJson {
+  message?: unknown;
+  stackTrace?: unknown;
+  metadata?: { type?: unknown } | null;
+  details?: { type?: unknown; retryableOverride?: unknown; state?: unknown } | null;
+  cause?: unknown;
+}
+
+/** Parses TEMPORAL_NEXUS_CALLBACK_ALLOWED_ORIGINS: the origins inbound endpoint requests may name as callbacks. */
+export function nexusCallbackAllowedOriginsFromEnvironment(): ReadonlySet<string> {
+  const values = (process.env.TEMPORAL_NEXUS_CALLBACK_ALLOWED_ORIGINS ?? '')
+    .split(',').map(value => value.trim()).filter(Boolean);
+  const origins = new Set<string>();
+  for (const value of values) {
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch (error) {
+      throw new Error(`TEMPORAL_NEXUS_CALLBACK_ALLOWED_ORIGINS contains an invalid origin: ${value}`, { cause: error });
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+      parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      throw new Error(`TEMPORAL_NEXUS_CALLBACK_ALLOWED_ORIGINS entries must be HTTP(S) origins: ${value}`);
+    }
+    origins.add(parsed.origin);
+  }
+  return origins;
+}
+
+export const nexusExternalAllowedAddressesVariable = 'TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES';
+
+/**
+ * Parses TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES: the hosts Nexus external endpoints may reach even though
+ * they resolve to private, loopback, link-local or other non-public addresses. Entries use the callback allow-list
+ * syntax (`10.0.0.5:8443`, `nexus.internal:*`, `[fd00::1]:443`); a scheme or path is ignored. Public destinations
+ * need no entry, so a rule whose host part has a wildcard could never take effect and is rejected.
+ */
+export function nexusExternalAllowedAddressesFromEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const patterns: string[] = [];
+  for (const rawPattern of (env[nexusExternalAllowedAddressesVariable] ?? '').split(',')) {
+    const pattern = rawPattern.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0] ?? '';
+    if (!pattern) continue;
+    if (exactHostAllowList([pattern]).size === 0) {
+      throw new Error(`${nexusExternalAllowedAddressesVariable} entry ${JSON.stringify(rawPattern.trim())} does not name ` +
+        'a host exactly; wildcard rules never permit non-public addresses, so list each host');
+    }
+    patterns.push(pattern);
+  }
+  return patterns;
+}
+
+/**
+ * The hosts, from `patterns` that match the URL's host and port, that the request may reach at a non-public address.
+ * A pattern without a port matches the scheme's default port, and `host:*` matches any port, as for callbacks.
+ */
+export function nexusExternalExactHosts(patterns: readonly string[], url: URL): Set<string> {
+  return exactHostAllowList(patterns.filter(pattern => callbackAddressPatternMatchesUrl(pattern, url)));
+}
+
+export function nexusExternalRequestTimeout(
+  task: LeasedTask,
+  scheduled: Pick<NexusOperationScheduledAttributes, 'scheduleToStartTimeout' | 'scheduleToCloseTimeout'>,
+  history: Uint8Array[],
+): number {
+  const values = [nexusRequestTimeoutMs()];
+  const scheduledEvent = history.find(data => historyEventId(data) === task.scheduledEventId);
+  if (scheduledEvent) {
+    const scheduledAt = timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime);
+    const scheduleToStart = durationMilliseconds(scheduled.scheduleToStartTimeout);
+    const scheduleToClose = durationMilliseconds(scheduled.scheduleToCloseTimeout);
+    if (scheduleToStart > 0) values.push(Math.max(1, scheduledAt + scheduleToStart - Date.now()));
+    if (scheduleToClose > 0) values.push(Math.max(1, scheduledAt + scheduleToClose - Date.now()));
+  }
+  return Math.max(1, Math.min(300_000, ...values));
+}
+
+export function nexusExternalTaskLeaseMs(): number {
+  return Math.max(30_000, nexusRequestTimeoutMs() + 5_000);
+}
+
+export async function readNexusHttpResponseBody(response: Response): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array();
+  const maxBytes = nexusMaxResponseBytes();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new RangeError(`Nexus HTTP response exceeds ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
+export function nexusHttpPayload(data: Uint8Array, contentType: string): Temporal.api.common.v1.IPayload {
+  const encoding = contentType.toLowerCase().includes('json') ? 'json/plain' : 'binary/plain';
+  return {
+    metadata: {
+      encoding: Buffer.from(encoding),
+      ...(contentType ? { 'content-type': Buffer.from(contentType) } : {}),
+    },
+    data,
+  };
+}
+
+export function nexusExternalFailureFromJson(value: NexusFailureJson): NexusFailure {
+  const root = nexusExternalFailureNodeFromJson(value);
+  let target = root;
+  let current = value;
+  for (let depth = 1; depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
+    const cause = current.cause;
+    if (!cause || typeof cause !== 'object') break;
+    const next = nexusExternalFailureNodeFromJson(cause as NexusFailureJson);
+    target.cause = next;
+    target = next;
+    current = cause as NexusFailureJson;
+  }
+  return root;
+}
+
+function nexusExternalFailureNodeFromJson(value: NexusFailureJson): NexusFailure {
+  const metadata = value.metadata;
+  const details = value.details;
+  const handlerType = String(details?.type ?? '');
+  const isHandler = String(metadata?.type ?? '').toLowerCase() === 'nexus.handlererror' && handlerType;
+  const payloadDetails = !isHandler && value.details !== undefined ? {
+    payloads: [{ metadata: { encoding: Buffer.from('json/plain') }, data: Buffer.from(JSON.stringify(value.details)) }],
+  } : undefined;
+  const retryOverride = typeof details?.retryableOverride === 'boolean' ? details.retryableOverride : undefined;
+  const retryBehavior = retryOverride === undefined ? undefined : retryOverride
+    ? temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
+    : temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE;
+  return {
+    message: String(value.message ?? ''),
+    ...(value.stackTrace ? { stackTrace: String(value.stackTrace) } : {}),
+    ...(isHandler ? {
+      nexusHandlerFailureInfo: {
+        type: handlerType,
+        ...(retryBehavior !== undefined ? { retryBehavior } : {}),
+      },
+    } : {
+      applicationFailureInfo: {
+        type: String(metadata?.type ?? 'NexusOperationError'),
+        nonRetryable: Boolean(retryOverride === false),
+        ...(payloadDetails ? { details: payloadDetails } : {}),
+      },
+    }),
+  };
+}
+
+export function nexusExternalHandlerFailure(
+  httpStatus: number,
+  value?: NexusFailureJson,
+  retryableOverride?: boolean,
+  fallbackMessage = '',
+): NexusFailure {
+  const details = value?.details;
+  const type = String(details?.type ?? nexusHandlerTypeForStatus(httpStatus));
+  const override = typeof details?.retryableOverride === 'boolean' ? details.retryableOverride : retryableOverride;
+  const retryBehavior = override === undefined ? undefined : override
+    ? temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
+    : temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE;
+  const parsedFailure = nexusExternalFailureFromJson(value ?? { message: fallbackMessage || `Nexus endpoint returned HTTP ${httpStatus}` });
+  const failure: NexusFailure = { ...parsedFailure };
+  delete failure.applicationFailureInfo;
+  return {
+    ...failure,
+    nexusHandlerFailureInfo: { type, ...(retryBehavior !== undefined ? { retryBehavior } : {}) },
+  };
+}
+
+function nexusHandlerTypeForStatus(httpStatus: number): string {
+  switch (httpStatus) {
+    case 400: return 'BAD_REQUEST';
+    case 401: return 'UNAUTHENTICATED';
+    case 403: return 'UNAUTHORIZED';
+    case 404: return 'NOT_FOUND';
+    case 408: return 'REQUEST_TIMEOUT';
+    case 409: return 'CONFLICT';
+    case 429: return 'RESOURCE_EXHAUSTED';
+    case 500: return 'INTERNAL';
+    case 501: return 'NOT_IMPLEMENTED';
+    case 503: return 'UNAVAILABLE';
+    case 520: return 'UPSTREAM_TIMEOUT';
+    default: return httpStatus >= 500 ? 'INTERNAL' : 'BAD_REQUEST';
+  }
+}
+
+export function nexusHttpRetryableOverride(response: Response): boolean | undefined {
+  const value = response.headers.get('Nexus-Request-Retryable')?.trim().toLowerCase();
+  return value === 'true' ? true : value === 'false' ? false : undefined;
+}
+
+export function nexusCallbackUrl(namespace: string): string {
+  const callbackBase = process.env.TEMPORAL_NEXUS_CALLBACK_URL ??
+    `http://127.0.0.1:${process.env.TEMPORAL_HTTP_PORT ?? '7243'}`;
+  return new URL(`/namespaces/${encodeURIComponent(namespace)}/nexus/callback`, callbackBase).toString();
+}
+
+export function nexusHttpResponseFromDirectDispatch(
+  response: Temporal.api.nexus.v1.IResponse | null | undefined,
+  failure?: NexusFailure,
+): NexusHttpResponse {
+  if (failure) return nexusHttpResponseFromDirectFailure(failure);
+  if (response?.cancelOperation) return { statusCode: 202, headers: {}, body: new Uint8Array() };
+
+  const start = response?.startOperation;
+  if (start?.syncSuccess) {
+    const syncSuccess = start.syncSuccess;
+    const payload = syncSuccess.payload;
+    const metadata = payload?.metadata;
+    const rawContentType = metadata?.['content-type'];
+    const contentType = rawContentType instanceof Uint8Array
+      ? Buffer.from(rawContentType).toString('utf8') : String(rawContentType ?? '');
+    const linkHeader = nexusHttpLinkHeader(syncSuccess.links);
+    return {
+      statusCode: 200,
+      headers: {
+        'nexus-operation-state': 'succeeded',
+        ...(contentType ? { 'content-type': contentType } : {}),
+        ...(linkHeader ? { 'nexus-link': linkHeader } : {}),
+      },
+      body: payload?.data instanceof Uint8Array ? payload.data : new Uint8Array(),
+    };
+  }
+  if (start?.asyncSuccess) {
+    const asyncSuccess = start.asyncSuccess;
+    const token = String(asyncSuccess.operationToken ?? asyncSuccess.operationId ?? '');
+    if (!token) return nexusHttpError(500, 'INTERNAL', 'Nexus worker returned an empty operation token');
+    const linkHeader = nexusHttpLinkHeader(asyncSuccess.links);
+    return {
+      statusCode: 201,
+      headers: {
+        'content-type': 'application/json',
+        'nexus-operation-state': 'running',
+        ...(linkHeader ? { 'nexus-link': linkHeader } : {}),
+      },
+      body: Buffer.from(JSON.stringify({ token, state: 'running' })),
+    };
+  }
+  const operationError = start?.operationError;
+  if (operationError) {
+    const operationFailure = operationError.failure;
+    const state = String(operationError.operationState ?? 'failed').toLowerCase();
+    const cause = operationFailure?.cause;
+    return {
+      statusCode: 424,
+      headers: { 'content-type': 'application/json', 'nexus-operation-state': state },
+      body: Buffer.from(JSON.stringify({
+        metadata: { type: 'nexus.OperationError' },
+        message: String(operationFailure?.message ?? `Nexus operation ${state}`),
+        ...(operationFailure?.stackTrace ? { stackTrace: operationFailure.stackTrace } : {}),
+        ...(cause ? { cause: nexusHttpFailureToJson(cause) } : {}),
+        details: { state },
+      })),
+    };
+  }
+  const startFailure = start?.failure;
+  if (startFailure) return nexusHttpResponseFromDirectFailure(startFailure);
+  return nexusHttpError(500, 'INTERNAL', 'Nexus worker returned an empty response');
+}
+
+export function nexusHttpLinksFromHeader(value: string | undefined): Temporal.api.nexus.v1.ILink[] {
+  if (!value) return [];
+  const entries: string[] = [];
+  let current = '';
+  let inUri = false;
+  let inQuote = false;
+  let escaped = false;
+  for (const character of value) {
+    if (escaped) {
+      current += character;
+      escaped = false;
+      continue;
+    }
+    if (character === '\\' && inQuote) {
+      current += character;
+      escaped = true;
+      continue;
+    }
+    if (character === '"' && !inUri) inQuote = !inQuote;
+    else if (character === '<' && !inQuote) inUri = true;
+    else if (character === '>' && !inQuote) inUri = false;
+    if (character === ',' && !inUri && !inQuote) {
+      if (current.trim()) entries.push(current.trim());
+      current = '';
+    } else {
+      current += character;
+    }
+  }
+  if (inUri || inQuote || escaped) throw new Error('Nexus-Link header is malformed');
+  if (current.trim()) entries.push(current.trim());
+
+  return entries.map(entry => {
+    const match = /^<([^<>]+)>(.*)$/.exec(entry);
+    if (!match) throw new Error('Nexus-Link header must use <url>; type="..." syntax');
+    const typeMatch = /(?:^|;)\s*type\s*=\s*(?:"((?:\\.|[^"])*)"|([^;\s,]+))/i.exec(match[2] ?? '');
+    const type = (typeMatch?.[1] ?? typeMatch?.[2] ?? '').replace(/\\(.)/g, '$1');
+    if (!type) throw new Error('Each Nexus-Link must include a type parameter');
+    return { url: match[1]!, type };
+  });
+}
+
+export function nexusHttpLinkHeader(value: readonly Temporal.api.nexus.v1.ILink[] | null | undefined): string | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const entries = value.flatMap((link: Temporal.api.nexus.v1.ILink | undefined) => {
+    const url = String(link?.url ?? '');
+    const type = String(link?.type ?? '');
+    if (!url || !type || /[<>\r\n]/.test(url) || /[\r\n]/.test(type)) return [];
+    const escapedType = type.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return [`<${url}>; type="${escapedType}"`];
+  });
+  return entries.length ? entries.join(', ') : undefined;
+}
+
+function nexusHttpResponseFromDirectFailure(failure: NexusFailure): NexusHttpResponse {
+  const handlerFailure = nexusHttpFindHandlerFailure(failure);
+  if (!handlerFailure) {
+    return nexusHttpError(500, 'INTERNAL', String(failure.message ?? 'Nexus worker failed'));
+  }
+  const retryBehavior = Number(handlerFailure.retryBehavior ?? 0);
+  const retryable = retryBehavior === 1 ? true : retryBehavior === 2 ? false : undefined;
+  return nexusHttpError(
+    nexusHttpStatusForHandlerType(String(handlerFailure.type ?? 'INTERNAL')),
+    String(handlerFailure.type ?? 'INTERNAL'),
+    String(failure.message ?? 'Nexus worker failed'),
+    retryable,
+  );
+}
+
+export function nexusHttpDuration(value: string | undefined, fallbackMs: number): number {
+  if (!value) return fallbackMs;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m)\s*$/i.exec(value);
+  if (!match) throw new Error('Nexus timeout must use a value such as 250ms, 5s, or 2m');
+  const amount = Number(match[1]);
+  const multiplier = match[2]?.toLowerCase() === 'm' ? 60_000 : match[2]?.toLowerCase() === 's' ? 1000 : 1;
+  const milliseconds = Math.ceil(amount * multiplier);
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) throw new Error('Nexus timeout must be greater than zero');
+  return Math.min(300_000, milliseconds);
+}
+
+/** Applies the configured server maximum to the Request-Timeout chosen by an HTTP Nexus client. */
+export function nexusHttpRequestTimeoutMs(value: string | undefined): number {
+  const maximumTimeoutMs = nexusRequestTimeoutMs();
+  return Math.min(maximumTimeoutMs, nexusHttpDuration(value, maximumTimeoutMs));
+}
+
+export function nexusHttpError(statusCode: number, type: string, message: string, retryable?: boolean): NexusHttpResponse {
+  return {
+    statusCode,
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({
+      metadata: { type: 'nexus.HandlerError' },
+      message,
+      details: { type, ...(retryable !== undefined ? { retryableOverride: retryable } : {}) },
+    })),
+  };
+}
+
+export function nexusHttpOperationToken(key: WorkflowKey, scheduledEventId: number, endpointId: string): string {
+  const value = Buffer.from(JSON.stringify({
+    version: 1,
+    namespaceId: key.namespaceId,
+    workflowId: key.workflowId,
+    runId: key.runId,
+    scheduledEventId,
+    endpointId,
+  })).toString('base64url');
+  return `nx1.${value}`;
+}
+
+export function nexusHttpResponseFromHistory(
+  record: WorkflowRecord | undefined,
+  history: Uint8Array[],
+  scheduledEventId: number,
+  endpointId: string,
+  token: string,
+): NexusHttpResponse | undefined {
+  if (!record) return nexusHttpError(404, 'NOT_FOUND', 'Nexus operation execution was not found');
+  const started = nexusOperationStarted(history, scheduledEventId);
+  const terminal = history.map(data => ({ data, type: historyEventType(data) })).reverse().find(item => {
+    if (![EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED, EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
+      EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED, EventType.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT].includes(item.type)) return false;
+    const name = item.type === EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED ? 'nexusOperationCompletedEventAttributes'
+      : item.type === EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED ? 'nexusOperationFailedEventAttributes'
+        : item.type === EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED ? 'nexusOperationCanceledEventAttributes'
+          : 'nexusOperationTimedOutEventAttributes';
+    return Number(eventAttributes(item.data, name)?.scheduledEventId ?? 0) === scheduledEventId;
+  });
+  if (!terminal) {
+    return started ? {
+      statusCode: 201,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ token, state: 'running' })),
+    } : undefined;
+  }
+  const terminalEvent = decodeHistoryEvent(terminal.data);
+  if (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED) {
+    const payload = terminalEvent.nexusOperationCompletedEventAttributes?.result;
+    const metadata = payload?.metadata;
+    const rawContentType = metadata?.['content-type'];
+    const contentType = rawContentType instanceof Uint8Array ? Buffer.from(rawContentType).toString('utf8') : String(rawContentType ?? '');
+    const data = payload?.data instanceof Uint8Array ? payload.data : new Uint8Array();
+    return {
+      statusCode: 200,
+      headers: { 'nexus-operation-state': 'succeeded', ...(contentType ? { 'content-type': contentType } : {}) },
+      body: data,
+    };
+  }
+  const unsuccessful = terminalEvent.nexusOperationFailedEventAttributes ?? terminalEvent.nexusOperationCanceledEventAttributes ??
+    terminalEvent.nexusOperationTimedOutEventAttributes;
+  const failure = unsuccessful?.failure;
+  const state = terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED ? 'canceled' : 'failed';
+  const handlerFailure = nexusHttpFindHandlerFailure(failure);
+  if (handlerFailure || (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT && !started)) {
+    const type = String(handlerFailure?.type ?? 'REQUEST_TIMEOUT');
+    const statusCode = nexusHttpStatusForHandlerType(type);
+    return nexusHttpError(statusCode, type, String(failure?.message ?? 'Nexus request failed'));
+  }
+  const cause = failure?.cause;
+  const causeFailure = cause ? nexusHttpFailureToJson(cause) : undefined;
+  return {
+    statusCode: 424,
+    headers: { 'content-type': 'application/json', 'nexus-operation-state': state },
+    body: Buffer.from(JSON.stringify({
+      metadata: { type: 'nexus.OperationError' },
+      message: String(failure?.message ?? `Nexus operation ${state}`),
+      ...(failure?.stackTrace ? { stackTrace: failure.stackTrace } : {}),
+      ...(causeFailure ? { cause: causeFailure } : {}),
+      details: { state },
+    })),
+  };
+}
+
+function nexusHttpFindHandlerFailure(
+  failure: NexusFailure | null | undefined,
+): NonNullable<NexusFailure['nexusHandlerFailureInfo']> | undefined {
+  let current = failure;
+  for (let depth = 0; current && depth < 16; depth++) {
+    const info = current.nexusHandlerFailureInfo;
+    if (info) return info;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+export function nexusHttpStatusForHandlerType(type: string): number {
+  switch (type.toUpperCase()) {
+    case 'BAD_REQUEST': return 400;
+    case 'UNAUTHENTICATED': return 401;
+    case 'UNAUTHORIZED': return 403;
+    case 'NOT_FOUND': return 404;
+    case 'REQUEST_TIMEOUT': return 408;
+    case 'CONFLICT': return 409;
+    case 'RESOURCE_EXHAUSTED': return 429;
+    case 'NOT_IMPLEMENTED': return 501;
+    case 'UNAVAILABLE': return 503;
+    case 'UPSTREAM_TIMEOUT': return 520;
+    default: return 500;
+  }
+}
+
+function nexusHttpFailureToJson(failure: NexusFailure): NexusFailureJson {
+  const toNode = (current: NexusFailure): NexusFailureJson => {
+    const app = current.applicationFailureInfo;
+    return {
+      message: String(current.message ?? ''),
+      ...(current.stackTrace ? { stackTrace: current.stackTrace } : {}),
+      ...(app?.type ? { metadata: { type: String(app.type) } } : {}),
+    };
+  };
+  const root = toNode(failure);
+  let target = root;
+  let current = failure.cause;
+  for (let depth = 1; current && depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
+    const next = toNode(current);
+    target.cause = next;
+    target = next;
+    current = current.cause;
+  }
+  return root;
+}
+
+/** A value the server stored in the scheduled event's Nexus header map (see `internalNexusHttpCallbackUrlField`). */
+export function nexusHttpStoredValue(scheduled: Pick<NexusOperationScheduledAttributes, 'nexusHeader'>, fieldName: string): string {
+  return scheduled.nexusHeader?.[fieldName] ?? '';
+}
+
+/**
+ * The Nexus header map to send to a handler (a worker or an external endpoint): the scheduled event's header map
+ * without the fields the server stores there for its own use.
+ */
+export function nexusWorkerHeader(header: NexusOperationScheduledAttributes['nexusHeader']): { [name: string]: string } {
+  const fields = { ...header };
+  delete fields[internalNexusHttpCallbackUrlField];
+  delete fields[internalNexusHttpCallbackHeadersField];
+  return fields;
+}

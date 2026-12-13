@@ -1,0 +1,148 @@
+/**
+ * Persistence of workflow queries waiting for a worker: enqueue, list, count, read, expire,
+ * requeue. Mutations run in a transaction; enqueueing first checks assertNamespaceCanProgress.
+ */
+import type { WorkflowKey } from '../domain.js';
+import type { WorkflowQueryTaskPolicySummary } from '../history/events.js';
+import type { WorkflowQueryEnqueueResult, WorkflowQueryRecord, WorkflowQueryTaskCreation } from './store.js';
+import type { SQLiteEventStoreHost } from './sqlite-store-host.js';
+import {
+  shouldCreateStandaloneWorkflowQueryTask,
+  shouldCreateStandaloneWorkflowQueryTaskFromSummary,
+  WorkflowQueryTaskHistoryScanner,
+} from './workflow-query-task-policy.js';
+
+export interface WorkflowQueryRow {
+  query_id: string;
+  query_data: Buffer;
+  result_data: Buffer | null;
+  state: WorkflowQueryRecord['state'];
+  expires_at: number;
+}
+
+/** Members of the owning store that this component reads; see SQLiteEventStoreHost. */
+export type SQLiteWorkflowQueryStoreHost = Pick<SQLiteEventStoreHost,
+  'db' | 'statement' | 'assertNamespaceCanProgress' | 'insertTask' | 'getWorkflow' | 'listHistoryPageReverse' | 'statements'
+>;
+
+export class SQLiteWorkflowQueryStore {
+  constructor(private readonly host: SQLiteWorkflowQueryStoreHost) {}
+
+  enqueueWorkflowQuery(
+    key: WorkflowKey,
+    taskQueue: string,
+    queryId: string,
+    queryData: Uint8Array,
+    expiresAt: number,
+    createQueryTask: WorkflowQueryTaskCreation = true,
+    historySummary?: WorkflowQueryTaskPolicySummary,
+  ): WorkflowQueryEnqueueResult {
+    this.host.assertNamespaceCanProgress(key.namespaceId);
+    return this.host.db.transaction((): WorkflowQueryEnqueueResult => {
+      const workflow = this.host.getWorkflow(key);
+      if (!workflow) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
+      if (workflow.status === 'terminated') return 'workflow-terminated';
+      let createStandaloneTask = createQueryTask === true;
+      if (createQueryTask === 'when-needed') {
+        if (workflow.status !== 'running') {
+          createStandaloneTask = true;
+        } else {
+          const cachedSummaryIsCurrent = historySummary !== undefined &&
+            historySummary.throughEventId === workflow.nextEventId - 1;
+          if (cachedSummaryIsCurrent) {
+            createStandaloneTask = shouldCreateStandaloneWorkflowQueryTaskFromSummary(
+              createQueryTask, workflow.status, historySummary,
+            );
+          } else {
+            const scanner = new WorkflowQueryTaskHistoryScanner(workflow.nextEventId - 1);
+            while (!scanner.complete) {
+              scanner.acceptPage(this.host.listHistoryPageReverse(key, scanner.beforeEventId, scanner.pageSize));
+            }
+            if (scanner.decision !== undefined) {
+              createStandaloneTask = scanner.decision;
+            } else {
+              const history = (this.host.statements.eventsForWorkflow.all(key.namespaceId, key.workflowId, key.runId) as
+                Array<{ event_data: Buffer }>).map(row => new Uint8Array(row.event_data));
+              createStandaloneTask = shouldCreateStandaloneWorkflowQueryTask(createQueryTask, workflow.status, history);
+            }
+          }
+        }
+      }
+      this.host.db.prepare(`
+        INSERT INTO workflow_queries(query_id, namespace_id, workflow_id, run_id, query_data, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(queryId, key.namespaceId, key.workflowId, key.runId, Buffer.from(queryData), expiresAt, Date.now());
+      if (createStandaloneTask) {
+        this.host.insertTask({ ...key, kind: 'workflow-query', taskQueue, scheduledEventId: 0, queryId });
+      }
+      return 'enqueued';
+    }).immediate();
+  }
+
+  listPendingWorkflowQueries(key: WorkflowKey): WorkflowQueryRecord[] {
+    const now = Date.now();
+    this.host.statement(`
+      UPDATE workflow_queries SET state = 'expired'
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending' AND expires_at <= ?
+    `).run(key.namespaceId, key.workflowId, key.runId, now);
+    const rows = this.host.statement(`
+      SELECT query_id, query_data, result_data, state, expires_at FROM workflow_queries
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending' AND expires_at > ?
+      ORDER BY created_at ASC
+    `).all(key.namespaceId, key.workflowId, key.runId, now) as WorkflowQueryRow[];
+    return rows.map(row => ({
+      queryId: row.query_id,
+      queryData: new Uint8Array(row.query_data),
+      ...(row.result_data ? { resultData: new Uint8Array(row.result_data) } : {}),
+      state: row.state,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  countPendingWorkflowQueries(key: WorkflowKey): number {
+    const now = Date.now();
+    this.host.db.prepare(`UPDATE workflow_queries SET state = 'expired'
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending' AND expires_at <= ?`)
+      .run(key.namespaceId, key.workflowId, key.runId, now);
+    const row = this.host.db.prepare(`SELECT COUNT(*) AS count FROM workflow_queries
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending' AND expires_at > ?`)
+      .get(key.namespaceId, key.workflowId, key.runId, now) as { count: number };
+    return row.count;
+  }
+
+  getWorkflowQuery(queryId: string): WorkflowQueryRecord | undefined {
+    const row = this.host.db.prepare(`
+      SELECT query_id, query_data, result_data, state, expires_at FROM workflow_queries WHERE query_id = ?
+    `).get(queryId) as WorkflowQueryRow | undefined;
+    return row ? {
+      queryId: row.query_id,
+      queryData: new Uint8Array(row.query_data),
+      ...(row.result_data ? { resultData: new Uint8Array(row.result_data) } : {}),
+      state: row.state,
+      expiresAt: row.expires_at,
+    } : undefined;
+  }
+
+  expireWorkflowQuery(queryId: string): void {
+    this.host.db.transaction(() => {
+      this.host.db.prepare(`
+        UPDATE workflow_queries SET state = 'expired'
+        WHERE query_id = ? AND state = 'pending'
+      `).run(queryId);
+      this.host.db.prepare(`
+        UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
+        WHERE query_id = ? AND state IN ('queued', 'leased')
+      `).run(queryId);
+    })();
+  }
+
+  requeueWorkflowQuery(taskToken: string): boolean {
+    const result = this.host.db.prepare(`
+      UPDATE tasks
+      SET state = 'queued', task_token = NULL, lease_owner = NULL, lease_until = NULL,
+          started_event_id = NULL, available_at = ?
+      WHERE task_token = ? AND task_kind = 'workflow-query' AND state = 'leased'
+    `).run(Date.now(), taskToken);
+    return result.changes > 0;
+  }
+}

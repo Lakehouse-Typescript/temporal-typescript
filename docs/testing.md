@@ -1,0 +1,106 @@
+# Testing
+
+## Suites
+
+| Command | What runs | Needs |
+| --- | --- | --- |
+| `npm test` | Every `test/*.test.ts` file: unit tests, in-process service tests, and the end-to-end suite against SQLite | Nothing |
+| `npm run test:coverage` | The same tests with Node's built-in coverage over `src/`, failing below the line threshold set in `package.json` | Node.js 22.8 or newer |
+| `npm run test:databases` | The end-to-end, SQL and store contract suites against PostgreSQL and MySQL | The environment variables below |
+
+Tests use the Node.js test runner (`node:test`) with `tsx`, so there is no separate build step. To run one file or one test:
+
+```sh
+npx tsx --test test/activity-timeout-race.test.ts
+npx tsx --test --test-name-pattern="start-to-close" test/activity-timeout-race.test.ts
+```
+
+## End-to-end suite
+
+`test/e2e.test.ts` starts the real server (`src/server.ts`) as a child process on free loopback ports, waits for `GET /healthz`, and drives it with a gRPC client the way an SDK would. For each available backend it registers a namespace and checks:
+
+- an activity round trip, with contiguous event IDs and every event reference pointing at an event of the right type;
+- list pagination with a page size of 1;
+- a durable timer;
+- a signal delivered to the next workflow task;
+- parent-close policy terminating a running child;
+- workflow state surviving a server restart, and the server exiting with code 0 on `SIGTERM`.
+
+SQLite always runs. PostgreSQL and MySQL run when their URLs are set; each server the suite launches gets a freshly created, uniquely named database, so the URL only needs a user allowed to create databases:
+
+```sh
+export TEMPORAL_TEST_POSTGRES_URL=postgres://temporal:temporal@127.0.0.1:5432/postgres
+export TEMPORAL_TEST_MYSQL_URL=mysql://root:temporal@127.0.0.1:3306/mysql
+npm run test:databases
+```
+
+Set `TEMPORAL_E2E_DEBUG=1` to echo the server's output. The harness lives in `test/support/server-process.ts`.
+
+## In-process service tests
+
+`test/support/in-process-service.ts` starts `TemporalWorkflowService` over an in-memory SQLite store on a loopback gRPC port. Its `interposeOnce` helper wraps the store so that a competing request runs at the exact moment the service commits. Race tests use it to reproduce interleavings deterministically: for example, an activity completing while its timeout is processed, or a signal arriving while a workflow task completes.
+
+## Cassandra
+
+There is no Cassandra server in CI. `test/support/cassandra-fake.ts` implements the driver interface in memory and enforces Cassandra's rules on the statements it receives: a conditional batch must touch a single table and partition, `SELECT DISTINCT` may only select partition-key columns, and oversized batches are rejected. Cassandra tests run the real store code against it.
+
+## Benchmarks
+
+`npm run bench -- [workflows] [concurrency]` runs `bench/workflow-throughput.ts` against an in-process service on in-memory SQLite. It reports:
+
+- **Throughput**: workflows per second for a workflow that schedules one activity and completes, driven by concurrent pollers over gRPC, with p50 and p99 workflow-task completion latency.
+- **History scaling**: workflow-task completion latency as one workflow's history grows to 2,000 events, which shows how per-operation cost depends on history length.
+
+With `BENCH_BACKEND=sqlite`, `postgres` or `mysql` it starts `src/server.ts` in its own process on that store instead, as the end-to-end tests do (PostgreSQL and MySQL need `TEMPORAL_TEST_POSTGRES_URL` or `TEMPORAL_TEST_MYSQL_URL`; the benchmark creates a fresh database and drops it afterwards). `BENCH_SERVER_NODE_OPTIONS` is passed to that process as `NODE_OPTIONS`, for example `--cpu-prof --cpu-prof-dir=<dir>` to profile the server.
+
+Reference numbers from one development machine (Node.js 24, 200 workflows, concurrency 16, in-process on in-memory SQLite). "Before" is the code before three changes, switched off together in the same tree; the ranges are three runs of each, alternated:
+
+| Measurement | Before | Now |
+| --- | --- | --- |
+| Throughput | 52.6 – 57.7 workflows/s | 114.4 – 118.4 workflows/s |
+| Completion latency p50 / p99 | 39.6 – 42.1 / 65.4 – 71.1 ms | 19.2 – 20.5 / 39.2 – 48.2 ms |
+| Completion at ~100 / 1,000 / 2,000 events | 2.3 – 2.8 / 4.4 – 4.7 / 6.4 – 7.3 ms | 1.1 – 1.3 / 1.4 – 1.6 / 1.6 – 1.8 ms |
+
+The three changes, each found by profiling the benchmark:
+
+- **Compiled SQLite statements are reused** (`src/persistence/sqlite-statement-cache.ts`). The SQLite stores call `db.prepare(sql)` at every use, and compiling took about 15% of the CPU time.
+- **protobufjs's oneof setter is replaced** (`src/temporal-proto.ts`). Decoding a HistoryEvent ran `delete` on each of the ~50 fields of its `attributes` oneof, another ~15% of the CPU time.
+- **The versioning search-attribute fold cache now applies to the History service's appends** (below).
+
+The SQL stores index a run's worker-versioning search attributes on every WorkflowTaskCompleted. Doing so from the whole history made each completion cost grow with history length, so they keep a per-run fold in memory and continue it over the events appended since (`src/persistence/versioning-search-attribute-folds.ts`). Until this revision the cache continued only when the new batch began right after the batch it had cached. The History service writes a workflow task's Scheduled and Started events before its Completed event, so in the service the cache never applied and every completion re-folded the whole history. The earlier `bench:store` appended each workflow task as one batch and so measured only the case that worked. It now appends as the service does, and the cache continues over the events in between. `npm run bench:store` (`bench/store-append-scaling.ts`) measures one WorkflowTaskCompleted append on in-memory SQLite as the history grows; two runs of each version, alternated:
+
+| History length | Before (whole-history re-fold) | Now (cached fold) |
+| --- | --- | --- |
+| ~100 events | 1.05 – 1.06 ms | 0.62 – 0.65 ms |
+| ~1,000 events | 3.17 – 3.26 ms | 0.54 – 0.57 ms |
+| ~2,000 events | 5.39 – 5.45 ms | 0.45 – 0.48 ms |
+| ~4,000 events | 10.40 – 10.47 ms | 0.44 – 0.47 ms |
+
+Over the server process, a poll used to wait for the Matching task outbox processor's next 25 ms tick before Matching received the task. The processor now also drains after each store write that may have queued tasks (`src/persistence/store-write-signal.ts`). One workflow at a time on PostgreSQL, two runs of each version, alternated:
+
+| Call | Interval only, p50 / p90 | With the wake, p50 / p90 |
+| --- | --- | --- |
+| First workflow-task poll | 21.8 – 26.3 / 39.7 – 42.6 ms | 12.2 – 13.1 / 24.2 – 28.5 ms |
+| Activity poll | 17.4 – 20.5 / 38.4 – 41.6 ms | 11.7 – 14.6 / 19.1 – 21.6 ms |
+| Second workflow-task poll | 21.0 – 21.9 / 32.2 – 38.0 ms | 12.6 – 13.0 / 16.0 – 17.8 ms |
+| Workflow-task completion | 6.9 – 8.8 / 13.3 – 15.9 ms | 6.9 – 8.1 / 11.2 – 15.5 ms |
+
+The processor also delivers a claimed batch four tasks at a time. Delivered one at a time, each task took about 12 ms under load (a Matching RPC and two store writes), which capped a History process at about 200 task changes a second. With 16 concurrent workflows the server process on PostgreSQL measured 25 to 30 workflows/s, with the 10-connection pool (`TEMPORAL_HISTORY_PG_POOL_SIZE`) mostly held by transactions waiting on Node between statements. That figure varied more than twofold with machine load, so it is a rough indication, not a reference.
+
+A signal is checked against the run's earlier signals by request ID. That check used to decode every event of the run on every signal; the request ID is now read at most once per event the History read cache holds (`signalRequestId` in `src/history/events.ts`). `npm run bench:signals` (`bench/signal-scaling.ts`) measures one signal through the History service on in-memory SQLite. Two runs of each version, alternated on a busy machine, gave these medians (the range over the runs):
+
+| History length | Decode every event | Remembered request IDs |
+| --- | --- | --- |
+| ~1,000 events | 3.3 – 5.8 ms | 1.4 – 4.7 ms |
+| ~2,000 events | 21.7 – 23.2 ms | 1.2 – 5.4 ms |
+| ~4,000 events | 22.2 – 66.7 ms | 1.5 – 1.7 ms |
+
+Task-start History now reuses a bounded per-run snapshot across lease transactions. A matching transaction-local version serves the cached History directly; when it advances, the lease transaction reads and validates only the new tail. SQLite and PostgreSQL bind the version and page reads to the lease transaction, and Cassandra also checks that the History branch remains the same across a tail read. Task snapshots share the existing 64 MB History LRU budget, and a full transaction read remains the fallback when continuity cannot be verified. The history-scaling portion of `npm run bench` measures workflow-task completion after polling; use its results alongside lease-poll latency when comparing task-start read changes. Treat all numbers as relative: compare a change against a run on the same machine, not against these tables. `npm run bench` goes through gRPC and concurrent pollers, so its numbers vary more between runs than `bench:store`'s.
+
+To profile, run `node --import tsx --cpu-prof --cpu-prof-dir=<dir> bench/workflow-throughput.ts` and open the `.cpuprofile` in Chrome DevTools.
+
+## Writing tests
+
+- Prefer driving behavior through the public gRPC API, as the end-to-end and in-process tests do, over calling private methods.
+- A regression test should fail without the fix: check this by reverting the fix locally before committing.
+- Tests must not depend on wall-clock timing beyond short, bounded waits for timers that are due; use the in-process harness to control interleavings instead of sleeping.

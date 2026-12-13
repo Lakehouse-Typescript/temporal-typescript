@@ -1,0 +1,80 @@
+# Operations
+
+## Health checks
+
+| Endpoint | Default | Meaning |
+| --- | --- | --- |
+| `GET /healthz` on `TEMPORAL_HEALTH_PORT` | `0.0.0.0:7260` | `200 {"status":"SERVING"}` when the process can serve its role. A History host reports serving once it owns at least one History shard, so a host that just started, or that lost every shard, reports `NOT_SERVING` |
+| `GET /healthz` on `TEMPORAL_MATCHING_HEALTH_PORT` | `0.0.0.0:7261` | Matching readiness |
+
+Use `/healthz` as the readiness probe. For liveness, prefer a long timeout or a TCP check: a History host can be alive but `NOT_SERVING` for one shard-lease period (`TEMPORAL_HISTORY_SHARD_LEASE_MS`, default 15 s) while it takes over shards.
+
+## Metrics
+
+Each process serves Prometheus text metrics at `GET /metrics` on `TEMPORAL_METRICS_HOST:TEMPORAL_METRICS_PORT` (default `127.0.0.1:9090`). A non-loopback bind requires `TEMPORAL_METRICS_BEARER_TOKEN`. RPC counters and duration histograms are labelled by gRPC service, method, and status code; HTTP API metrics by route and status. Feature metrics (task queue dispatch, Workflow heartbeat notifications, worker deployment overrides) are described with their features in [dynamic-config.md](dynamic-config.md).
+
+Calls to the History, Matching, and external Visibility stores are timed per store method. History uses `temporal_persistence_latency_seconds{operation}` and `temporal_persistence_errors_total{operation}`; Matching uses `temporal_matching_persistence_latency_seconds{operation}` and `temporal_matching_persistence_errors_total{operation}`; external Visibility uses `temporal_visibility_persistence_latency_seconds{operation}` and `temporal_visibility_persistence_errors_total{operation}`. Each latency metric is a histogram from 0.5 ms to 10 s, and each error metric counts calls that threw or rejected. `operation` is the store method name, such as `appendSignalHistory` or `leaseTaskAndAppendHistory`. Async calls are timed until their promise settles; on SQLite, History call times include waiting behind other store calls, which run one at a time. Long-poll waits for History or Matching store changes are not timed. External Visibility metrics include the store's startup initialization call.
+
+Background work is reported in two families. `temporal_background_processor_*{processor}` covers each processor's runs: their count by outcome, duration, items attempted, how many are in flight, and when the last run succeeded or failed. `temporal_background_queue_depth{queue}` counts the items ready to process now in each queue. It is refreshed every 15 seconds, and `temporal_background_queue_snapshot_timestamp_seconds` records when the last refresh succeeded. The `queue` label is one of `history_timers`, `schedules`, `batch_operations`, `namespace_deletions`, `replication_outbox`, `matching_task_outbox`, `worker_versioning_projection_outbox`, `visibility_projection_outbox`, `chasm_tasks`, `matching_tasks`, `task_queue_user_data_replication_outbox`, `inbound_task_queue_user_data_replication_outbox`, `cassandra_history_outbox` and `cassandra_history_deletion_outbox`. Each process reports only the queues its backend and roles have. A `matching_task_outbox` depth that stays above zero means History is not getting task changes to Matching: workers stop receiving new tasks. On SQLite, PostgreSQL and MySQL, each failed delivery is logged with the task ID, and the row's `last_error` column keeps the latest error.
+
+## Logs
+
+Set `TEMPORAL_LOG_FORMAT=json` in production. Each log message is then one JSON line with `time`, `severity` (`DEBUG`, `INFO`, `WARNING`, `ERROR`), `message`, and, for errors, an `error` object with `name`, `message`, `stack`, and `cause`. Errors and warnings go to stderr, everything else to stdout. `TEMPORAL_LOG_LEVEL` sets the minimum severity.
+
+Every record written while the server handles a gRPC call also carries the call's `rpc` (its full method path) and, when the request names them, `namespace`, `workflowId`, `runId` and `taskQueue` as separate fields, so you can filter one workflow's records without parsing messages. The text format prints messages only.
+
+An unexpected failure inside an RPC returns a generic error to the caller with a `temporal-error-id`, and logs an `ERROR` record with `event: "temporal.unexpected_error"` and the same `errorId`, the RPC operation, and the exception. Search the logs for the ID a client reports. The status is `UNAVAILABLE` ("Persistence is temporarily unavailable"), which SDKs retry, when the store failed in a way that clears on retry: a refused or lost database connection (including node-postgres's code-less \"Connection terminated unexpectedly\" and its connect and query timeouts), a deadlock or serialization failure, a database starting or shutting down, or a lost History shard (`src/persistence/transient-store-errors.ts`); otherwise it is `INTERNAL`.
+
+Background processors (timers, timeouts, child workflows, Nexus, callbacks) log each failed task with its namespace, workflow ID, run ID, and event ID, then continue with the rest of the pass. The failed task is retried when its lease expires, normally after 30 seconds. A task that fails repeatedly appears as repeated log records with the same workflow. A write conflict with a concurrent change to the same workflow is not a failure: timers, timeouts and child-workflow tasks re-read the workflow and run again at once (debug log), and only a task still conflicting after three re-runs logs a warning and waits for its lease.
+
+## Shutdown
+
+On `SIGTERM` or `SIGINT` the server:
+
+1. rejects new long polls with `UNAVAILABLE` and answers in-flight task-queue polls with an empty response, so SDK workers poll again elsewhere;
+2. stops background processors;
+3. drains frontend, HTTP, and History API listeners, then Admin, Matching, and History in dependency order;
+4. releases its History shard leases, so another host can take over immediately instead of waiting for the leases to expire;
+5. closes database connections and exits with code `0`.
+
+If a step fails, the process exits with code `1`. When `TEMPORAL_SHUTDOWN_TIMEOUT` expires (default 30 s), the server force-stops remaining work, then gives clients and stores up to five additional seconds to close before exiting with code `1`. Set the orchestrator's termination grace period to more than this timeout plus five seconds, with a little margin for scheduling.
+
+## Installing without cloud SDKs
+
+`npm install --omit=optional` (or `npm ci --omit=optional`) leaves out the AWS and Google Cloud SDKs and `cassandra-driver`. The server starts and runs normally on SQLite, PostgreSQL, or MySQL; only `s3://` or `gs://` archival and the AWS and Google Cloud worker compute providers need the SDKs, and each fails with `MissingOptionalPackageError` naming the package when used without it. A configuration that uses Cassandra (`TEMPORAL_PERSISTENCE_DRIVER=cassandra`, `TEMPORAL_MATCHING_PERSISTENCE_DRIVER=cassandra`, or `TEMPORAL_CASSANDRA_HISTORY_SHADOW_WRITE`) stops at startup with the same error. `test/optional-cloud-sdks.test.ts` runs the server with every optional package blocked to keep this true.
+
+## Upgrades and schema changes
+
+The server creates and migrates its schema at startup. Applied migrations are recorded in the database, so a restart on an up-to-date schema does no DDL. For PostgreSQL and MySQL, roll out one host first and let it migrate before restarting the rest. Running old and new versions side by side is not tested; keep the mixed-version window short.
+
+MySQL startup aligns existing History and Matching text columns to `utf8mb4_0900_bin`, matching PostgreSQL's exact string equality and C ordering. New tables use the same collation automatically.
+
+Releases that change a wire format between hosts (for example the replication signature) say so in their notes and need every affected host upgraded together.
+
+Cassandra deployments that manage schema outside the server can prepare the current schema before upgrading. Create `ts_workflow_queries_by_namespace_bucket`, and add the lease-session columns to existing membership tables:
+
+```cql
+ALTER TABLE ts_history_hosts ADD IF NOT EXISTS instance_id text;
+ALTER TABLE ts_matching_service_hosts ADD IF NOT EXISTS instance_id text;
+ALTER TABLE ts_matching_task_pollers ADD IF NOT EXISTS host_instance_id text;
+```
+
+This release adds an index over the undelivered rows of each SQL outbox (`matching_task_outbox_pending`, `workflow_visibility_projection_outbox_pending`, `worker_versioning_projection_outbox_pending`). Outbox rows are kept after delivery, and before these indexes every claim scanned all of them, so claims slowed as the server ran (22 ms each on PostgreSQL at 500,000 delivered Matching task rows). The first host to start builds the indexes inside the schema migration, which holds the schema lock and blocks writes to those tables while it runs, so expect that start to take longer on a database with large outboxes. MySQL has no partial indexes; there each becomes a full index on the same columns, which keeps the claim's order but still reads past delivered rows.
+
+When History deletes a task, for example with its workflow, it now writes the task's namespace, task queue, kind and shard into the Matching task outbox along with the deletion. Earlier versions wrote only the task ID, which Matching cannot route. On SQLite, each such row was retried once a minute forever and logged `Matching task delivery … failed … namespaceId is required`. On PostgreSQL it was never claimed. The first start of this release marks those rows delivered and sets their `last_error` to `undeliverable: deleted task snapshot written without routing fields…`. A Matching task whose History task no longer exists is dropped the next time Matching tries to start it, so nothing is lost. Separately, a task change that Matching rejects as invalid (`INVALID_ARGUMENT`) is no longer retried: it is logged once as `Matching rejected task <id> revision <n>; it will not be retried`, and its row keeps the error in `last_error`.
+
+This release changes three things that make a mixed-version window unsafe, so stop every old process before starting new ones:
+
+- **MySQL advisory locks** are now named per database (`GET_LOCK` names are server-wide, so the old names let one database's lock block every other database on the server). Old and new processes on the same database no longer exclude each other.
+- **Cassandra Workflow Query outbox rows** moved to a new row type, so they no longer collide with Activity pause rows. New processes still drain rows written under the old type.
+- **Cassandra Visibility outbox rows** are keyed by workflow as well as revision. New processes still claim rows written the old way.
+
+## Backups
+
+All durable state is in the History database (and the Matching database, which holds task queues). Back up both with the database's own tools: SQLite's online backup API or a file copy while the server is stopped, `pg_dump`, `mysqldump --single-transaction`, or Cassandra snapshots. Restoring a backup restores workflows to the state they had at backup time; tasks dispatched after the backup are dispatched again, which Temporal's at-least-once activity semantics already allow for.
+
+## Capacity notes
+
+- **SQLite** serializes writes in one process. It suits development, tests, and small single-node deployments.
+- **MySQL**: the first start on an empty database takes one to three minutes while the schema and its trigger-emulated foreign keys are created.
+- **History shard count** is fixed when the database is initialized (`TEMPORAL_HISTORY_SHARD_COUNT`); pick it for the largest cluster you expect to run.
