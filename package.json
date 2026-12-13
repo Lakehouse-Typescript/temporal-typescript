@@ -69,5 +69,13 @@
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lakehouse-Typescript/temporal-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/temporal-typescript/issues"
   }
 }
