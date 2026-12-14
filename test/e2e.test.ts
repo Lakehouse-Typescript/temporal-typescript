@@ -206,10 +206,11 @@ for (const backend of availableBackends()) {
       const ids = ['list-a', 'list-b', 'list-c'];
       for (const id of ids) await harness.startWorkflow(id, 'list-tq');
       const query = `WorkflowType = 'e2e-workflow' AND TaskQueue = 'list-tq'`;
-      await eventually(
+      const count = await eventually(
         () => harness.client.call('countWorkflowExecutions', { namespace: 'e2e', query }),
         response => numeric(response.count) === ids.length,
       );
+      assert.equal(numeric(count.count), ids.length, 'count includes each started execution before pagination');
       const seen: string[] = [];
       let nextPageToken: Uint8Array | undefined;
       let pages = 0;

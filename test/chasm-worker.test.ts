@@ -32,6 +32,7 @@ function fakeStore(leased: ChasmTaskRecord, renew: () => Promise<boolean>) {
 const registry = { taskTypeIds: () => [7] } as unknown as ChasmRegistry;
 
 test('a side effect is aborted when its lease renewal is refused', async () => {
+  const keepEventLoopAlive = setTimeout(() => undefined, 2_000);
   const { store, calls } = fakeStore(task(1), async () => false);
   let observedSignal: AbortSignal | undefined;
   const engine = {
@@ -42,12 +43,16 @@ test('a side effect is aborted when its lease renewal is refused', async () => {
     },
   } as unknown as ChasmEngine;
   const worker = new ChasmTaskWorker(store, engine, registry, { leaseMs: 1_000 });
-  const started = Date.now();
-  assert.equal(await worker.runOnce(), true);
-  assert.ok(Date.now() - started < 2_000, 'the worker stops waiting once the lease is lost');
-  assert.equal(observedSignal?.aborted, true);
-  assert.deepEqual(calls.retried, [], 'the task now belongs to another worker, so it is not retried here');
-  assert.equal(calls.completed, 0);
+  try {
+    const started = Date.now();
+    assert.equal(await worker.runOnce(), true);
+    assert.ok(Date.now() - started < 2_000, 'the worker stops waiting once the lease is lost');
+    assert.equal(observedSignal?.aborted, true);
+    assert.deepEqual(calls.retried, [], 'the task now belongs to another worker, so it is not retried here');
+    assert.equal(calls.completed, 0);
+  } finally {
+    clearTimeout(keepEventLoopAlive);
+  }
 });
 
 test('a transient renewal error does not abort while the lease is still valid', async () => {

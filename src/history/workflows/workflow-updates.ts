@@ -435,7 +435,8 @@ export class WorkflowUpdates {
       this.host.callbacks.validateCompletionCallbacks(
         request.completionCallbacks,
         namespaceName,
-        (await this.host.asyncStore.listCallbackDeliveries(key)).length + this.pendingWorkflowUpdateCallbackCount(key),
+        (await this.host.asyncStore.listCallbackDeliveries(key)).length +
+          this.pendingWorkflowUpdateCallbackCount(key, updateId),
         enabledCallbackKinds,
       );
       if (this.host.workflowUpdates.get(storageKey) !== liveState) continue;

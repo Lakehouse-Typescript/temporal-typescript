@@ -54,6 +54,7 @@ import {
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { monotonicNow } from '../../timers.js';
+import { standaloneExecutionSortOrderVersion, visibilitySortOrderVersion } from '../../visibility-order.js';
 
 /** Members of TemporalWorkflowService that StandaloneNexusOperations uses; see WorkflowServiceHost. */
 export type StandaloneNexusOperationsHost = Pick<WorkflowServiceHost,
@@ -444,7 +445,10 @@ export class StandaloneNexusOperations {
   async listNexusOperationExecutions(request: ApiRequest<Temporal.api.workflowservice.v1.IListNexusOperationExecutionsRequest>): Promise<unknown> {
     const namespace = await this.host.getNamespaceAsync(request.namespace);
     const query = String(request.query ?? '');
-    const requestIdentity = JSON.stringify([namespace.id, 'nexus-operation-visibility', query]);
+    const requestIdentity = JSON.stringify([
+      namespace.id, 'nexus-operation-visibility', query, visibilitySortOrderVersion,
+      standaloneExecutionSortOrderVersion,
+    ]);
     const pageState = this.host.visibilityListPageState(
       request.nextPageToken as Uint8Array | undefined,
       true,

@@ -92,6 +92,7 @@ test('task queue user data is parsed by one shared protobuf parser with caller-s
   assert.throws(() => parseProtoWireFields(Uint8Array.from([0x0a, 0x05, 0x01]), () => custom), error => error === custom);
 
   const service = new TemporalMatchingRpcService({
+    isNamespaceDeleted: async () => false,
     getTaskQueueUserData: async () => undefined,
   } as unknown as AsyncMatchingTaskStore, {} as TemporalHistoryClient) as unknown as {
     applyTaskQueueUserDataReplicationEvent(request: Record<string, unknown>): Promise<unknown>;

@@ -6,6 +6,7 @@
  */
 import type { PrometheusRpcMetrics } from '../transport/metrics.js';
 import type { WorkflowTaskCompletionPaginationConfigProvider } from '../history/workflow-task-completion-pagination.js';
+import { randomUUID } from 'node:crypto';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../persistence/sqlite-store.js';
 import { instrumentStoreLatency } from '../persistence/store-latency.js';
 import { signalStoreWrites, StoreWriteSignal } from '../persistence/store-write-signal.js';
@@ -168,7 +169,8 @@ export async function prepareHistoryData(
     ? new HistoryShardRequestRouter(asyncStore)
     : undefined;
   await asyncStore?.ensureNamespace({
-    id: 'default',
+    // Cassandra stores namespace IDs as UUIDs. Other drivers retain the established `default` ID.
+    id: config.persistence.driver === 'cassandra' ? randomUUID() : 'default',
     name: config.cluster.defaultNamespaceName,
     description: 'Default namespace',
     ownerEmail: '',

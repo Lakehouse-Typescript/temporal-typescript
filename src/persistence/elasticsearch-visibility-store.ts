@@ -541,15 +541,20 @@ export class ElasticsearchVisibilityStore implements WorkflowVisibilityReader {
       sorts.push({ startTime: { order: 'desc' } });
     } else {
       sorts.push({ startTime: { order: 'desc' } });
-      sorts.push({ workflowId: { order: 'asc' } });
     }
     const appendStableSort = (field: string): void => {
       if (sorts.some(sortField => Object.prototype.hasOwnProperty.call(sortField, field))) return;
       sorts.push({ [field]: { order: 'asc' } });
     };
-    appendStableSort('workflowId');
-    appendStableSort('runId');
-    if (crossNamespace) appendStableSort('namespaceId');
+    if (!filter.orderBy?.length && !filter.visibilityQuerySpecified) {
+      appendStableSort('workflowId');
+      if (crossNamespace) appendStableSort('namespaceId');
+      appendStableSort('runId');
+    } else {
+      appendStableSort('runId');
+      if (crossNamespace) appendStableSort('namespaceId');
+      appendStableSort('workflowId');
+    }
     return sorts;
   }
 

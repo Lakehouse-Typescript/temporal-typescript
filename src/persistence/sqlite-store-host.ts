@@ -229,6 +229,11 @@ export interface SQLiteEventStoreHost {
   initializeWorkflowVisibilityProjectionOutbox(): void;
   rebuildWorkflowSearchAttributeValuesInsideTransaction(key: WorkflowKey, archived: boolean): void;
   queueWorkflowVisibilityProjectionInsideTransaction(key: WorkflowKey): void;
+  queueWorkflowVisibilityProjectionBatchInsideTransaction(
+    namespaceId: string,
+    limit: number,
+    availableAt?: number,
+  ): void;
   workflowFilterSql(
     namespaceId: string | undefined,
     filter: WorkflowFilter,

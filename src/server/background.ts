@@ -162,6 +162,42 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
           () => { cassandraHistoryOutboxProcessorRunning = false; });
       }, 100));
     }
+    if (cassandraPrimaryStore) {
+      let cassandraVisibilityProjectionProcessorRunning = false;
+      const runCassandraVisibilityProjectionProcessor = (): void => {
+        if (lifecycle.shuttingDown || cassandraVisibilityProjectionProcessorRunning) return;
+        cassandraVisibilityProjectionProcessorRunning = true;
+        trackBackgroundProcessor('Cassandra Visibility projection processor',
+          () => cassandraPrimaryStore.processWorkflowVisibilityProjectionBatch(Date.now(), 60_000, 100),
+          () => { cassandraVisibilityProjectionProcessorRunning = false; });
+      };
+      runCassandraVisibilityProjectionProcessor();
+      processors.push(setInterval(runCassandraVisibilityProjectionProcessor, 1000));
+    }
+    if (cassandraPrimaryStore && workflowService) {
+      let cassandraInternalTransferProcessorRunning = false;
+      const runCassandraInternalTransferProcessor = (): void => {
+        if (lifecycle.shuttingDown || cassandraInternalTransferProcessorRunning) return;
+        cassandraInternalTransferProcessorRunning = true;
+        trackBackgroundProcessor('Cassandra internal transfer processor',
+          () => cassandraPrimaryStore.processInternalTransferTasks(Date.now(), task =>
+            workflowService.processCassandraInternalTransferTask(task), 50),
+          () => { cassandraInternalTransferProcessorRunning = false; });
+      };
+      runCassandraInternalTransferProcessor();
+      processors.push(setInterval(runCassandraInternalTransferProcessor, 250));
+      let cassandraTimerProcessorRunning = false;
+      const runCassandraTimerProcessor = (): void => {
+        if (lifecycle.shuttingDown || cassandraTimerProcessorRunning) return;
+        cassandraTimerProcessorRunning = true;
+        trackBackgroundProcessor('Cassandra timer processor',
+          () => cassandraPrimaryStore.processTimerTasks(Date.now(), task =>
+            workflowService.processCassandraTimerTask(task), 50),
+          () => { cassandraTimerProcessorRunning = false; });
+      };
+      runCassandraTimerProcessor();
+      processors.push(setInterval(runCassandraTimerProcessor, 250));
+    }
     if (chasmTaskWorker && chasmRegistry.taskTypeIds().length > 0) {
       let chasmTaskProcessorRunning = false;
       let chasmTaskProcessorTimer: ReturnType<typeof setTimeout> | undefined;
@@ -247,7 +283,12 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       if (lifecycle.shuttingDown || timerProcessorRunning) return;
       timerProcessorRunning = true;
       trackBackgroundProcessor('Timer processor', async () => {
-        if (await historyStore.hasOwnedHistoryShards()) return historyService.processDueTimers();
+        if (await historyStore.hasOwnedHistoryShards()) {
+          return historyService.processDueTimers({
+            skipInternalTransferTasks: Boolean(cassandraPrimaryStore),
+            skipTimerAndTimeoutTasks: Boolean(cassandraPrimaryStore),
+          });
+        }
         return 0;
       },
         () => { timerProcessorRunning = false; });

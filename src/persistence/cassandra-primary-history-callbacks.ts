@@ -473,7 +473,7 @@ export class CassandraPrimaryCallbacks {
     }
     const task = await this.host.getTaskByToken(taskToken);
     if (!task || task.kind !== 'nexus-handler-callback' || !task.callbackDeliveryId ||
-      !task.callbackDeliveryAttempt) return false;
+      !task.callbackDeliveryAttempt || task.leaseUntil <= completedAt) return false;
     const callbackDeliveryId = task.callbackDeliveryId;
     const callbackDeliveryAttempt = task.callbackDeliveryAttempt;
     return this.host.withNamespaceReadLock(task.namespaceId, async () => {
@@ -536,7 +536,7 @@ export class CassandraPrimaryCallbacks {
       throw new RangeError('Cassandra callback completion time is invalid');
     }
     const row = await this.host.callbackDeliveries.getById(id);
-    if (!row || row.record.leaseOwner !== leaseOwner) return false;
+    if (!row || row.record.leaseOwner !== leaseOwner || (row.record.leaseUntil ?? 0) <= completedAt) return false;
     return this.host.withNamespaceReadLock(row.record.namespaceId, async () => {
       await this.host.namespaces.assertNamespaceCanProgress(row.record.namespaceId);
       const rangeId = await this.host.requiredOwnedShardRangeId(row.locator.historyShardId);

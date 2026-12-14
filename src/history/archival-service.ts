@@ -28,7 +28,7 @@ import { systemSearchAttributes } from '../search-attributes.js';
 import { remapSearchAttributePayloads } from '../search-attribute-aliases.js';
 import { tokenizeText } from '../visibility-query.js';
 import { parseDateTimeString } from '../datetime.js';
-import { compareStringsOrdinal } from '../string-order.js';
+import { compareVisibilityStrings, visibilitySortOrderVersion } from '../visibility-order.js';
 import {
   activityArchetypeId,
   nexusOperationArchetypeId,
@@ -352,17 +352,20 @@ export class ArchivalService {
     else if (operator === '!=') matches = !matchesAny(item => values.some(value => equal(item, value)));
     else if (operator === 'IN') matches = matchesAny(item => values.some(value => equal(item, value)));
     else if (operator === 'NOT IN') matches = !matchesAny(item => values.some(value => equal(item, value)));
-    else if (operator === 'BETWEEN') matches = matchesAny(item =>
-      typeof item === 'number' && typeof values[0] === 'number' && typeof values[1] === 'number'
-        ? item >= values[0] && item <= values[1]
-        : String(item) >= String(values[0]) && String(item) <= String(values[1]));
+    else if (operator === 'BETWEEN') {
+      const compare = (item: string | number | boolean, value: string | number | boolean): number =>
+        typeof item === 'number' && typeof value === 'number'
+          ? item - value
+          : compareVisibilityStrings(String(item), String(value));
+      matches = matchesAny(item => compare(item, values[0]!) >= 0 && compare(item, values[1]!) <= 0);
+    }
     else if (operator === 'STARTS_WITH' || operator === 'NOT STARTS_WITH') {
       const prefix = String(values[0] ?? '');
       const matching = matchesAny(item => String(item).startsWith(prefix));
       matches = operator === 'NOT STARTS_WITH' ? !matching : matching;
     } else {
       const compare = (item: string | number | boolean, value: string | number | boolean): number =>
-        typeof item === 'number' && typeof value === 'number' ? item - value : compareStringsOrdinal(String(item), String(value));
+        typeof item === 'number' && typeof value === 'number' ? item - value : compareVisibilityStrings(String(item), String(value));
       matches = matchesAny(item => {
         const order = compare(item, values[0]!);
         switch (operator) {
@@ -409,7 +412,7 @@ export class ArchivalService {
   ): number {
     const compare = (a: WorkflowSortValue, b: WorkflowSortValue): number => {
       if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
-      return typeof a === 'number' && typeof b === 'number' ? a - b : compareStringsOrdinal(String(a), String(b));
+      return typeof a === 'number' && typeof b === 'number' ? a - b : compareVisibilityStrings(String(a), String(b));
     };
     if (filter.orderBy?.length) {
       if (left.length !== filter.orderBy.length + 2 || right.length !== left.length) {
@@ -475,7 +478,7 @@ export class ArchivalService {
     const namespace = await this.deps.getNamespaceAsync(request.namespace);
     const maximumSearchAttributeValueSizeBytes = this.deps.searchAttributeValueSizeLimitForNamespace(namespace.name);
     const query = String(request.query ?? '');
-    const requestIdentity = JSON.stringify([namespace.id, 'archived', query]);
+    const requestIdentity = JSON.stringify([namespace.id, 'archived', query, visibilitySortOrderVersion]);
     const page = this.deps.visibilityListPageState(
       request.nextPageToken as Uint8Array | undefined,
       true,
@@ -516,7 +519,7 @@ export class ArchivalService {
               cursor: { sortValues: this.archivedVisibilitySortValues(records.at(-1)!, filter) },
               queryTime: page.queryTime,
             }))
-            : Buffer.from(JSON.stringify({ offset: nextOffset, queryTime: page.queryTime }))
+            : Buffer.from(JSON.stringify({ offset: nextOffset, queryTime: page.queryTime, request: requestIdentity }))
           : new Uint8Array(),
       };
     }
@@ -544,7 +547,7 @@ export class ArchivalService {
             cursor: cursorPage!.cursors[records.length - 1],
             queryTime: page.queryTime,
           }))
-          : Buffer.from(JSON.stringify({ offset: nextOffset, queryTime: page.queryTime }))
+          : Buffer.from(JSON.stringify({ offset: nextOffset, queryTime: page.queryTime, request: requestIdentity }))
         : new Uint8Array(),
     };
   }

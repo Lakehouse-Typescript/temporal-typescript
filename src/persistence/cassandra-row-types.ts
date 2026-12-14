@@ -25,6 +25,8 @@
  *    lane keyed by record revision alone, so two Workflows at the same revision collided. Items are
  *    now written under `visibilityOutboxV2` (1_000_000_014), keyed by the real Workflow key and the
  *    revision; the sentinel lane keeps the shard's backfill marker and drains its legacy items.
+ *  - The History task due-time index (1_000_000_015) uses its own sentinel namespace and separates
+ *    transfer, outbound, and backfill rows into disjoint Workflow key lanes.
  * `assertCassandraRowTypesDistinct` (run at module load) enforces that any shared value is either
  * in disjoint key spaces or distinguished by disjoint encodings.
  */
@@ -52,6 +54,7 @@ export const CassandraRowType = {
   archivedWorkflowEvent: 1_000_000_012,
   workflowQueryOutboxV2: 1_000_000_013,
   visibilityOutboxV2: 1_000_000_014,
+  historyTaskDueIndex: 1_000_000_015,
   historyTaskLease: -1_000_000_002,
   callback: -1_000_000_004,
   callbackDue: -1_000_000_005,
@@ -109,6 +112,7 @@ const rowKindSpecs: Record<CassandraRowTypeName, RowKindSpec> = {
   archivedWorkflowEvent: { keySpace: workflowKeySpace, encodings: [] },
   workflowQueryOutboxV2: { keySpace: workflowKeySpace, encodings: [CASSANDRA_WORKFLOW_QUERY_ENCODING] },
   visibilityOutboxV2: { keySpace: workflowKeySpace, encodings: ['json'] },
+  historyTaskDueIndex: { keySpace: 'sentinel:10000000-d000-f000-f000-000000000000', encodings: ['json/plain'] },
   historyTaskLease: { keySpace: workflowKeySpace, encodings: ['json/plain'] },
   callback: { keySpace: workflowKeySpace, encodings: ['json/plain'] },
   callbackDue: { keySpace: workflowKeySpace, encodings: ['json/plain'] },

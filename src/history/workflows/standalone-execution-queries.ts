@@ -20,6 +20,7 @@ import type {
   WorkflowStatus,
 } from '../../domain.js';
 import { durationMilliseconds } from '../events.js';
+import { compareVisibilityStrings } from '../../visibility-order.js';
 import { RpcError } from '../../transport/grpc.js';
 import { timestampMilliseconds, visibilityOrderByIndex } from '../workflow-service-helpers.js';
 import { standaloneNexusWorkflowType } from '../nexus/nexus-history.js';
@@ -746,9 +747,7 @@ export class StandaloneExecutionQueries {
     const compare = (left: string | number | boolean, right: string | number | boolean): number => {
       if (typeof left === 'number' && typeof right === 'number') return left - right;
       if (typeof left === 'boolean' && typeof right === 'boolean') return Number(left) - Number(right);
-      const leftString = String(left);
-      const rightString = String(right);
-      return leftString === rightString ? 0 : leftString < rightString ? -1 : 1;
+      return compareVisibilityStrings(String(left), String(right));
     };
     const equals = (left: string | number | boolean, right: string | number | boolean): boolean => left === right;
     const values = expression.attributeName === 'ExecutionStatus'
@@ -842,12 +841,10 @@ export class StandaloneExecutionQueries {
     orderBy: VisibilityOrder[],
   ): number {
     const compare = (a: WorkflowSortValue, b: WorkflowSortValue): number => {
-      if (a === null || b === null) return a === b ? 0 : a === null ? -1 : 1;
+      if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
       if (typeof a === 'number' && typeof b === 'number') return a - b;
       if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
-      const leftString = String(a);
-      const rightString = String(b);
-      return leftString === rightString ? 0 : leftString < rightString ? -1 : 1;
+      return compareVisibilityStrings(String(a), String(b));
     };
     for (const order of orderBy) {
       const leftValue = left.sortValues.get(order.attributeName) ?? null;
@@ -857,7 +854,7 @@ export class StandaloneExecutionQueries {
         return order.direction === 'ASC' ? difference : -difference;
       }
     }
-    const compareIdentifiers = (a: string, b: string): number => a === b ? 0 : a < b ? -1 : 1;
+    const compareIdentifiers = compareVisibilityStrings;
     return compareIdentifiers(left.record.runId, right.record.runId) ||
       compareIdentifiers(left.record.workflowId, right.record.workflowId);
   }

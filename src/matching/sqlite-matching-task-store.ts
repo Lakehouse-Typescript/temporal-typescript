@@ -933,6 +933,10 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
     }
     let changedNamespaceId: string | undefined;
     let changedTaskQueue: string | undefined;
+    let activeLeaseDeferred = false;
+    let activeLeaseAvailabilityChanged = false;
+    let activeLeaseNamespaceId: string | undefined;
+    let activeLeaseTaskQueue: string | undefined;
     const outcome = this.db.transaction(() => {
       if (!removesTask) {
         for (const namespaceId of new Set([snapshot.namespaceId, snapshot.pollNamespaceId].sort())) {
@@ -950,6 +954,22 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       const needsMetadataRefresh = Boolean(existing &&
         (existing.temporal_task_id === null || taskPassValue(existing) === 0n));
       if (current && current.revision >= snapshot.revision && !needsMetadataRefresh) {
+        return { changed: false, added: false };
+      }
+      const hasActiveLease = existing && (existing.state === 'leased' || existing.state === 'started') &&
+        existing.task_token !== null && existing.lease_until !== null && existing.lease_until > Date.now();
+      if (snapshot.state === 'queued' && hasActiveLease) {
+        // Keep the active token valid and let the outbox retry this projection after the lease ends.
+        const nextAvailableAt = Math.min(existing.available_at, snapshot.availableAt!);
+        if (nextAvailableAt < existing.available_at) {
+          this.db.prepare(`UPDATE matching_tasks SET available_at = ?
+            WHERE id = ? AND state = ? AND task_token = ? AND lease_until = ?`)
+            .run(nextAvailableAt, snapshot.id, existing.state, existing.task_token, existing.lease_until);
+          activeLeaseAvailabilityChanged = true;
+        }
+        activeLeaseNamespaceId = existing.poll_namespace_id;
+        activeLeaseTaskQueue = existing.task_queue;
+        activeLeaseDeferred = true;
         return { changed: false, added: false };
       }
       if (!current || current.revision < snapshot.revision) {
@@ -1055,6 +1075,12 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
         );
       return { changed: true, added: !existing };
     })();
+    if (activeLeaseAvailabilityChanged && activeLeaseNamespaceId && activeLeaseTaskQueue) {
+      this.taskQueueChanges.notify(activeLeaseNamespaceId, activeLeaseTaskQueue);
+    }
+    if (activeLeaseDeferred) {
+      throw new Error('Task snapshot update is waiting for its active Matching lease to finish');
+    }
     if (outcome.changed && changedNamespaceId && changedTaskQueue) {
       this.taskQueueChanges.notify(changedNamespaceId, changedTaskQueue);
     }

@@ -26,6 +26,17 @@ test('translatePostgresQuery binds $N placeholders outside literals and quoted i
   );
 });
 
+test('translatePostgresQuery maps PostgreSQL C collations, including MySQL-quoted identifiers', () => {
+  for (const collation of ['"C"', '`C`', 'C']) {
+    assert.deepEqual(
+      translatePostgresQuery(`SELECT value COLLATE ${collation} FROM items`, []),
+      { sql: 'SELECT value COLLATE utf8mb4_0900_bin FROM items', values: [] },
+    );
+  }
+  assert.equal(translatePostgresQuery(`SELECT 'COLLATE "C"' AS value`, []).sql,
+    `SELECT 'COLLATE "C"' AS value`);
+});
+
 test('fairMySqlPrefixLengths shares the InnoDB key budget without starving any key part', () => {
   const text = (maxChars: number) => ({ maxChars, bytesPerChar: 4, fixedBytes: 2 });
   // The narrow part keeps its full width; the wide part gets the rest.

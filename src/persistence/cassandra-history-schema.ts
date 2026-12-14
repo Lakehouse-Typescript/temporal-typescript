@@ -379,6 +379,12 @@ const historySchemaStatements = [
     attribute_conflict_version bigint,
     PRIMARY KEY (namespace_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS ts_workflow_visibility_sort_index_locks_by_namespace (
+    namespace_id uuid,
+    lock_owner text,
+    lease_until bigint,
+    PRIMARY KEY (namespace_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS ts_workflow_archived_visibility_sort_index_state (
     namespace_id uuid,
     index_version int,
@@ -444,6 +450,19 @@ const historySchemaStatements = [
     cluster_id text,
     attributes_json text,
     conflict_version bigint,
+    PRIMARY KEY ((cluster_id))
+  )`,
+  `CREATE TABLE IF NOT EXISTS ts_cluster_search_attribute_replication_state (
+    cluster_id text,
+    completed_version bigint,
+    scan_version bigint,
+    namespace_cursor text,
+    PRIMARY KEY ((cluster_id))
+  )`,
+  `CREATE TABLE IF NOT EXISTS ts_cluster_search_attribute_replication_leases (
+    cluster_id text,
+    lock_owner text,
+    lease_until bigint,
     PRIMARY KEY ((cluster_id))
   )`,
   `CREATE TABLE IF NOT EXISTS ts_workflow_rule_requests_by_namespace (
@@ -614,6 +633,7 @@ const requiredHistoryColumns: Record<string, readonly string[]> = {
     'revision', 'deleted',
   ],
   ts_workflow_visibility_sort_index_state: ['namespace_id', 'index_version', 'attribute_conflict_version'],
+  ts_workflow_visibility_sort_index_locks_by_namespace: ['namespace_id', 'lock_owner', 'lease_until'],
   ts_workflow_archived_visibility_sort_index_state: [
     'namespace_id', 'index_version', 'attribute_conflict_version',
   ],
@@ -627,6 +647,10 @@ const requiredHistoryColumns: Record<string, readonly string[]> = {
   ts_workflow_rule_write_locks_by_namespace: ['namespace_id', 'lock_owner', 'lease_until'],
   ts_workflow_rule_expirations_by_bucket: ['bucket', 'expiration_time', 'namespace_id', 'rule_id'],
   ts_custom_search_attributes_by_namespace: ['namespace_id', 'attributes_json', 'conflict_version'],
+  ts_cluster_search_attribute_replication_state: [
+    'cluster_id', 'completed_version', 'scan_version', 'namespace_cursor',
+  ],
+  ts_cluster_search_attribute_replication_leases: ['cluster_id', 'lock_owner', 'lease_until'],
   ts_workflow_rule_requests_by_namespace: ['namespace_id', 'create_request_id', 'rule_id'],
   ts_workflow_rule_applications_by_rule: [
     'namespace_id', 'rule_id', 'rule_create_request_id', 'workflow_id', 'run_id', 'scheduled_event_id', 'applied_at',
@@ -661,6 +685,14 @@ const requiredHistoryPrimaryKeys: Record<string, {
     clustering: {},
   },
   ts_remote_clusters_by_id: {
+    partition: { cluster_id: 'text' },
+    clustering: {},
+  },
+  ts_cluster_search_attribute_replication_state: {
+    partition: { cluster_id: 'text' },
+    clustering: {},
+  },
+  ts_cluster_search_attribute_replication_leases: {
     partition: { cluster_id: 'text' },
     clustering: {},
   },
@@ -796,6 +828,10 @@ const requiredHistoryPrimaryKeys: Record<string, {
     clustering: { sort_value: 'text', workflow_id: 'text', run_id: 'uuid' },
   },
   ts_workflow_visibility_sort_index_state: {
+    partition: { namespace_id: 'uuid' },
+    clustering: {},
+  },
+  ts_workflow_visibility_sort_index_locks_by_namespace: {
     partition: { namespace_id: 'uuid' },
     clustering: {},
   },

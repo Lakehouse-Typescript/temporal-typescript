@@ -482,7 +482,7 @@ export class PostgresTaskLifecycleStore {
       const requestedLease = typeof leaseMs === 'function'
         ? await leaseMs(provisional, workflow, transaction) : leaseMs;
       if (!Number.isFinite(requestedLease)) throw new Error(`Invalid task lease duration ${requestedLease}`);
-      const leaseUntil = now + Math.max(1_000, requestedLease);
+      const leaseUntil = Date.now() + Math.max(1_000, requestedLease);
       const token = randomUUID();
       const update = await client.query<TaskRow>(`UPDATE tasks SET state = 'leased', task_token = $1,
           lease_owner = $2, lease_until = $3, attempt = attempt + 1,
@@ -528,7 +528,7 @@ export class PostgresTaskLifecycleStore {
     this.host.assertStarted();
     if (!namespaceId || !owner || !Number.isFinite(leaseMs) || leaseMs <= 0 ||
       !await this.host.hasOwnedHistoryShards()) return undefined;
-    const now = Date.now();
+    const candidateNow = Date.now();
     const candidates = await this.host.pool.query<{ id: string; namespace_id: string; history_shard_id: string | number }>(`SELECT id, namespace_id, history_shard_id
       FROM tasks WHERE poll_namespace_id = $1 AND (task_queue = $2 OR ($2 = '' AND task_kind = 'worker-command'))
         AND task_kind = $3
@@ -538,7 +538,7 @@ export class PostgresTaskLifecycleStore {
         AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
           AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = $5)
       ORDER BY created_at, id LIMIT 250`,
-    [namespaceId, taskQueue, kind, now, this.host.localClusterName, this.host.coordinator.hostId]);
+    [namespaceId, taskQueue, kind, candidateNow, this.host.localClusterName, this.host.coordinator.hostId]);
     for (const candidate of candidates.rows) {
       let task: LeasedTask | undefined;
       try {
@@ -550,13 +550,14 @@ export class PostgresTaskLifecycleStore {
         const selected = await client.query<TaskRow>(`SELECT * FROM tasks WHERE id = $1 FOR UPDATE`, [candidate.id]);
         let row = selected.rows[0];
         if (!row || row.namespace_id !== candidateRow.namespace_id) return undefined;
-        if (row.state === 'leased' && row.lease_until !== null && Number(row.lease_until) <= now) {
+        const leaseNow = Math.max(candidateNow, Date.now());
+        if (row.state === 'leased' && row.lease_until !== null && Number(row.lease_until) <= leaseNow) {
           const requeued = await client.query<TaskRow>(`UPDATE tasks SET state = 'queued', task_token = NULL,
               lease_owner = NULL, lease_until = NULL
-            WHERE id = $1 AND state = 'leased' AND lease_until <= $2 RETURNING *`, [row.id, now]);
+            WHERE id = $1 AND state = 'leased' AND lease_until <= $2 RETURNING *`, [row.id, leaseNow]);
           row = requeued.rows[0];
         }
-        if (!row || row.state !== 'queued' || Number(row.available_at) > now ||
+        if (!row || row.state !== 'queued' || Number(row.available_at) > leaseNow ||
           row.poll_namespace_id !== namespaceId || !leasedTaskQueueMatches(row.task_queue, taskQueue, kind) ||
           row.task_kind !== kind) return undefined;
         const workflowResult = await client.query<WorkflowRow>(`SELECT * FROM workflow_executions
@@ -565,8 +566,9 @@ export class PostgresTaskLifecycleStore {
         const workflow = workflowResult.rows[0] ? workflowRecord(workflowResult.rows[0]) : undefined;
         if (!workflow || ((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') &&
           workflow.status === 'paused')) return undefined;
+        const acquisitionTime = Math.max(leaseNow, Date.now());
         const token = randomUUID();
-        const leaseUntil = now + Math.max(1_000, leaseMs);
+        const leaseUntil = acquisitionTime + Math.max(1_000, leaseMs);
         const update = await client.query<TaskRow>(`UPDATE tasks SET state = 'leased', task_token = $1,
             lease_owner = $2, lease_until = $3, attempt = attempt + 1,
             started_event_id = NULL, start_request_id = ''
@@ -576,7 +578,7 @@ export class PostgresTaskLifecycleStore {
         const leased = leasedRow ? leasedTask(leasedRow) : undefined;
         if (!leasedRow || !leased) return undefined;
         await this.host.recordTaskQueueMetricEvent(client, namespaceId, taskQueue, kind,
-          'dispatch', now, Number(leasedRow.priority_key), leasedRow.id);
+          'dispatch', acquisitionTime, Number(leasedRow.priority_key), leasedRow.id);
         if (matchingKinds.has(kind as MatchingTaskKind)) {
           await this.host.writeMatchingTaskSnapshot(client, leasedRow, 'leased');
         }

@@ -8,6 +8,7 @@
 import { cassandraInt64 } from './cassandra.js';
 import {
   cassandraHistoryTaskDeletionStatements,
+  type CassandraHistoryTaskDueIndexSource,
   type CassandraHistoryTask,
   type CassandraHistoryTaskQuery,
 } from './cassandra-history-tasks.js';
@@ -35,6 +36,20 @@ import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-his
 interface CassandraHistoryTaskLeaseCandidate extends HistoryTaskRecord {
   storageTask?: CassandraHistoryTask;
   semanticLookupLoaded: boolean;
+}
+
+const historyTaskLeaseCursorLimit = 16_384;
+const historyTaskLeaseDueCandidateLimit = 8_192;
+
+interface CassandraHistoryTaskLeaseDueCursor {
+  pageToken?: string;
+  maximumAvailableAt: number;
+  pendingCandidates: CassandraHistoryTaskLeaseCandidate[];
+}
+
+function dueIndexSourceForTaskKind(kind: NewTask['kind']): CassandraHistoryTaskDueIndexSource {
+  return kind === 'nexus-external' || kind === 'nexus-external-cancel' ||
+    kind === 'nexus-http-callback' || kind === 'worker-command' ? 'outbound' : 'transfer';
 }
 
 function historyTaskCandidateRecord(candidate: CassandraHistoryTaskLeaseCandidate): HistoryTaskRecord {
@@ -228,9 +243,47 @@ export type CassandraPrimaryHistoryTaskQueueHost = Pick<CassandraPrimaryHistoryR
 
 export class CassandraPrimaryHistoryTaskQueue {
   private readonly historyTaskLeaseCursors = new Map<string, HistoryTaskQuery['after']>();
+  private readonly historyTaskLeaseDueCursors = new Map<string, CassandraHistoryTaskLeaseDueCursor>();
+  private readonly historyTaskLeaseDueIndexFallbackCursors = new Set<string>();
+  private historyTaskLeaseDueCandidateCount = 0;
   private historyTaskLeaseShardCursor = 0;
 
   constructor(private readonly host: CassandraPrimaryHistoryTaskQueueHost) {}
+
+  private markHistoryTaskLeaseDueIndexFallback(key: string): void {
+    // Due-index order is (available time, task ID), while the canonical scan resumes by task ID.
+    // Start that scan at its beginning after dropping a page cursor so the two orders cannot skip work.
+    this.historyTaskLeaseCursors.delete(key);
+    this.historyTaskLeaseDueIndexFallbackCursors.delete(key);
+    this.historyTaskLeaseDueIndexFallbackCursors.add(key);
+    while (this.historyTaskLeaseDueIndexFallbackCursors.size > historyTaskLeaseCursorLimit) {
+      const oldest = this.historyTaskLeaseDueIndexFallbackCursors.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.historyTaskLeaseDueIndexFallbackCursors.delete(oldest);
+      this.historyTaskLeaseCursors.delete(oldest);
+    }
+  }
+
+  private saveHistoryTaskLeaseDueCursor(
+    key: string,
+    cursor: CassandraHistoryTaskLeaseDueCursor | undefined,
+  ): void {
+    this.historyTaskLeaseDueCandidateCount -= this.historyTaskLeaseDueCursors.get(key)?.pendingCandidates.length ?? 0;
+    this.historyTaskLeaseDueCursors.delete(key);
+    if (cursor && !this.historyTaskLeaseDueIndexFallbackCursors.has(key) &&
+      (cursor.pendingCandidates.length || cursor.pageToken)) {
+      this.historyTaskLeaseDueCursors.set(key, cursor);
+      this.historyTaskLeaseDueCandidateCount += cursor.pendingCandidates.length;
+    }
+    while (this.historyTaskLeaseDueCursors.size > historyTaskLeaseCursorLimit ||
+      this.historyTaskLeaseDueCandidateCount > historyTaskLeaseDueCandidateLimit) {
+      const oldest = this.historyTaskLeaseDueCursors.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.historyTaskLeaseDueCandidateCount -= this.historyTaskLeaseDueCursors.get(oldest)?.pendingCandidates.length ?? 0;
+      this.historyTaskLeaseDueCursors.delete(oldest);
+      this.markHistoryTaskLeaseDueIndexFallback(oldest);
+    }
+  }
 
   async listHistoryTasks(query: HistoryTaskQuery): Promise<HistoryTaskRecord[]> {
     return (await this.listHistoryTaskCandidates(query, false)).map(historyTaskCandidateRecord);
@@ -391,43 +444,131 @@ export class CassandraPrimaryHistoryTaskQueue {
 
     for (let offset = 0; offset < ownedShards.length; offset += 1) {
       const shardId = ownedShards[(firstShard + offset) % ownedShards.length]!;
-      const cursorKey = `${shardId}:${kind}`;
+      const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
+      const cursorKey = JSON.stringify([shardId, kind, namespaceId, taskQueue]);
       const after = this.historyTaskLeaseCursors.get(cursorKey);
-      const candidates = await this.listHistoryTaskCandidates({
-        shardId,
-        taskKinds: [kind],
-        useFireTime,
-        ...(useFireTime ? {
-          exclusiveMax: { taskId: maximumExclusiveHistoryTaskId.toString(), fireTime: now + 1 },
-        } : {
-          inclusiveMin: { taskId: '1' },
-          exclusiveMax: { taskId: maximumExclusiveHistoryTaskId.toString() },
-        }),
-        ...(after ? { after } : {}),
-        limit: pageSize,
-      }, true);
+      if (after) {
+        this.historyTaskLeaseCursors.delete(cursorKey);
+        this.historyTaskLeaseCursors.set(cursorKey, after);
+      }
+      if (this.historyTaskLeaseDueIndexFallbackCursors.delete(cursorKey)) {
+        this.historyTaskLeaseDueIndexFallbackCursors.add(cursorKey);
+      }
+      const dueSource = dueIndexSourceForTaskKind(kind);
+      const dueIndexComplete = !useFireTime && await this.host.historyTasks.backfillDueIndex(
+        shardId, rangeId, dueSource,
+      );
+      const useDueIndexCursor = dueIndexComplete && !this.historyTaskLeaseDueIndexFallbackCursors.has(cursorKey);
+      let candidates: CassandraHistoryTaskLeaseCandidate[];
+      if (useDueIndexCursor) {
+        let dueCursor = this.historyTaskLeaseDueCursors.get(cursorKey);
+        if (dueCursor && dueCursor.maximumAvailableAt > now) {
+          this.saveHistoryTaskLeaseDueCursor(cursorKey, undefined);
+          dueCursor = undefined;
+        }
+        const maximumAvailableAt = dueCursor?.maximumAvailableAt ?? now;
+        if (dueCursor?.pendingCandidates.length) {
+          candidates = dueCursor.pendingCandidates;
+        } else {
+          const page = await this.host.historyTasks.getDueIndexedTasks(
+            shardId, rangeId, dueSource, maximumAvailableAt, pageSize, dueCursor?.pageToken,
+          );
+          candidates = [];
+          for (const storedTask of page.tasks) {
+            let record = historyTaskRecordFromCassandraTask(storedTask);
+            if (!record) continue;
+            const needsSemanticLookup = storedTask.kind === 'history' && storedTask.historyTaskType === 7 ||
+              storedTask.kind === 'transfer' && record.temporalTaskType !== undefined &&
+                [3, 5, 27].includes(record.temporalTaskType);
+            let storageTask = storedTask;
+            let semanticLookupLoaded = false;
+            if (needsSemanticLookup) {
+              const lookup = await this.host.historyTasks.getTaskLookup(storedTask, record);
+              semanticLookupLoaded = true;
+              if (lookup) storageTask = { ...storedTask, lookup };
+              if (lookup?.taskKind) record = { ...record, kind: lookup.taskKind };
+            }
+            candidates.push({ ...record, storageTask, semanticLookupLoaded });
+          }
+          dueCursor = {
+            maximumAvailableAt,
+            pendingCandidates: candidates,
+            ...(page.nextPageToken ? { pageToken: page.nextPageToken } : {}),
+          };
+          this.saveHistoryTaskLeaseDueCursor(cursorKey, dueCursor);
+        }
+      } else {
+        candidates = await this.listHistoryTaskCandidates({
+          shardId,
+          taskKinds: [kind],
+          useFireTime,
+          ...(useFireTime ? {
+            exclusiveMax: { taskId: maximumExclusiveHistoryTaskId.toString(), fireTime: now + 1 },
+          } : {
+            inclusiveMin: { taskId: '1' },
+            exclusiveMax: { taskId: maximumExclusiveHistoryTaskId.toString() },
+          }),
+          ...(after ? { after } : {}),
+          limit: pageSize,
+        }, true);
+      }
       if (candidates.length === 0) {
         this.historyTaskLeaseCursors.delete(cursorKey);
+        if (!useDueIndexCursor) {
+          this.historyTaskLeaseDueIndexFallbackCursors.delete(cursorKey);
+          this.saveHistoryTaskLeaseDueCursor(cursorKey, undefined);
+        }
         continue;
       }
-      const last = candidates[candidates.length - 1]!;
-      this.historyTaskLeaseCursors.set(cursorKey, {
-        taskId: last.taskId,
-        ...(useFireTime ? { fireTime: last.fireTime } : {}),
-      });
-
       for (const candidate of candidates) {
+        const dueIndexCursorStillActive = useDueIndexCursor &&
+          !this.historyTaskLeaseDueIndexFallbackCursors.has(cursorKey);
+        if (dueIndexCursorStillActive) {
+          const dueCursor = this.historyTaskLeaseDueCursors.get(cursorKey);
+          if (dueCursor?.pendingCandidates[0] === candidate) {
+            this.saveHistoryTaskLeaseDueCursor(cursorKey, {
+              ...dueCursor,
+              pendingCandidates: dueCursor.pendingCandidates.slice(1),
+            });
+          }
+        }
+        if (!useDueIndexCursor || dueIndexCursorStillActive) {
+          this.historyTaskLeaseCursors.delete(cursorKey);
+          this.historyTaskLeaseCursors.set(cursorKey, {
+            taskId: candidate.taskId,
+            ...(useFireTime ? { fireTime: candidate.fireTime } : {}),
+          });
+        }
+        while (this.historyTaskLeaseCursors.size > historyTaskLeaseCursorLimit) {
+          const oldest = this.historyTaskLeaseCursors.keys().next().value as string | undefined;
+          if (oldest === undefined) break;
+          const evictedDueCursor = this.historyTaskLeaseDueCursors.get(oldest);
+          if (evictedDueCursor) {
+            this.historyTaskLeaseDueCandidateCount -= evictedDueCursor.pendingCandidates.length;
+            this.historyTaskLeaseDueCursors.delete(oldest);
+            this.markHistoryTaskLeaseDueIndexFallback(oldest);
+          } else {
+            this.historyTaskLeaseDueIndexFallbackCursors.delete(oldest);
+          }
+          this.historyTaskLeaseCursors.delete(oldest);
+        }
         const record = historyTaskCandidateRecord(candidate);
-        if (record.namespaceId !== namespaceId || record.kind !== kind || record.fireTime > now) continue;
+        if (record.namespaceId !== namespaceId || record.kind !== kind || record.fireTime > now) {
+          continue;
+        }
         let task = candidate.storageTask;
         if (!task) throw new Error('Cassandra History task lease candidate is missing its stored task row');
         if (!candidate.semanticLookupLoaded) {
           const lookup = await this.host.historyTasks.getTaskLookup(task, record);
           if (lookup) task = { ...task, lookup };
         }
-        if (!task || task.lookup?.taskKind !== kind || task.lookup.scheduledEventId === undefined) continue;
+        if (!task || task.lookup?.taskKind !== kind || task.lookup.scheduledEventId === undefined) {
+          continue;
+        }
         if (taskQueue && task.lookup.taskQueue !== taskQueue) continue;
-        if (!taskQueue && kind !== 'worker-command' && task.lookup.taskQueue) continue;
+        if (!taskQueue && kind !== 'worker-command' && task.lookup.taskQueue) {
+          continue;
+        }
         const key = { namespaceId: record.namespaceId, workflowId: record.workflowId, runId: record.runId };
         const leased = await this.host.withWorkflowWriteLock(key, async () => {
           if (!await this.host.isLocalActiveNamespace(namespaceId)) return undefined;
@@ -438,11 +579,14 @@ export class CassandraPrimaryHistoryTaskQueue {
             taskQueue && currentTask.lookup.taskQueue !== taskQueue ||
             !taskQueue && kind !== 'worker-command' && currentTask.lookup.taskQueue) return undefined;
           const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
-          const lease = await this.host.historyTaskLeases.lease(currentTask, owner, boundedLeaseMs, now, rangeId);
+          const leaseNow = Math.max(now, Date.now());
+          if (this.historyTaskAvailableAt(currentTask) > leaseNow) return undefined;
+          const lease = await this.host.historyTaskLeases.lease(currentTask, owner, boundedLeaseMs, leaseNow, rangeId);
           return lease ? { lease, task: currentTask } : undefined;
         });
-        if (!leased) continue;
-        return this.leasedHistoryTask(leased.lease, leased.task, record.fireTime);
+        const leasedTask = leased ? this.leasedHistoryTask(leased.lease, leased.task, record.fireTime) : undefined;
+        if (!leasedTask) continue;
+        return leasedTask;
       }
     }
     return undefined;

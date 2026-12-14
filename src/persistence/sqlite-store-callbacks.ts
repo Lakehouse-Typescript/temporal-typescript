@@ -173,8 +173,8 @@ export class SQLiteCallbackDeliveryStore {
   ): boolean {
     return this.host.db.transaction(() => {
       const task = this.host.db.prepare(`SELECT * FROM tasks
-        WHERE task_token = ? AND task_kind = 'nexus-handler-callback' AND state = 'leased'`)
-        .get(taskToken) as TaskRow | undefined;
+        WHERE task_token = ? AND task_kind = 'nexus-handler-callback' AND state = 'leased' AND lease_until > ?`)
+        .get(taskToken, completedAt) as TaskRow | undefined;
       if (!task?.callback_delivery_id || !task.callback_delivery_attempt) return false;
       this.host.assertNamespaceCanProgress(task.namespace_id);
       const delivery = this.host.db.prepare(`SELECT attempt FROM callback_deliveries
@@ -184,8 +184,9 @@ export class SQLiteCallbackDeliveryStore {
       const state: CallbackDeliveryRecord['state'] = outcome.success ? 'succeeded'
         : outcome.permanentFailure ? 'failed' : 'backing-off';
       const completedTask = this.host.db.prepare(`UPDATE tasks SET state = 'completed',
-        lease_owner = NULL, lease_until = NULL WHERE id = ? AND task_token = ? AND state = 'leased'`)
-        .run(task.id, taskToken);
+        lease_owner = NULL, lease_until = NULL
+        WHERE id = ? AND task_token = ? AND state = 'leased' AND lease_until > ?`)
+        .run(task.id, taskToken, completedAt);
       if (completedTask.changes === 0) return false;
       const updatedDelivery = this.host.db.prepare(`UPDATE callback_deliveries SET state = ?, attempt = ?,
         last_attempt_complete_time = ?, last_attempt_failure_json = ?, next_attempt_schedule_time = ?,
@@ -218,7 +219,7 @@ export class SQLiteCallbackDeliveryStore {
   ): boolean {
     return this.host.db.transaction(() => {
       const delivery = this.host.db.prepare(`SELECT namespace_id, workflow_id, run_id FROM callback_deliveries
-        WHERE id = ? AND lease_owner = ?`).get(id, leaseOwner) as {
+        WHERE id = ? AND lease_owner = ? AND lease_until > ?`).get(id, leaseOwner, completedAt) as {
           namespace_id: string;
           workflow_id: string;
           run_id: string;
@@ -228,8 +229,8 @@ export class SQLiteCallbackDeliveryStore {
       if (outcome.blockedReason) {
         const blocked = this.host.db.prepare(`UPDATE callback_deliveries SET state = 'blocked',
           next_attempt_schedule_time = ?, lease_owner = NULL, lease_until = NULL, blocked_reason = ?
-          WHERE id = ? AND lease_owner = ?`)
-          .run(outcome.retryAt ?? completedAt, outcome.blockedReason, id, leaseOwner);
+          WHERE id = ? AND lease_owner = ? AND lease_until > ?`)
+          .run(outcome.retryAt ?? completedAt, outcome.blockedReason, id, leaseOwner, completedAt);
         if (blocked.changes === 0) return false;
         this.host.queueWorkflowReplicationInsideTransaction({
           namespaceId: delivery.namespace_id,
@@ -243,9 +244,9 @@ export class SQLiteCallbackDeliveryStore {
       const result = this.host.db.prepare(`UPDATE callback_deliveries SET state = ?, attempt = attempt + 1,
         last_attempt_complete_time = ?, last_attempt_failure_json = ?, next_attempt_schedule_time = ?,
         lease_owner = NULL, lease_until = NULL, blocked_reason = ''
-        WHERE id = ? AND lease_owner = ?`)
+        WHERE id = ? AND lease_owner = ? AND lease_until > ?`)
         .run(state, completedAt, outcome.failure ? JSON.stringify(outcome.failure) : null,
-          state === 'backing-off' ? outcome.retryAt ?? completedAt : null, id, leaseOwner);
+          state === 'backing-off' ? outcome.retryAt ?? completedAt : null, id, leaseOwner, completedAt);
       if (result.changes === 0) return false;
       this.host.queueWorkflowReplicationInsideTransaction({
         namespaceId: delivery.namespace_id,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { CassandraHistoryTaskLeaseStore } from '../src/persistence/cassandra-history-task-leases.js';
 import { CassandraHistoryTaskStore, type CassandraHistoryTaskInput } from '../src/persistence/cassandra-history-tasks.js';
 import { encodeCassandraWorkflowStartTask } from '../src/persistence/cassandra-history-task-codec.js';
 import { createFakeHistoryRuntime } from './support/cassandra-fake.js';
@@ -10,6 +11,99 @@ function transferTask(taskId: bigint, key: { namespaceId: string; workflowId: st
     { ...key, kind: 'workflow', taskQueue: 'q', scheduledEventId: 2 }, taskId, 0n, 0,
   );
 }
+
+test('Cassandra History task lease reads keep blob payloads as Buffers', async () => {
+  const { fake, runtime } = await createFakeHistoryRuntime();
+  try {
+    const rangeId = (await runtime.shardCoordinator.ownedShardRangeId(1))!;
+    const key = { namespaceId: randomUUID(), workflowId: 'timer-lease', runId: randomUUID() };
+    const leases = new CassandraHistoryTaskLeaseStore(fake.connection);
+    const tasks = new CassandraHistoryTaskStore(fake.connection);
+    const taskTime = Date.now();
+    const taskInput = encodeCassandraWorkflowStartTask({
+      ...key, kind: 'timer', taskQueue: '', scheduledEventId: 2, availableAt: taskTime,
+    }, 5n, 0n, taskTime);
+    await tasks.addTasks(1, rangeId, [taskInput]);
+    const task = await tasks.getTaskById(1, 'timer', taskInput.taskId, taskTime);
+    assert.ok(task);
+    const lease = await leases.lease(task, 'timer-worker', 30_000, taskTime, rangeId);
+
+    assert.ok(lease);
+    const stored = await leases.getByToken(lease.taskToken);
+    assert.ok(stored);
+    assert.ok(Buffer.isBuffer(stored.payload));
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('Cassandra internal transfer processing leases child-start tasks and dispatches a completable task', async () => {
+  const { fake, runtime } = await createFakeHistoryRuntime();
+  try {
+    const namespaceId = randomUUID();
+    await runtime.ensureNamespace({
+      id: namespaceId, name: 'internal-transfer', description: '', ownerEmail: '',
+      retentionSeconds: 86_400, createdAt: Date.now(),
+    });
+    const rangeId = (await runtime.shardCoordinator.ownedShardRangeId(1))!;
+    const taskKey = { namespaceId, workflowId: 'parent', runId: randomUUID() };
+    const tasks = new CassandraHistoryTaskStore(fake.connection);
+    await tasks.addTasks(1, rangeId, [encodeCassandraWorkflowStartTask({
+      ...taskKey, kind: 'child-start', taskQueue: '', scheduledEventId: 5,
+    }, 5n, 0n, Date.now())]);
+
+    const dispatched: Array<{ taskToken: string; kind: string; scheduledEventId: number }> = [];
+    const result = await runtime.processInternalTransferTasks(Date.now(), async task => {
+      dispatched.push({ taskToken: task.taskToken, kind: task.kind, scheduledEventId: task.scheduledEventId });
+      await runtime.completeTask(task.taskToken);
+    }, 10);
+
+    assert.equal(result.processed, 1);
+    assert.equal(result.failures, 0);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]?.kind, 'child-start');
+    assert.equal(dispatched[0]?.scheduledEventId, 5);
+    assert.deepEqual(await runtime.listHistoryTasks({
+      shardId: 1, taskKinds: ['child-start'], useFireTime: false, limit: 10,
+    }), []);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('Cassandra timer processing leases timer tasks and dispatches a completable task', async () => {
+  const { fake, runtime } = await createFakeHistoryRuntime();
+  try {
+    const namespaceId = randomUUID();
+    await runtime.ensureNamespace({
+      id: namespaceId, name: 'timer-processing', description: '', ownerEmail: '',
+      retentionSeconds: 86_400, createdAt: Date.now(),
+    });
+    const rangeId = (await runtime.shardCoordinator.ownedShardRangeId(1))!;
+    const taskKey = { namespaceId, workflowId: 'timer', runId: randomUUID() };
+    const tasks = new CassandraHistoryTaskStore(fake.connection);
+    await tasks.addTasks(1, rangeId, [encodeCassandraWorkflowStartTask({
+      ...taskKey, kind: 'timer', taskQueue: '', scheduledEventId: 9, availableAt: Date.now() - 1_000,
+    }, 6n, 0n, Date.now())]);
+
+    const dispatched: Array<{ taskToken: string; kind: string; scheduledEventId: number }> = [];
+    const result = await runtime.processTimerTasks(Date.now(), async task => {
+      dispatched.push({ taskToken: task.taskToken, kind: task.kind, scheduledEventId: task.scheduledEventId });
+      await runtime.completeTask(task.taskToken);
+    }, 10);
+
+    assert.equal(result.processed, 1);
+    assert.equal(result.failures, 0);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]?.kind, 'timer');
+    assert.equal(dispatched[0]?.scheduledEventId, 9);
+    assert.deepEqual(await runtime.listHistoryTasks({
+      shardId: 1, taskKinds: ['timer'], useFireTime: true, limit: 10,
+    }), []);
+  } finally {
+    await runtime.close();
+  }
+});
 
 test('Cassandra getTasksForWorkflow reads task payloads by key instead of scanning the shard queue', async () => {
   const { fake, runtime } = await createFakeHistoryRuntime();

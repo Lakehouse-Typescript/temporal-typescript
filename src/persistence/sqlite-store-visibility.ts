@@ -429,6 +429,25 @@ export class SQLiteWorkflowVisibilityStore {
       .run(key.namespaceId, key.workflowId, key.runId, Date.now());
   }
 
+  queueWorkflowVisibilityProjectionBatchInsideTransaction(
+    namespaceId: string,
+    limit: number,
+    availableAt = Date.now(),
+  ): void {
+    if (!this.host.workflowVisibilityOutboxEnabled) return;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      throw new RangeError('Workflow visibility projection batch size must be between 1 and 500');
+    }
+    this.host.db.prepare(`INSERT INTO workflow_visibility_projection_outbox(
+        namespace_id, workflow_id, run_id, revision, available_at
+      ) SELECT namespace_id, workflow_id, run_id, 1, ? FROM workflow_executions
+        WHERE namespace_id = ? ORDER BY workflow_id, run_id LIMIT ?
+      ON CONFLICT(namespace_id, workflow_id, run_id) DO UPDATE SET
+        revision = workflow_visibility_projection_outbox.revision + 1,
+        available_at = excluded.available_at, lease_until = NULL, attempts = 0, last_error = NULL`)
+      .run(availableAt, namespaceId, limit);
+  }
+
   listWorkflows(namespaceId: string, filter: WorkflowFilter, pageSize: number, offset: number): WorkflowRecord[] {
     const { where, values } = this.workflowFilterSql(namespaceId, filter);
     const ordering = this.workflowOrderSql(filter, 'workflow_search_attribute_values', 'executions');

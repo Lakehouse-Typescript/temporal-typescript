@@ -67,6 +67,7 @@ const matchingTaskQueueTypes = [...new Set([
 const taskQueueIndexCacheLimit = 50_000;
 const minimumQueueLockLeaseMs = 5_000;
 const queueLockLeaseGraceMs = 5_000;
+const matchingTaskStartReservationMs = 60_000;
 
 function queueLockLeaseDurationMs(requestTimeoutMs: number | undefined): number {
   const timeoutMs = requestTimeoutMs ?? DEFAULT_CASSANDRA_REQUEST_TIMEOUT_MS;
@@ -1291,6 +1292,24 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         }
         return { changed: false, added: false };
       }
+      const hasActiveLease = existing && !existing.deleted &&
+        (existing.state === 'leased' || existing.state === 'started') && existing.task_token !== null &&
+        existing.lease_until !== null && existing.lease_until > BigInt(Date.now());
+      if (snapshot.state === 'queued' && hasActiveLease) {
+        // Keep the active token valid and let the outbox retry this projection after the lease ends.
+        if (existing.available_at !== null &&
+          BigInt(snapshot.availableAt!) < existing.available_at) {
+          const changed = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET available_at = ?
+            WHERE task_id = ? IF revision = ? AND state = ? AND task_token = ? AND lease_until = ? AND deleted = false`,
+          [BigInt(snapshot.availableAt!), snapshot.id, existing.revision,
+            existing.state, existing.task_token, existing.lease_until], this.connection.conditionalOptions());
+          if (!changed.wasApplied()) continue;
+          if (existing.poll_namespace_id && existing.task_queue) {
+            await this.publishTaskQueueChange(existing.poll_namespace_id, existing.task_queue);
+          }
+        }
+        throw new Error('Task snapshot update is waiting for its active Matching lease to finish');
+      }
       const liveExisting = existing && !existing.deleted ? existing : undefined;
       if (removesTask) {
         const applied = await this.saveTaskTombstone(snapshot.id, BigInt(snapshot.revision), existing);
@@ -1338,12 +1357,23 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           taskPass,
           taskQueueType,
         });
+        const currentLeaseUntil = liveExisting?.lease_until;
+        // History may publish the start after a heartbeat; keep the later expiry for this same token.
+        const preservesCurrentLease = Boolean(liveExisting && snapshot.state === 'leased' &&
+          snapshot.startedEventId !== undefined && snapshot.startedEventId !== null &&
+          liveExisting.task_token !== null && liveExisting.task_token === row.task_token &&
+          liveExisting.lease_owner !== null && (liveExisting.state === 'leased' || liveExisting.state === 'started') &&
+          currentLeaseUntil !== null && currentLeaseUntil !== undefined);
+        if (preservesCurrentLease && currentLeaseUntil !== null && currentLeaseUntil !== undefined &&
+          currentLeaseUntil > (row.lease_until ?? 0n)) {
+          row.lease_until = currentLeaseUntil;
+        }
         saveAttemptInFlight = true;
-        const applied = await this.saveTaskRow(row, existing);
+        const applied = await this.saveTaskRow(row, existing, preservesCurrentLease);
         saveAttemptInFlight = false;
         if (!applied) continue;
         rowSaved = true;
-        if (liveExisting) await this.deleteTaskIndexes(liveExisting);
+        if (liveExisting) await this.deleteTaskIndexes(liveExisting, preservesCurrentLease);
         if (liveExisting && metadataChanged) await this.advanceSubqueueAck(liveExisting, snapshot.id);
         await this.writeTaskIndexes(row);
         subqueueIndexWritten = true;
@@ -1355,7 +1385,9 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         }
         const latest = await this.getTaskById(snapshot.id);
         if (latest && latest.revision > row.revision) {
-          await this.deleteTaskIndexes(row);
+          const latestKeepsTaskToken = !latest.deleted && (latest.state === 'leased' || latest.state === 'started') &&
+            row.task_token !== null && latest.task_token === row.task_token;
+          await this.deleteTaskIndexes(row, latestKeepsTaskToken);
           if (!latest.deleted) await this.writeTaskIndexes(latest);
           await this.clearPendingTaskPassWritesForTask(latest);
         } else {
@@ -2349,8 +2381,9 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         return undefined;
       }
     }
+    const leaseCheckNow = Math.max(now, Date.now());
     if (!row || row.deleted || (row.state !== 'leased' && row.state !== 'started') || row.task_token !== taskToken ||
-      !row.lease_owner || row.lease_until === null || row.lease_until <= BigInt(now) ||
+      !row.lease_owner || row.lease_until === null || row.lease_until <= BigInt(leaseCheckNow) ||
       row.history_revision !== BigInt(expectedHistoryRevision) || row.revision !== BigInt(expectedHistoryRevision)) {
       return undefined;
     }
@@ -2358,6 +2391,53 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       task: toLeasedTask(row, taskToken, row.lease_owner, safeNumber(row.lease_until, 'task lease expiration'),
         row.attempt ?? 0),
       snapshot: matchingTaskSnapshotFromRow(row),
+    };
+  }
+
+  async reserveTaskStart(
+    taskId: string,
+    taskToken: string,
+    expectedHistoryRevision: number,
+    now = Date.now(),
+  ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined> {
+    this.assertOpen();
+    if (!taskId || !taskToken || !Number.isSafeInteger(expectedHistoryRevision) || expectedHistoryRevision < 1 ||
+      !Number.isSafeInteger(now) || now < 0) return undefined;
+    const row = await this.getTaskById(taskId);
+    if (row) {
+      const deletedNamespaces = await this.deletedTaskNamespaces(row);
+      if (deletedNamespaces.length > 0) {
+        await this.tombstoneTaskForDeletedNamespace(taskId, deletedNamespaces);
+        return undefined;
+      }
+    }
+    if (!row || row.deleted || row.state !== 'leased' || row.task_token !== taskToken || !row.lease_owner ||
+      row.lease_until === null || row.history_revision !== BigInt(expectedHistoryRevision) ||
+      row.revision !== BigInt(expectedHistoryRevision)) return undefined;
+    const reservationNow = Math.max(now, Date.now());
+    const currentLeaseUntil = cassandraInt64(row.lease_until, 'task lease expiration');
+    if (currentLeaseUntil <= BigInt(reservationNow)) return undefined;
+    if (!Number.isSafeInteger(reservationNow + matchingTaskStartReservationMs)) {
+      throw new RangeError('Cassandra Matching task start reservation is outside the safe integer range');
+    }
+    const nextLeaseUntil = BigInt(Math.max(
+      safeNumber(currentLeaseUntil, 'task lease expiration'), reservationNow + matchingTaskStartReservationMs,
+    ));
+    if (nextLeaseUntil > currentLeaseUntil) {
+      const changed = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET lease_until = ?
+        WHERE task_id = ? IF revision = ? AND history_revision = ? AND task_token = ?
+          AND state = 'leased' AND lease_until = ? AND deleted = false`,
+      [nextLeaseUntil, taskId, row.revision, row.history_revision, taskToken, currentLeaseUntil],
+      this.connection.conditionalOptions());
+      if (!changed.wasApplied()) return undefined;
+    }
+    const reservedRow = { ...row, lease_until: nextLeaseUntil };
+    await this.writeTaskExpiryIndexes(reservedRow);
+    if (nextLeaseUntil > currentLeaseUntil) await this.deleteTaskExpiryIndexes(row);
+    return {
+      task: toLeasedTask(reservedRow, taskToken, row.lease_owner, safeNumber(nextLeaseUntil, 'task lease expiration'),
+        row.attempt ?? 0),
+      snapshot: matchingTaskSnapshotFromRow(reservedRow),
     };
   }
 
@@ -2378,29 +2458,40 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     );
     const taskId = indexed.rows[0]?.task_id;
     if (typeof taskId !== 'string' || !taskId) return false;
-    const row = await this.getTaskById(taskId);
-    if (row) {
-      const deletedNamespaces = await this.deletedTaskNamespaces(row);
-      if (deletedNamespaces.length > 0) {
-        await this.tombstoneTaskForDeletedNamespace(taskId, deletedNamespaces);
+    // A start projection can advance revision/state without replacing the token, so retry on the current row.
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const row = await this.getTaskById(taskId);
+      if (row) {
+        const deletedNamespaces = await this.deletedTaskNamespaces(row);
+        if (deletedNamespaces.length > 0) {
+          await this.tombstoneTaskForDeletedNamespace(taskId, deletedNamespaces);
+          return false;
+        }
+      }
+      if (!row || row.deleted || (row.state !== 'leased' && row.state !== 'started') || row.task_kind !== 'activity' ||
+        row.task_token !== taskToken || row.namespace_id !== key.namespaceId || row.workflow_id !== key.workflowId ||
+        row.run_id !== key.runId || row.scheduled_event_id !== BigInt(scheduledEventId) || row.lease_until === null) {
         return false;
       }
+      const currentLeaseUntil = cassandraInt64(row.lease_until, 'task lease expiration');
+      const renewalNow = Math.max(now, Date.now());
+      if (currentLeaseUntil <= BigInt(renewalNow)) return false;
+      if (leaseMs > 0 && !Number.isSafeInteger(renewalNow + leaseMs)) {
+        throw new RangeError('Cassandra Matching activity task lease expiration is outside the safe integer range');
+      }
+      const nextLeaseUntil = leaseMs === 0 ? currentLeaseUntil : BigInt(renewalNow + leaseMs);
+      if (nextLeaseUntil <= currentLeaseUntil) return true;
+      const changed = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET lease_until = ?
+        WHERE task_id = ? IF revision = ? AND task_token = ? AND state = ? AND lease_until = ? AND deleted = false`,
+      [nextLeaseUntil, row.task_id, row.revision, taskToken, row.state, currentLeaseUntil],
+      this.connection.conditionalOptions());
+      if (!changed.wasApplied()) continue;
+      const renewedRow = { ...row, lease_until: nextLeaseUntil };
+      await this.writeTaskExpiryIndexes(renewedRow);
+      await this.deleteTaskExpiryIndexes(row);
+      return true;
     }
-    if (!row || row.deleted || row.state !== 'leased' || row.task_kind !== 'activity' ||
-      row.task_token !== taskToken || row.namespace_id !== key.namespaceId || row.workflow_id !== key.workflowId ||
-      row.run_id !== key.runId || row.scheduled_event_id !== BigInt(scheduledEventId) || row.lease_until === null) return false;
-    const currentLeaseUntil = cassandraInt64(row.lease_until, 'task lease expiration');
-    const nextLeaseUntil = leaseMs === 0 ? currentLeaseUntil : BigInt(now + leaseMs);
-    if (leaseMs > 0 && !Number.isSafeInteger(now + leaseMs)) {
-      throw new RangeError('Cassandra Matching activity task lease expiration is outside the safe integer range');
-    }
-    const changed = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET lease_until = ?
-      WHERE task_id = ? IF revision = ? AND task_token = ? AND state = 'leased' AND lease_until = ? AND deleted = false`,
-    [nextLeaseUntil, row.task_id, row.revision, taskToken, currentLeaseUntil], this.connection.conditionalOptions());
-    if (!changed.wasApplied()) return false;
-    await this.deleteTaskStateIndexes(row);
-    await this.writeTaskIndexes({ ...row, lease_until: nextLeaseUntil });
-    return true;
+    return false;
   }
 
   async releaseTask(taskId: string, taskToken: string): Promise<void> {
@@ -2587,7 +2678,11 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     return result.wasApplied();
   }
 
-  private async saveTaskRow(row: CassandraMatchingTaskRow, previous: CassandraMatchingTaskRow | undefined): Promise<boolean> {
+  private async saveTaskRow(
+    row: CassandraMatchingTaskRow,
+    previous: CassandraMatchingTaskRow | undefined,
+    guardLeaseState = false,
+  ): Promise<boolean> {
     const values = taskIdColumns.map(column => row[column] ?? null);
     if (!previous) {
       const columns = ['task_id', ...taskIdColumns];
@@ -2597,8 +2692,15 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       return result.wasApplied();
     }
     const assignments = taskIdColumns.map(column => `${column} = ?`).join(', ');
+    const leaseCondition = guardLeaseState
+      ? ' AND state = ? AND task_token = ? AND lease_owner = ? AND lease_until = ?'
+      : '';
+    const leaseParameters = guardLeaseState
+      ? [previous.state, previous.task_token, previous.lease_owner, previous.lease_until]
+      : [];
     const result = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET ${assignments}
-      WHERE task_id = ? IF revision = ?`, [...values, row.task_id, previous.revision], this.connection.conditionalOptions());
+      WHERE task_id = ? IF revision = ?${leaseCondition}`,
+    [...values, row.task_id, previous.revision, ...leaseParameters], this.connection.conditionalOptions());
     return result.wasApplied();
   }
 
@@ -2646,23 +2748,45 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue, taskQueueType,
         row.partition_id, row.priority_key, row.available_at, row.task_id, row.revision, row.created_at]));
     }
-    if (row.state === 'leased' && row.lease_until !== null) {
-      indexWrites.push(this.connection.execute(`INSERT INTO ts_matching_tasks_by_expiry(
-          bucket, lease_until, task_id, revision
-        ) VALUES (?, ?, ?, ?)`, [bucket, row.lease_until, row.task_id, row.revision]));
-      if (row.poll_namespace_id && row.task_queue && row.task_kind && row.partition_id !== null &&
-        row.priority_key !== null && row.created_at !== null) {
-        indexWrites.push(this.connection.execute(`INSERT INTO ts_matching_tasks_by_queue_expiry(
-            namespace_id, task_queue, task_queue_type, partition_id, priority_key, lease_until,
-            task_id, revision, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue, taskQueueType,
-          row.partition_id, row.priority_key, row.lease_until, row.task_id, row.revision, row.created_at]));
-      }
-    }
+    indexWrites.push(this.writeTaskExpiryIndexes(row));
     await Promise.all(indexWrites);
   }
 
-  private async deleteTaskStateIndexes(row: CassandraMatchingTaskRow): Promise<void> {
+  private async writeTaskExpiryIndexes(row: CassandraMatchingTaskRow): Promise<void> {
+    if (row.deleted || row.state !== 'leased' || row.lease_until === null) return;
+    const writes: Promise<unknown>[] = [this.connection.execute(`INSERT INTO ts_matching_tasks_by_expiry(
+        bucket, lease_until, task_id, revision
+      ) VALUES (?, ?, ?, ?)`, [bucketFor(row.task_id), row.lease_until, row.task_id, row.revision])];
+    if (row.poll_namespace_id && row.task_queue && row.task_kind && row.partition_id !== null &&
+      row.priority_key !== null && row.created_at !== null) {
+      writes.push(this.connection.execute(`INSERT INTO ts_matching_tasks_by_queue_expiry(
+          namespace_id, task_queue, task_queue_type, partition_id, priority_key, lease_until,
+          task_id, revision, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue,
+        matchingTaskQueueType(row.task_kind), row.partition_id, row.priority_key, row.lease_until,
+        row.task_id, row.revision, row.created_at]));
+    }
+    await Promise.all(writes);
+  }
+
+  private async deleteTaskExpiryIndexes(row: CassandraMatchingTaskRow): Promise<void> {
+    if (row.state !== 'leased' || row.lease_until === null) return;
+    const deletes: Promise<unknown>[] = [this.connection.execute(`DELETE FROM ts_matching_tasks_by_expiry
+        WHERE bucket = ? AND lease_until = ? AND task_id = ? AND revision = ?`,
+    [bucketFor(row.task_id), row.lease_until, row.task_id, row.revision])];
+    if (row.poll_namespace_id && row.task_queue && row.task_kind && row.partition_id !== null &&
+      row.priority_key !== null) {
+      deletes.push(this.connection.execute(`DELETE FROM ts_matching_tasks_by_queue_expiry
+          WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
+            AND priority_key = ? AND lease_until = ? AND task_id = ? AND revision = ?`, [
+        row.poll_namespace_id, row.task_queue, matchingTaskQueueType(row.task_kind), row.partition_id,
+        row.priority_key, row.lease_until, row.task_id, row.revision,
+      ]));
+    }
+    await Promise.all(deletes);
+  }
+
+  private async deleteTaskStateIndexes(row: CassandraMatchingTaskRow, preserveTaskTokenIndex = false): Promise<void> {
     const bucket = bucketFor(row.task_id);
     const deletes: Promise<unknown>[] = [];
     if (row.state === 'queued' && row.poll_namespace_id && row.task_queue && row.task_kind &&
@@ -2686,21 +2810,8 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         ]));
       }
     }
-    if (row.state === 'leased' && row.lease_until !== null) {
-      deletes.push(this.connection.execute(`DELETE FROM ts_matching_tasks_by_expiry
-        WHERE bucket = ? AND lease_until = ? AND task_id = ? AND revision = ?`,
-      [bucket, row.lease_until, row.task_id, row.revision]));
-      if (row.poll_namespace_id && row.task_queue && row.task_kind && row.partition_id !== null &&
-        row.priority_key !== null) {
-        deletes.push(this.connection.execute(`DELETE FROM ts_matching_tasks_by_queue_expiry
-          WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
-            AND priority_key = ? AND lease_until = ? AND task_id = ? AND revision = ?`, [
-          row.poll_namespace_id, row.task_queue, matchingTaskQueueType(row.task_kind), row.partition_id,
-          row.priority_key, row.lease_until, row.task_id, row.revision,
-        ]));
-      }
-    }
-    if (row.task_token) deletes.push(this.deleteTaskTokenIndex(row.task_token, row.task_id));
+    deletes.push(this.deleteTaskExpiryIndexes(row));
+    if (row.task_token && !preserveTaskTokenIndex) deletes.push(this.deleteTaskTokenIndex(row.task_token, row.task_id));
     if (row.history_shard_id !== null && row.namespace_id && row.workflow_id && row.run_id &&
       row.task_kind && row.scheduled_event_id !== null) {
       deletes.push(this.connection.execute(`DELETE FROM ts_matching_tasks_by_workflow
@@ -2717,8 +2828,8 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       [taskToken, taskId], this.connection.conditionalOptions());
   }
 
-  private async deleteTaskIndexes(row: CassandraMatchingTaskRow): Promise<void> {
-    await this.deleteTaskStateIndexes(row);
+  private async deleteTaskIndexes(row: CassandraMatchingTaskRow, preserveTaskTokenIndex = false): Promise<void> {
+    await this.deleteTaskStateIndexes(row, preserveTaskTokenIndex);
     if (!row.poll_namespace_id || !row.task_queue || !row.task_kind || row.partition_id === null ||
       row.priority_key === null || row.fairness_key === null || row.created_at === null ||
       row.subqueue_index === null || row.task_pass === null || row.temporal_task_id === null) return;

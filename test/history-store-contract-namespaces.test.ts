@@ -200,7 +200,7 @@ historyContract('soft delete, restore and restore progress follow the conditiona
   assert.equal(await store.restoreNamespace(randomUUID(), running('x', 0)), false);
 });
 
-historyContract('deleteNamespace hides the namespace and processDueNamespaceDeletions removes it with its workflows and resources',
+historyContract('deleteNamespace hides the namespace, deletes its resources, and finalizes after Matching cleanup',
   async ({ store, namespace }) => {
     const key = workflowKey(namespace.id, 'doomed');
     assert.equal(await store.startWorkflow(workflowStart(key)), true);
@@ -219,7 +219,11 @@ historyContract('deleteNamespace hides the namespace and processDueNamespaceDele
     const reused = await store.ensureNamespace(newNamespace({ name: namespace.name }));
     assert.notEqual(reused.id, namespace.id);
 
-    assert.equal(await store.processDueNamespaceDeletions(Date.now(), 10), 1);
+    const deletionTime = Date.now();
+    assert.equal(await store.processDueNamespaceDeletions(deletionTime, 10), 1);
+    const matchingCleanupTime = Date.now();
+    assert.deepEqual(await store.listDueNamespaceMatchingCleanups(matchingCleanupTime, 10), [namespace.id]);
+    assert.equal(await store.finalizeNamespaceDeletion(namespace.id, matchingCleanupTime), true);
     assert.equal(await store.getNamespaceById(namespace.id), undefined);
     assert.equal(await store.getWorkflow(key), undefined);
     assert.equal(await store.getSchedule(namespace.id, 'doomed-schedule'), undefined);
@@ -232,9 +236,14 @@ historyContract('a delayed namespace deletion keeps the namespace row until the 
   const now = Date.now();
   assert.equal(await store.deleteNamespace(namespace.id, `delayed-${namespace.id}`, 60_000), true);
   assert.equal(await store.processDueNamespaceDeletions(now, 10), 1, 'resources are deleted first');
-  assert.equal(await store.processDueNamespaceDeletions(now + 59_999, 10), 0, 'the row waits for the delay');
-  assert.equal(await store.processDueNamespaceDeletions(now + 60_000, 10), 1, 'then the namespace row is removed');
-  assert.equal(await store.processDueNamespaceDeletions(now + 60_000, 10), 0);
+  const deletionCompletedAt = Date.now();
+  assert.deepEqual(await store.listDueNamespaceMatchingCleanups(deletionCompletedAt + 30_000, 10), [],
+    'the row waits for the delay');
+  const matchingCleanupTime = deletionCompletedAt + 90_000;
+  assert.deepEqual(await store.listDueNamespaceMatchingCleanups(matchingCleanupTime, 10), [namespace.id]);
+  assert.equal(await store.finalizeNamespaceDeletion(namespace.id, matchingCleanupTime), true,
+    'Matching cleanup is followed by removing the namespace row');
+  assert.deepEqual(await store.listDueNamespaceMatchingCleanups(now + 60_000, 10), []);
   assert.equal(await store.getNamespaceById(namespace.id), undefined);
 
   // Restoring a deleted namespace is not possible; restoring after resources were removed is undone by delete.
@@ -253,7 +262,9 @@ historyContract('a deleted namespace stays readable by ID under its temporary na
     assert.equal((await store.getNamespaceByName(`deleted-${namespace.id}`))?.id, namespace.id);
     assert.equal(await store.processDueNamespaceDeletions(now, 10), 1);
     assert.equal((await store.getNamespaceById(namespace.id))?.state, 3, 'kept while the delete delay runs');
-    assert.equal(await store.processDueNamespaceDeletions(now + 60_000, 10), 1);
+  const matchingCleanupTime = Date.now() + 90_000;
+  assert.deepEqual(await store.listDueNamespaceMatchingCleanups(matchingCleanupTime, 10), [namespace.id]);
+  assert.equal(await store.finalizeNamespaceDeletion(namespace.id, matchingCleanupTime), true);
     assert.equal(await store.getNamespaceById(namespace.id), undefined);
   });
 

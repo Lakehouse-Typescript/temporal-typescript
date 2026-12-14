@@ -539,8 +539,6 @@ export class CassandraPrimaryRetention {
         });
         if (hasArchivedWorkflows) continue;
         if (await this.host.replicationOutbox.hasPendingForNamespace(namespace.id, this.host.historyShardCount)) continue;
-        const deleteAfter = now + lifecycle.deleteDelayMs;
-        if (!Number.isSafeInteger(deleteAfter)) throw new RangeError('Cassandra namespace deletion deadline is too large');
         const clearedLifecycle = await this.host.withNamespaceWriteLock(namespace.id, async () => {
           if (await this.host.replicationOutbox.hasPendingForNamespace(namespace.id, this.host.historyShardCount)) return undefined;
           for (const shardId of ownedShards) {
@@ -555,6 +553,8 @@ export class CassandraPrimaryRetention {
           if ((await this.host.chasm.listNamespaceBusinessKeys(namespace.id)).length > 0) return undefined;
           await this.deleteNamespaceScopedResources(namespace.id);
           await this.host.enqueueNamespaceReplicationMarker(namespace.id);
+          const deleteAfter = Math.max(now, Date.now()) + lifecycle!.deleteDelayMs;
+          if (!Number.isSafeInteger(deleteAfter)) throw new RangeError('Cassandra namespace deletion deadline is too large');
           await this.host.namespaces.markNamespaceResourcesDeleted(namespace.id, deleteAfter);
           return this.host.namespaces.getNamespaceDeletionLifecycle(namespace.id);
         });

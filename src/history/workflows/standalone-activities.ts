@@ -13,7 +13,11 @@ import type { temporal as Temporal } from '@temporalio/proto';
 import { createHash, randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
 import { temporal } from '../../temporal-proto.js';
-import { compareStringsOrdinal } from '../../string-order.js';
+import {
+  compareVisibilityStrings,
+  standaloneExecutionSortOrderVersion,
+  visibilitySortOrderVersion,
+} from '../../visibility-order.js';
 import type {
   ActivityExecutionPrincipalRecord,
   ActivityExecutionStateRecord,
@@ -804,7 +808,9 @@ export class StandaloneActivities {
   async listActivityExecutions(request: ApiRequest<Temporal.api.workflowservice.v1.IListActivityExecutionsRequest>): Promise<unknown> {
     const namespace = await this.host.getNamespaceAsync(request.namespace);
     const query = String(request.query ?? '');
-    const requestIdentity = JSON.stringify([namespace.id, 'activity-visibility', query]);
+    const requestIdentity = JSON.stringify([
+      namespace.id, 'activity-visibility', query, visibilitySortOrderVersion, standaloneExecutionSortOrderVersion,
+    ]);
     const pageState = this.host.visibilityListPageState(
       request.nextPageToken as Uint8Array | undefined,
       true,
@@ -988,12 +994,10 @@ export class StandaloneActivities {
       ? plan.orderBy
       : [{ attributeName: 'StartTime', attributeType: 0, direction: 'DESC' as const }];
     const compareValues = (left: WorkflowSortValue, right: WorkflowSortValue): number => {
-      if (left === null || right === null) return left === right ? 0 : left === null ? -1 : 1;
+      if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
       if (typeof left === 'number' && typeof right === 'number') return left - right;
       if (typeof left === 'boolean' && typeof right === 'boolean') return Number(left) - Number(right);
-      const leftText = String(left);
-      const rightText = String(right);
-      return leftText === rightText ? 0 : leftText < rightText ? -1 : 1;
+      return compareVisibilityStrings(String(left), String(right));
     };
     matches.sort((left, right) => {
       for (const order of orderBy) {
@@ -1002,8 +1006,8 @@ export class StandaloneActivities {
         const difference = compareValues(leftValue, rightValue);
         if (difference) return order.direction === 'ASC' ? difference : -difference;
       }
-      return compareStringsOrdinal(left.runId, right.runId) ||
-        compareStringsOrdinal(left.activityId, right.activityId);
+      return compareVisibilityStrings(left.runId, right.runId) ||
+        compareVisibilityStrings(left.activityId, right.activityId);
     });
 
     const page = matches.slice(offset, offset + pageSize).map(match => match.info);

@@ -9,6 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { types } from 'cassandra-driver';
+import { forEachConcurrent } from '../async-concurrency.js';
 import { cassandraInt64, type CassandraStatement } from './cassandra.js';
 import type { CassandraHistoryTaskInput } from './cassandra-history-tasks.js';
 import type { CassandraReplicationSnapshotReceipt } from './cassandra-history-replication-outbox.js';
@@ -192,6 +193,8 @@ export class CassandraPrimaryReplicationInbound {
       resources.set(property, { entries, primaryKey });
     }
     const clusterSearchAttributes = validateReplicatedClusterSearchAttributes(resourceObject.clusterSearchAttributes);
+    const previousNamespaceAttributeTypes = await this.host.workflowVisibility
+      .listNamespaceCustomSearchAttributes(namespaceId);
 
     const rows = function* (property: string): Generator<Record<string, unknown>> {
       const resource = resources.get(property);
@@ -451,6 +454,9 @@ export class CassandraPrimaryReplicationInbound {
     return { compatibilityByQueue, rulesByQueue };
     };
     const { compatibilityByQueue, rulesByQueue } = await buildStatements(false);
+    const nextNamespaceAttributeTypes = Object.fromEntries([...rows('customSearchAttributes')].map(row => [
+      String(row.attribute_name), Number(row.attribute_type),
+    ]));
     const emptyRules: Array<Record<string, unknown>> = [];
 
     for await (const deployment of this.host.streamNamespaceReplicationRows(`SELECT deployment_name FROM ts_worker_deployments_by_namespace
@@ -509,11 +515,26 @@ export class CassandraPrimaryReplicationInbound {
     }
 
     await buildStatements(true);
+    const removedNamespaceAttributeTypes = Object.fromEntries(Object.entries(previousNamespaceAttributeTypes)
+      .filter(([name, type]) => nextNamespaceAttributeTypes[name] !== type));
+    let removedClusterAttributeTypes: Record<string, number> = {};
     if (clusterSearchAttributes) {
-      await this.host.workflowVisibility.applyReplicatedClusterCustomSearchAttributes(
+      removedClusterAttributeTypes = await this.host.workflowVisibility.applyReplicatedClusterCustomSearchAttributes(
         clusterSearchAttributes.attributes,
         clusterSearchAttributes.conflictVersion,
       );
+    }
+    if (Object.keys(removedNamespaceAttributeTypes).length) {
+      await this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntries(
+        namespaceId, removedNamespaceAttributeTypes,
+      );
+    }
+    if (Object.keys(removedClusterAttributeTypes).length) {
+      const namespaces = await this.host.namespaces.listNamespaces();
+      await forEachConcurrent(namespaces, 2, namespace =>
+        this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntries(
+          namespace.id, removedClusterAttributeTypes,
+        ));
     }
   }
 

@@ -7,6 +7,7 @@
 | `npm test` | Every `test/*.test.ts` file: unit tests, in-process service tests, and the end-to-end suite against SQLite | Nothing |
 | `npm run test:coverage` | The same tests with Node's built-in coverage over `src/`, failing below the line threshold set in `package.json` | Node.js 22.8 or newer |
 | `npm run test:databases` | The end-to-end, SQL and store contract suites against PostgreSQL and MySQL | The environment variables below |
+| `npm run test:integrations` | Live Cassandra and search Visibility end-to-end checks, plus split-role and two-cluster PostgreSQL tests when configured | Optional service URLs below |
 
 Tests use the Node.js test runner (`node:test`) with `tsx`, so there is no separate build step. To run one file or one test:
 
@@ -42,7 +43,23 @@ Set `TEMPORAL_E2E_DEBUG=1` to echo the server's output. The harness lives in `te
 
 ## Cassandra
 
-There is no Cassandra server in CI. `test/support/cassandra-fake.ts` implements the driver interface in memory and enforces Cassandra's rules on the statements it receives: a conditional batch must touch a single table and partition, `SELECT DISTINCT` may only select partition-key columns, and oversized batches are rejected. Cassandra tests run the real store code against it.
+`test/support/cassandra-fake.ts` implements the driver interface in memory and enforces Cassandra's rules on the statements it receives: a conditional batch must touch a single table and partition, `SELECT DISTINCT` may only select partition-key columns, and oversized batches are rejected. `npm run test:integrations` adds the real server suite against Cassandra when `TEMPORAL_TEST_CASSANDRA_CONTACT_POINTS` is set. It creates and drops a unique test keyspace for the run.
+
+## Search Visibility and distributed deployments
+
+Set the following values to run the live-service checks. Search tests use a fresh PostgreSQL database and a unique search index; the helper drops both after the server stops.
+
+```sh
+export TEMPORAL_TEST_POSTGRES_URL=postgres://temporal:temporal@127.0.0.1:5432/postgres
+export TEMPORAL_TEST_CASSANDRA_CONTACT_POINTS=127.0.0.1
+export TEMPORAL_TEST_VISIBILITY_DRIVER=elasticsearch # or opensearch
+export TEMPORAL_TEST_VISIBILITY_URL=http://127.0.0.1:9200
+npm run test:integrations
+```
+
+The distributed suite starts API, two History hosts, two Matching hosts, and a Worker over shared PostgreSQL databases, then completes an Activity workflow through the public API. It also starts two independent PostgreSQL clusters, replicates a global namespace and workflow history, performs failover, and verifies replication in the new direction.
+
+The [Optional integrations workflow](../.github/workflows/integrations.yml) runs these live checks on demand, with pinned Cassandra, Elasticsearch, and OpenSearch services. Select one integration or run the full matrix from the Actions page.
 
 ## Benchmarks
 

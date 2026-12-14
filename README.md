@@ -2,7 +2,7 @@
 
 A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
 
-> **Status: pre-1.0.** SQLite, PostgreSQL, and MySQL have end-to-end coverage. The [support matrix](#support-matrix) describes how each backend and deployment mode is verified.
+> **v1.0.0.** Production-ready support covers SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
@@ -42,13 +42,14 @@ Batch activity operations preserve their per-target idempotency keys across Hist
 
 | Area | State | How it is verified |
 | --- | --- | --- |
-| SQLite persistence (single process) | Supported | Unit tests and the end-to-end suite on every change |
-| PostgreSQL persistence | Supported | End-to-end suite against PostgreSQL 16 in CI (also run against 18) |
-| MySQL 8.0 persistence | Supported; first start on an empty database takes one to three minutes while the schema is created | End-to-end suite against MySQL 8.0 in CI |
-| Cassandra persistence | Experimental | Contract tests verify generated CQL against Cassandra's batch and query rules; cluster integration coverage is planned |
-| Elasticsearch / OpenSearch Visibility | Experimental | Verified by unit tests |
-| Multi-host deployment (separate API, History, Matching, Worker roles) | Experimental | Unit tests verify shard ownership and routing |
-| Cross-cluster replication | Experimental | Covered by unit tests |
+| SQLite persistence (single process) | Production-ready | Unit tests and live end-to-end tests on every change |
+| PostgreSQL persistence | Production-ready | Live end-to-end and database contract tests against PostgreSQL 16 in CI |
+| MySQL 8.0 persistence | Production-ready; first start on an empty database takes one to three minutes while the schema is created | Live end-to-end and database contract tests against MySQL 8.0 in CI |
+| Cassandra persistence | Production-ready | Store contracts plus live end-to-end tests against Cassandra 5.0.9 |
+| Elasticsearch Visibility | Production-ready | Live end-to-end tests against Elasticsearch 9.6.0 |
+| OpenSearch Visibility | Production-ready | Live end-to-end tests against OpenSearch 3.10.1 |
+| Multi-host deployment (separate API, History, Matching, Worker roles) | Production-ready | Live split-role test against PostgreSQL 16 |
+| Cross-cluster replication | Production-ready | Live two-cluster test covering namespace and workflow replication, failover, and replication in the new direction |
 
 The end-to-end suite (`test/e2e.test.ts`) starts the real server process and drives it over gRPC. For each backend it covers activities and event references, list pagination, durable timers, signals, parent-close policy, and restart with graceful shutdown.
 
@@ -82,4 +83,4 @@ npm run build            # compile to dist/
 npm run bench            # throughput and history-length benchmark
 ```
 
-`npm run test:databases` runs the end-to-end, SQL and store contract suites against PostgreSQL and MySQL; see [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build and the unit and SQLite end-to-end tests on Node.js 22 and 24 (with the coverage threshold and an `npm audit` of runtime dependencies on 24), and `test:databases` against PostgreSQL 16 and MySQL 8.0 on Node.js 24. Benchmarks and Cassandra against a real server are not run in CI. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
+`npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL; see [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on Node.js 22 and 24 (with the coverage threshold and an `npm audit` of runtime dependencies on 24), plus `test:databases` against PostgreSQL 16 and MySQL 8.0 on Node.js 24. The on-demand [Optional integrations workflow](.github/workflows/integrations.yml) verifies Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.

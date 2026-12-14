@@ -1705,8 +1705,26 @@ export class TemporalWorkflowService {
     return this.dueTasks.maybeDispatchWorkflowHeartbeatNotification(key, appendedInputEvents);
   }
 
-  processDueTimers(): Promise<number> {
-    return this.dueTasks.processDueTimers();
+  processDueTimers(options: {
+    skipInternalTransferTasks?: boolean;
+    skipTimerAndTimeoutTasks?: boolean;
+  } = {}): Promise<number> {
+    return this.dueTasks.processDueTimers(options);
+  }
+
+  processCassandraTimerTask(task: LeasedTask): Promise<void> {
+    return this.dueTasks.processCassandraTimerTask(task);
+  }
+
+  processCassandraInternalTransferTask(task: LeasedTask): Promise<void> {
+    switch (task.kind) {
+      case 'child-start': return this.processChildStartTask(task);
+      case 'child-close': return this.processChildCloseTask(task);
+      case 'parent-close': return this.processParentCloseTask(task);
+      case 'external-signal':
+      case 'external-cancel': return this.processExternalWorkflowTask(task);
+      default: throw new TypeError(`Unsupported Cassandra internal transfer task kind: ${task.kind}`);
+    }
   }
 
   processDueWorkflowRetention(now: number, limit: number): Promise<number> {

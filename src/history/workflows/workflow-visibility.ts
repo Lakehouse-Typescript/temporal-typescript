@@ -77,6 +77,7 @@ import {
   workflowStatus,
 } from './workflow-service-support.js';
 import { assertRunIdFormat } from './history-page-tokens.js';
+import { compareVisibilityStrings, visibilitySortOrderVersion } from '../../visibility-order.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 
 /** Members of TemporalWorkflowService that WorkflowVisibility uses; see WorkflowServiceHost. */
@@ -399,6 +400,9 @@ export class WorkflowVisibility {
     if (!token?.length) return { mode: allowCursor ? 'cursor' : 'offset', offset: 0, queryTime: Date.now() };
     const tokenText = Buffer.from(token).toString('utf8');
     if (/^\d+$/.test(tokenText)) {
+      if (requestIdentity !== undefined) {
+        throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken does not match this workflow list request');
+      }
       const offset = Number(tokenText);
       if (Number.isSafeInteger(offset)) return { mode: 'offset', offset, queryTime: Date.now() };
     } else {
@@ -428,7 +432,7 @@ export class WorkflowVisibility {
         const matchesRequest = requestIdentity === undefined ||
           (parsed.requestHash !== undefined
             ? parsed.requestHash === hashPageRequestIdentity(requestIdentity)
-            : parsed.request === undefined || parsed.request === requestIdentity);
+            : parsed.request === requestIdentity);
         if (matchesRequest &&
           Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(queryTime) && queryTime > 0) {
           return { mode: 'offset', offset, queryTime };
@@ -442,7 +446,9 @@ export class WorkflowVisibility {
 
   async listWorkflowExecutions(request: ApiRequest<Temporal.api.workflowservice.v1.IListWorkflowExecutionsRequest>): Promise<unknown> {
     const namespace = await this.host.getNamespaceAsync(request.namespace);
-    const requestIdentity = JSON.stringify([namespace.id, 'visibility', String(request.query ?? '')]);
+    const requestIdentity = JSON.stringify([
+      namespace.id, 'visibility', String(request.query ?? ''), visibilitySortOrderVersion,
+    ]);
     const page = this.visibilityListPageState(
       request.nextPageToken as Uint8Array | undefined,
       true,
@@ -465,7 +471,7 @@ export class WorkflowVisibility {
   async listAdminExecutions(request: AdminExecutionsRequest): Promise<unknown> {
     const namespaceName = String(request.namespace ?? '').trim();
     const query = String(request.query ?? '');
-    const requestIdentity = JSON.stringify([namespaceName, query]);
+    const requestIdentity = JSON.stringify([namespaceName, query, visibilitySortOrderVersion]);
     const page = this.adminExecutionListPageState(request.nextPageToken, requestIdentity);
     const namespace = namespaceName ? await this.host.getNamespaceAsync(namespaceName) : undefined;
     const filter = namespace
@@ -640,7 +646,7 @@ export class WorkflowVisibility {
           value: this.workflowStatusGroupValue(workflowExecutionStatus), count,
         }))
       : (await this.countVisibilityWorkflowsBySearchAttribute(namespace.id, filter, groupByAttribute))
-        .sort((left, right) => left.value < right.value ? -1 : left.value > right.value ? 1 : 0);
+        .sort((left, right) => compareVisibilityStrings(left.value, right.value));
     const responseGroups = groups.map(({ value, count }) => ({
       groupValues: [{
         metadata: { encoding: Buffer.from('json/plain') },
@@ -731,7 +737,8 @@ export class WorkflowVisibility {
     visibilityPageMode?: 'cursor' | 'offset',
   ): Promise<unknown> {
     const pageSize = boundedPageSize(requestedSize);
-    const requestIdentity = visibilityRequestIdentity ?? JSON.stringify([namespace.id, filter]);
+    const requestIdentity = visibilityRequestIdentity ??
+      JSON.stringify([namespace.id, filter, visibilitySortOrderVersion]);
     const page = visibilityPageMode === undefined
       ? this.visibilityListPageState(nextPageToken, true, requestIdentity)
       : {

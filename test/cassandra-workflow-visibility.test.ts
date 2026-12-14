@@ -20,8 +20,10 @@ import { EventType, historyEvent } from '../src/history/events.js';
 import { CassandraHistoryShardStore, commitCassandraHistoryShardBatch } from '../src/persistence/cassandra-history-shards.js';
 import { CassandraRowType } from '../src/persistence/cassandra-row-types.js';
 import type { CassandraStatement } from '../src/persistence/cassandra.js';
+import type { CassandraDecodedWorkflowRecord } from '../src/persistence/cassandra-workflow-record-codec.js';
 import {
   CassandraWorkflowVisibilityStore,
+  WorkflowVisibilityHistoryDocumentBuilder,
   visibilitySortIndexKey,
   workflowVisibilitySearchAttributeConflictVersion,
   workflowVisibilitySortIndexBucket,
@@ -81,6 +83,25 @@ function document(workflow: WorkflowRecord, attributes: readonly Attribute[] = [
     bool_value: typeof attribute.value === 'boolean' ? attribute.value : null,
   })));
 }
+
+test('Cassandra visibility snapshots omit internal history branch metadata', () => {
+  const workflow: CassandraDecodedWorkflowRecord = {
+    ...record(randomUUID(), 'visibility-snapshot'),
+    currentHistoryBranchToken: Buffer.from('branch-token'),
+    historyVersionHistories: {
+      currentVersionHistoryIndex: 0,
+      histories: [{
+        branchToken: Buffer.from('branch-token'),
+        items: [{ eventId: 1n, version: 2n }],
+      }],
+    },
+  };
+  const snapshot = new WorkflowVisibilityHistoryDocumentBuilder({}).build(workflow);
+
+  assert.equal(Object.hasOwn(snapshot, 'currentHistoryBranchToken'), false);
+  assert.equal(Object.hasOwn(snapshot, 'historyVersionHistories'), false);
+  assert.doesNotThrow(() => JSON.stringify(snapshot));
+});
 
 function keyOf(value: WorkflowKey): WorkflowKey {
   return { namespaceId: value.namespaceId, workflowId: value.workflowId, runId: value.runId };
@@ -241,6 +262,14 @@ test('the projection outbox leases due items, reschedules retries and removes co
     'the claim honours its limit');
   assert.deepEqual((await store.claimShard(1, rangeId, 5_000, 500, 10)).items,
     [{ ...b, revision: 2, attempts: 0, leaseUntil: 5_500 }]);
+});
+
+test('keyword sort keys follow Cassandra UTF-8 byte ordering for Unicode', () => {
+  const privateBmp = visibilitySortIndexKey('\uE000', KEYWORD);
+  const supplementary = visibilitySortIndexKey('\u{10000}', KEYWORD);
+  assert.equal(privateBmp, 'v00000004:0ee8080');
+  assert.equal(supplementary, 'v00000004:0f0908080');
+  assert.ok(privateBmp < supplementary);
 });
 
 test('outbox writes from a stale shard owner are rejected while the new owner proceeds', async t => {
@@ -578,7 +607,7 @@ test('sticky-queue and sort indexes are rebuilt for documents that predate them'
     ['legacy-plain', 2n], ['legacy-sticky', 4n],
   ], 'sort entries are backfilled at the document revision');
   assert.deepEqual(fake.dump('ts_workflow_visibility_sort_index_state').map(row => [row.index_version, row.attribute_conflict_version]),
-    [[2, workflowVisibilitySearchAttributeConflictVersion(0n, 0n)]]);
+    [[4, workflowVisibilitySearchAttributeConflictVersion(0n, 0n)]]);
 
   await project(store, 5, document({ ...sticky, stickyTaskQueue: '' }));
   assert.deepEqual(await store.listStickyQueueWorkflows(namespaceId, 'host-9', true), []);
@@ -676,6 +705,23 @@ test('ORDER BY custom Search Attributes pages through values with missing values
   assert.deepEqual(page.cursors, [{ sortValues: [1, runId(5), 'sa-4'] }], 'custom-order cursors end with RunId and WorkflowId');
 });
 
+test('ORDER BY keyword Search Attributes preserves UTF-8 ordering across pages', async () => {
+  const fake = await createFakeCassandra();
+  const store = new CassandraWorkflowVisibilityStore(fake.connection);
+  const namespaceId = randomUUID();
+  assert.equal(await store.addCustomSearchAttributes(namespaceId, { UnicodeKeyword: KEYWORD }), true);
+  for (const [index, value] of ['\u{10000}', '\uE000'].entries()) {
+    await project(store, 1, document(record(namespaceId, `unicode-${index}`, { runId: runId(index + 1) }), [
+      { name: 'UnicodeKeyword', type: KEYWORD, value },
+    ]));
+  }
+  const ordered = async (direction: 'ASC' | 'DESC') => names((await listAll(store, [namespaceId], {
+    orderBy: [{ attributeName: 'UnicodeKeyword', attributeType: KEYWORD, direction }],
+  }, 1)).workflows);
+  assert.deepEqual(await ordered('ASC'), ['unicode-1', 'unicode-0']);
+  assert.deepEqual(await ordered('DESC'), ['unicode-0', 'unicode-1']);
+});
+
 test('a query without ORDER BY lists open workflows first, then closed ones by close time, and follows a close', async () => {
   const fake = await createFakeCassandra();
   const store = new CassandraWorkflowVisibilityStore(fake.connection);
@@ -755,6 +801,7 @@ test('archived sort indexes are projected at the History length and deleted on p
   const store = new CassandraWorkflowVisibilityStore(fake.connection);
   const namespaceId = randomUUID();
   const customTypes = { CustomKeywordField: KEYWORD };
+  assert.equal(await store.addCustomSearchAttributes(namespaceId, customTypes), true);
   const archived = [3_000, 1_000, 2_000].map((closeTime, index) => document(
     closed(record(namespaceId, `archived-${index}`, { runId: runId(index), nextEventId: 10 + index }), closeTime),
     [{ name: 'CustomKeywordField', type: KEYWORD, value: `v${index}` }],
@@ -825,7 +872,7 @@ test('a namespace Search Attribute registry is created once, rejects duplicates 
   assert.deepEqual(registry(fake, table), [['{"CustomKeywordField":2,"CustomBoolField":5}', 1n]]);
   assert.deepEqual(plain(await store.listCustomSearchAttributes(other)), {}, 'registries are per namespace');
   assert.deepEqual(fake.dump('ts_workflow_visibility_sort_index_state').map(row => [row.index_version, row.attribute_conflict_version]),
-    [[2, workflowVisibilitySearchAttributeConflictVersion(1n, 0n)]], 'registration brings the sort index to the registry version');
+    [[4, workflowVisibilitySearchAttributeConflictVersion(1n, 0n)]], 'registration brings the sort index to the registry version');
 
   for (const attributes of [{ ' Padded': KEYWORD }, { '': KEYWORD }, { Unspecified: 0 }, { Unknown: 99 }, { Fraction: 2.5 }]) {
     await assert.rejects(store.addCustomSearchAttributes(namespaceId, attributes), {

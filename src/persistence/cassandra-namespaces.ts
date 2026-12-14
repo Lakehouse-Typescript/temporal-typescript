@@ -1633,6 +1633,46 @@ export class CassandraNamespaceStore {
     return records.sort((left, right) => compareStringsOrdinal(left.name, right.name));
   }
 
+  async listNamespaceReplicationTargetsPage(
+    afterName: string,
+    pageSize: number,
+  ): Promise<{
+    namespaces: Array<Pick<NamespaceRecord, 'id' | 'name' | 'isGlobalNamespace' | 'replicationConfig'>>;
+    cursor: string;
+    hasMore: boolean;
+  }> {
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+      throw new TypeError('Cassandra namespace page size must be an integer between 1 and 500');
+    }
+    const result = await this.connection.execute(`SELECT id, name, detail, detail_encoding, is_global_namespace
+      FROM namespaces WHERE namespaces_partition = ? AND name > ? LIMIT ?`,
+    [this.namespacePartition, afterName, pageSize + 1], { fetchSize: pageSize + 1 });
+    const rows = result.rows.slice(0, pageSize);
+    const namespaces: Array<Pick<NamespaceRecord, 'id' | 'name' | 'isGlobalNamespace' | 'replicationConfig'>> = [];
+    for (const row of rows) {
+      const name = String(row.name ?? '');
+      if (!name || name === NAMESPACE_METADATA_RECORD_NAME) continue;
+      const id = uuidString(row.id, 'namespace ID');
+      const record = decodeNamespace(
+        bytes(row.detail, 'namespace detail'), String(row.detail_encoding ?? ''),
+        id, name, Boolean(row.is_global_namespace),
+      );
+      if (record.state === 3) continue;
+      namespaces.push({
+        id: record.id,
+        name: record.name,
+        isGlobalNamespace: record.isGlobalNamespace,
+        replicationConfig: record.replicationConfig,
+      });
+    }
+    const lastRowName = rows[rows.length - 1]?.name;
+    return {
+      namespaces,
+      cursor: lastRowName === undefined ? afterName : String(lastRowName),
+      hasMore: result.rows.length > pageSize,
+    };
+  }
+
   private async ensureIdMapping(idValue: string, name: string): Promise<void> {
     const id = uuid(idValue, 'namespace ID');
     const result = await this.connection.execute(

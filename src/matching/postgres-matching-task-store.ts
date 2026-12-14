@@ -801,6 +801,10 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
 
     let changedNamespaceId: string | undefined = snapshot.pollNamespaceId;
     let changedTaskQueue: string | undefined = snapshot.taskQueue;
+    let activeLeaseDeferred = false;
+    let activeLeaseAvailabilityChanged = false;
+    let activeLeaseNamespaceId: string | undefined;
+    let activeLeaseTaskQueue: string | undefined;
     const outcome = await this.transaction(async client => {
       if (!removesTask) {
         for (const namespaceId of new Set([snapshot.namespaceId, snapshot.pollNamespaceId].sort())) {
@@ -821,6 +825,21 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
       const needsMetadataRefresh = Boolean(existing &&
         (existing.temporal_task_id === null || BigInt(existing.task_pass) === 0n));
       if (existingVersion !== undefined && existingVersion >= snapshot.revision && !needsMetadataRefresh) {
+        return { changed: false, added: false };
+      }
+      const hasActiveLease = existing && (existing.state === 'leased' || existing.state === 'started') &&
+        existing.task_token !== null && existing.lease_until !== null && existing.lease_until > Date.now();
+      if (snapshot.state === 'queued' && hasActiveLease) {
+        // Keep the active token valid and let the outbox retry this projection after the lease ends.
+        const nextAvailableAt = Math.min(existing.available_at, snapshot.availableAt!);
+        if (nextAvailableAt < existing.available_at) {
+          await client.query('UPDATE matching_tasks SET available_at = $1 WHERE id = $2',
+            [nextAvailableAt, snapshot.id]);
+          activeLeaseAvailabilityChanged = true;
+        }
+        activeLeaseNamespaceId = existing.poll_namespace_id;
+        activeLeaseTaskQueue = existing.task_queue;
+        activeLeaseDeferred = true;
         return { changed: false, added: false };
       }
       if (existingVersion === undefined) {
@@ -927,6 +946,12 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
       ]);
       return { changed: true, added: !existing };
     });
+    if (activeLeaseAvailabilityChanged && activeLeaseNamespaceId && activeLeaseTaskQueue) {
+      await this.publishTaskQueueChange(activeLeaseNamespaceId, activeLeaseTaskQueue);
+    }
+    if (activeLeaseDeferred) {
+      throw new Error('Task snapshot update is waiting for its active Matching lease to finish');
+    }
     if (outcome.changed && changedNamespaceId && changedTaskQueue) {
       await this.publishTaskQueueChange(changedNamespaceId, changedTaskQueue);
     }

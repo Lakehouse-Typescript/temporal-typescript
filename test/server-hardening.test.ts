@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import {
@@ -9,20 +8,6 @@ import {
   type ServerProcess,
 } from './support/server-process.js';
 import { replicationRequestPath, signReplicationRequest } from '../src/transport/replication-auth.js';
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      server.close(() => {
-        if (address && typeof address === 'object') resolve(address.port);
-        else reject(new Error('Unable to allocate a test port'));
-      });
-    });
-  });
-}
 
 function sqliteEnvironment(dataDirectory: string): Record<string, string> {
   return {
@@ -47,16 +32,13 @@ test('refuses to start with a malformed port instead of binding a random one', a
 describe('server process hardening', () => {
   const data = temporaryDataDirectory();
   const replicationSecret = 'r'.repeat(40);
-  let httpPort = 0;
   let server: ServerProcess | undefined;
 
   before(async () => {
-    httpPort = await freePort();
     server = await launchServer({
       dataDirectory: data.path,
       environment: {
         ...sqliteEnvironment(data.path),
-        TEMPORAL_HTTP_PORT: String(httpPort),
         TEMPORAL_REPLICATION_SHARED_SECRET: replicationSecret,
         TEMPORAL_NEXUS_CALLBACK_RPS_PER_NAMESPACE: '1',
         TEMPORAL_NEXUS_CALLBACK_BURST_PER_NAMESPACE: '2',
@@ -77,7 +59,7 @@ describe('server process hardening', () => {
   });
 
   test('rejects unsigned and replayed replication requests before applying them', async () => {
-    const url = `http://127.0.0.1:${httpPort}${replicationRequestPath}`;
+    const url = `${server!.httpUrl}${replicationRequestPath}`;
     const unsigned = await fetch(url, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
     assert.equal(unsigned.status, 401);
     const body = JSON.stringify({ senderClusterName: 'east', snapshotSequence: 1 });
@@ -96,7 +78,7 @@ describe('server process hardening', () => {
   });
 
   test('rate limits Nexus callbacks per namespace and caps their size', async () => {
-    const url = `http://127.0.0.1:${httpPort}/namespaces/callback-ns/nexus/callback`;
+    const url = `${server!.httpUrl}/namespaces/callback-ns/nexus/callback`;
     const tooLarge = await fetch(url, { method: 'POST', body: Buffer.alloc(1024 * 1024 + 1) });
     assert.equal(tooLarge.status, 413);
     let limited: Response | undefined;
@@ -107,7 +89,7 @@ describe('server process hardening', () => {
     }
     assert.ok(limited, 'callbacks beyond the namespace burst are rejected');
     assert.ok(Number(limited.headers.get('retry-after')) >= 1);
-    const other = await fetch(`http://127.0.0.1:${httpPort}/namespaces/other-ns/nexus/callback`, { method: 'POST', body: '{}' });
+    const other = await fetch(`${server!.httpUrl}/namespaces/other-ns/nexus/callback`, { method: 'POST', body: '{}' });
     assert.notEqual(other.status, 429, 'other namespaces have their own budget');
   });
 

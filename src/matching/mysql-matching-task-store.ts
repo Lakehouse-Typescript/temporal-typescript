@@ -171,6 +171,19 @@ function translateCreateTable(sql: string): string {
   const additionalIndexes: string[] = [];
   let keyIndex = 0;
 
+  statement = statement.replace(/(^[ \t]*)([a-z_][\w]*)([ \t]+[^,\n]*?)\s+PRIMARY\s+KEY(?=\s*(?:,|$))/gim,
+    (constraint, indentation: string, column: string, definition: string) => {
+      if (compactTextColumns.has(column.toLowerCase())) return constraint;
+      const keyName = `__temporal_primary_hash_${keyIndex}`;
+      const lookupName = `__temporal_primary_lookup_${keyIndex}`;
+      keyIndex += 1;
+      generatedColumns.push(`${keyName} BINARY(32) GENERATED ALWAYS AS (${hashColumnsExpression([column])}) STORED`);
+      additionalIndexes.push(`PRIMARY KEY (${quoteIdentifier(keyName)})`);
+      additionalIndexes.push(`KEY ${quoteIdentifier(lookupName)} (${mysqlIndexColumns([column])})`);
+      const notNull = /\bNOT\s+NULL\b/i.test(definition) ? '' : ' NOT NULL';
+      return `${indentation}${column}${definition}${notNull}`;
+    });
+
   statement = statement.replace(/\bPRIMARY\s+KEY\s*\(([^)]+)\)/gi, (constraint, columnList: string) => {
     const columns = columnList.split(',').map(column => stripIdentifier(column.trim()));
     if (columns.length === 1 && compactTextColumns.has(columns[0]!.toLowerCase())) return constraint;

@@ -1,12 +1,12 @@
 {
   "name": "temporal-typescript",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
-  "description": "A TypeScript implementation of the Temporal service",
+  "description": "A Temporal-compatible workflow server with durable history and task delivery.",
   "license": "Apache-2.0",
   "keywords": ["temporal", "workflow", "durable-execution", "server"],
   "bin": {
-    "temporal-typescript": "./bin/temporal-typescript.js"
+    "temporal-typescript": "bin/temporal-typescript.js"
   },
   "files": [
     "bin/",
@@ -14,6 +14,7 @@
     "src/",
     "docs/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
@@ -31,7 +32,8 @@
     "check": "npm run lint && npm run typecheck && npm run typecheck:tests && npm test",
     "test": "tsx --test test/*.test.ts",
     "test:coverage": "node --import tsx --test --experimental-test-coverage --test-coverage-include='src/**/*.ts' --test-coverage-lines=66 test/*.test.ts",
-    "test:databases": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts 'test/{sql,mysql,postgres}-*.test.ts' 'test/*-contract*.test.ts' test/versioning-search-attribute-folds.test.ts test/history-read-cache.test.ts test/matching-task-outbox-deletes.test.ts test/outbox-pending-indexes.test.ts",
+    "test:databases": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts 'test/{sql,mysql,postgres}-*.test.ts' 'test/*-contract*.test.ts' test/versioning-search-attribute-folds.test.ts test/history-read-cache.test.ts test/matching-task-outbox-deletes.test.ts test/outbox-pending-indexes.test.ts",
+    "test:integrations": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts",
     "start": "node dist/server.js",
     "prepack": "npm run build"
   },
@@ -72,7 +74,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Lakehouse-Typescript/temporal-typescript.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/temporal-typescript.git"
   },
   "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript#readme",
   "bugs": {

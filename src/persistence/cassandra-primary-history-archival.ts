@@ -12,6 +12,7 @@ import { cassandraInt64, type CassandraStatement } from './cassandra.js';
 import { commitCassandraHistoryShardBatch } from './cassandra-history-shards.js';
 import {
   visibilitySortIndexKey,
+  sortableVisibilityAttributeTypes,
   workflowVisibilityOrderValue,
   workflowVisibilitySortIndexBucket,
   type WorkflowVisibilityAttributeOrder,
@@ -42,6 +43,7 @@ import {
 import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-history-runtime-host.js';
 
 const ARCHIVED_WORKFLOW_READ_CONCURRENCY = 8;
+const ARCHIVED_VISIBILITY_SORT_INDEX_VERSION = 4;
 
 export interface CassandraArchivedWorkflowPayload {
   formatVersion: 1;
@@ -270,23 +272,74 @@ export class CassandraPrimaryArchival {
       index_version?: unknown;
       attribute_conflict_version?: unknown;
     } | undefined;
-    if (state && Number(state.index_version) >= 2 &&
+    if (state && Number(state.index_version) >= ARCHIVED_VISIBILITY_SORT_INDEX_VERSION &&
+      cassandraInt64(state.attribute_conflict_version, 'archived Visibility index attribute version') === attributeConflictVersion) {
+      return;
+    }
+    await this.host.workflowVisibility.withVisibilitySortIndexMutationLock(
+      namespaceIdValue,
+      assertLockHeld => this.ensureArchivedVisibilitySortIndexInitializedWhileLocked(
+        namespaceId, namespaceIdValue, assertLockHeld,
+      ),
+    );
+  }
+
+  private async ensureArchivedVisibilitySortIndexInitializedWhileLocked(
+    namespaceId: types.Uuid,
+    namespaceIdValue: string,
+    assertLockHeld: () => void,
+  ): Promise<void> {
+    assertLockHeld();
+    const attributeVersionResult = await this.host.connection.execute(`SELECT conflict_version
+      FROM ts_custom_search_attributes_by_namespace WHERE namespace_id = ?`, [namespaceId]);
+    const attributeVersionRow = attributeVersionResult.rows[0] as { conflict_version?: unknown } | undefined;
+    const attributeVersion = attributeVersionRow
+      ? cassandraInt64(attributeVersionRow.conflict_version, 'Search Attributes conflict version')
+      : 0n;
+    const clusterRegistry = this.host.clusterSearchAttributesEnabled
+      ? await this.host.workflowVisibility.listClusterCustomSearchAttributes()
+      : { attributes: {}, conflictVersion: 0 };
+    const attributeConflictVersion = workflowVisibilitySearchAttributeConflictVersion(
+      attributeVersion,
+      BigInt(clusterRegistry.conflictVersion),
+    );
+    const stateResult = await this.host.connection.execute(`SELECT index_version, attribute_conflict_version
+      FROM ts_workflow_archived_visibility_sort_index_state WHERE namespace_id = ?`, [namespaceId]);
+    const state = stateResult.rows[0] as {
+      index_version?: unknown;
+      attribute_conflict_version?: unknown;
+    } | undefined;
+    if (state && Number(state.index_version) >= ARCHIVED_VISIBILITY_SORT_INDEX_VERSION &&
       cassandraInt64(state.attribute_conflict_version, 'archived Visibility index attribute version') === attributeConflictVersion) {
       return;
     }
 
     const customTypes = await this.host.listCustomSearchAttributes(namespaceIdValue);
-    await this.forEachArchivedWorkflowPayloadLegacy(namespaceIdValue, true, async item => {
-      const indexStatement = archivedWorkflowKeyIndexInsertStatement(item.key);
-      await this.host.connection.execute(indexStatement.query, indexStatement.parameters ?? []);
-      if (item.payload.complete) {
-        await this.host.workflowVisibility.projectArchivedVisibilitySortIndex(
-          item.key, item.payload.document, customTypes,
+    const attributeTypes = sortableVisibilityAttributeTypes(customTypes);
+    try {
+      await this.forEachArchivedWorkflowPayloadLegacy(namespaceIdValue, true, async item => {
+        assertLockHeld();
+        const indexStatement = archivedWorkflowKeyIndexInsertStatement(item.key);
+        await this.host.connection.execute(indexStatement.query, indexStatement.parameters ?? []);
+        if (item.payload.complete) {
+          await this.host.workflowVisibility.projectArchivedVisibilitySortIndex(
+            item.key, item.payload.document, customTypes, false,
+          );
+        }
+      });
+      await this.host.workflowVisibility.removeLegacyKeywordVisibilitySortIndexEntries(
+        namespaceIdValue, 1, attributeTypes, assertLockHeld,
+      );
+    } finally {
+      if (Object.keys(customTypes).length) {
+        await this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntriesWhileLocked(
+          namespaceIdValue, customTypes, assertLockHeld,
         );
       }
-    });
+    }
 
     for (let attempt = 0; attempt < 32; attempt += 1) {
+      assertLockHeld();
       const selected = await this.host.connection.execute(`SELECT index_version, attribute_conflict_version
         FROM ts_workflow_archived_visibility_sort_index_state WHERE namespace_id = ?`, [namespaceId]);
       const current = selected.rows[0] as {
@@ -296,7 +349,11 @@ export class CassandraPrimaryArchival {
       if (!current) {
         const inserted = await this.host.connection.execute(`INSERT INTO ts_workflow_archived_visibility_sort_index_state(
             namespace_id, index_version, attribute_conflict_version
-          ) VALUES (?, 2, ?) IF NOT EXISTS`, [namespaceId, attributeConflictVersion], this.host.connection.conditionalOptions());
+          ) VALUES (?, ?, ?) IF NOT EXISTS`, [
+          namespaceId,
+          ARCHIVED_VISIBILITY_SORT_INDEX_VERSION,
+          attributeConflictVersion,
+        ], this.host.connection.conditionalOptions());
         if (inserted.wasApplied()) return;
         continue;
       }
@@ -307,10 +364,12 @@ export class CassandraPrimaryArchival {
       if (!Number.isSafeInteger(currentVersion) || currentVersion < 0) {
         throw new TypeError('Cassandra archived Visibility index version is invalid');
       }
-      if (currentVersion >= 2 && currentAttributeVersion === attributeConflictVersion) return;
+      if (currentVersion >= ARCHIVED_VISIBILITY_SORT_INDEX_VERSION &&
+        currentAttributeVersion === attributeConflictVersion) return;
       const updated = await this.host.connection.execute(`UPDATE ts_workflow_archived_visibility_sort_index_state
-          SET index_version = 2, attribute_conflict_version = ? WHERE namespace_id = ?
+          SET index_version = ?, attribute_conflict_version = ? WHERE namespace_id = ?
             IF index_version = ? AND attribute_conflict_version = ?`, [
+        ARCHIVED_VISIBILITY_SORT_INDEX_VERSION,
         attributeConflictVersion,
         namespaceId,
         current.index_version,

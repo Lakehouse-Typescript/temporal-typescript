@@ -3658,6 +3658,8 @@ export class SQLiteEventStore implements EventStore {
       clusterSearchAttributesInsideTransaction: (...args) => store.namespaces.clusterSearchAttributesInsideTransaction(...args),
       writeClusterSearchAttributesInsideTransaction: (...args) => store.namespaces.writeClusterSearchAttributesInsideTransaction(...args),
       queueWorkflowVisibilityProjectionInsideTransaction: (...args) => store.visibility.queueWorkflowVisibilityProjectionInsideTransaction(...args),
+      queueWorkflowVisibilityProjectionBatchInsideTransaction: (...args) =>
+        store.visibility.queueWorkflowVisibilityProjectionBatchInsideTransaction(...args),
       recordTaskQueueMetricEvent: (...args) => store.taskQueues.recordTaskQueueMetricEvent(...args),
       getTaskQueueConfig: (...args) => store.taskQueues.getTaskQueueConfig(...args),
       listChasmNodes: (...args) => store.chasm.listChasmNodes(...args),

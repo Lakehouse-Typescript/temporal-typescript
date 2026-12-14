@@ -1164,14 +1164,14 @@ export class PostgresReplicationStore {
     options: { conflictColumns?: string[] } = {},
   ): Promise<void> {
     const allowedTables = new Set([
-      'namespace_lifecycle', 'workflow_executions', 'workflow_events', 'workflow_history_batches',
+      'namespace_lifecycle', 'workflow_executions', 'workflow_events', 'workflow_history_batches', 'workflow_buffered_events',
       'archived_workflow_executions', 'archived_workflow_events', 'archived_workflow_history_batches',
       'tasks', 'activity_heartbeats', 'activity_pause_states',
       'activity_execution_states', 'activity_execution_requests', 'activity_execution_options', 'scheduled_activity_options',
       'workflow_rule_applications', 'callback_deliveries',
       ...namespaceReplicationTableSpecs.map(spec => spec.table),
     ]);
-    if (!allowedTables.has(table)) throw new Error('Replication snapshot referenced an unsupported table');
+    if (!allowedTables.has(table)) throw new Error(`Replication snapshot referenced an unsupported table: ${table}`);
     if (!rows.length) return;
     const metadata = await client.query<{ column_name: string; data_type: string }>(`SELECT column_name, data_type
       FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, [table]);

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import {
   type Client,
   type ServiceError,
 } from '@grpc/grpc-js';
-import { workflowServiceDefinition } from '../../src/transport/proto-service.js';
+import { adminServiceDefinition, workflowServiceDefinition } from '../../src/transport/proto-service.js';
 import { createFreshDatabase, sqlTestUrl, type FreshDatabase, type SqlBackend } from '../sql-test-databases.js';
 
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -61,6 +62,143 @@ export function availableBackends(): BackendConfig[] {
   });
   if (sqlTestUrl('postgres')) backends.push(sqlBackend('postgres'));
   if (sqlTestUrl('mysql')) backends.push(sqlBackend('mysql', 300_000));
+
+  const cassandraContactPoints = process.env.TEMPORAL_TEST_CASSANDRA_CONTACT_POINTS?.trim();
+  if (cassandraContactPoints) {
+    const contactPoints = cassandraContactPoints.split(',').map(value => value.trim()).filter(Boolean);
+    const port = Number(process.env.TEMPORAL_TEST_CASSANDRA_PORT ?? 9042);
+    const localDataCenter = process.env.TEMPORAL_TEST_CASSANDRA_LOCAL_DATACENTER?.trim() || 'datacenter1';
+    const username = process.env.TEMPORAL_TEST_CASSANDRA_USERNAME;
+    const password = process.env.TEMPORAL_TEST_CASSANDRA_PASSWORD;
+    let keyspace: string | undefined;
+    backends.push({
+      name: 'cassandra',
+      startupTimeoutMs: 300_000,
+      environment: async () => {
+        const { Client, auth } = await import('cassandra-driver');
+        const keyspaceName = `tt_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+        keyspace = keyspaceName;
+        const client = new Client({
+          contactPoints,
+          localDataCenter,
+          protocolOptions: { port },
+          socketOptions: { connectTimeout: 5_000 },
+          ...(username !== undefined ? { authProvider: new auth.PlainTextAuthProvider(username, password ?? '') } : {}),
+        });
+        try {
+          await client.connect();
+          await client.execute(`CREATE KEYSPACE "${keyspaceName}" WITH replication =
+            {'class': 'SimpleStrategy', 'replication_factor': 1}`);
+        } catch (error) {
+          await client.shutdown();
+          keyspace = undefined;
+          throw error;
+        }
+        await client.shutdown();
+        return {
+          TEMPORAL_PERSISTENCE_DRIVER: 'cassandra',
+          TEMPORAL_CASSANDRA_CONTACT_POINTS: contactPoints.join(','),
+          TEMPORAL_CASSANDRA_PORT: String(port),
+          TEMPORAL_CASSANDRA_LOCAL_DATACENTER: localDataCenter,
+          TEMPORAL_CASSANDRA_KEYSPACE: keyspaceName,
+          ...(username !== undefined ? { TEMPORAL_CASSANDRA_USERNAME: username } : {}),
+          ...(password !== undefined ? { TEMPORAL_CASSANDRA_PASSWORD: password } : {}),
+        };
+      },
+      release: async () => {
+        const keyspaceName = keyspace;
+        if (!keyspaceName) return;
+        const { Client, auth } = await import('cassandra-driver');
+        const client = new Client({
+          contactPoints,
+          localDataCenter,
+          protocolOptions: { port },
+          socketOptions: { connectTimeout: 5_000, readTimeout: 60_000 },
+          ...(username !== undefined ? { authProvider: new auth.PlainTextAuthProvider(username, password ?? '') } : {}),
+        });
+        try {
+          await client.connect();
+          await client.execute(`DROP KEYSPACE IF EXISTS "${keyspaceName}"`);
+        } finally {
+          await client.shutdown();
+          keyspace = undefined;
+        }
+      },
+    });
+  }
+
+  const visibilityDriver = process.env.TEMPORAL_TEST_VISIBILITY_DRIVER?.trim().toLowerCase();
+  const visibilityUrl = process.env.TEMPORAL_TEST_VISIBILITY_URL?.trim();
+  if (sqlTestUrl('postgres') && visibilityUrl &&
+    (visibilityDriver === 'elasticsearch' || visibilityDriver === 'opensearch')) {
+    let database: FreshDatabase | undefined;
+    let index: string | undefined;
+    backends.push({
+      name: `postgres + ${visibilityDriver} visibility`,
+      startupTimeoutMs: 300_000,
+      environment: async () => {
+        const username = process.env.TEMPORAL_TEST_VISIBILITY_USERNAME;
+        const password = process.env.TEMPORAL_TEST_VISIBILITY_PASSWORD;
+        const token = process.env.TEMPORAL_TEST_VISIBILITY_TOKEN;
+        const headers = new Headers();
+        if (token) headers.set('authorization', `Bearer ${token}`);
+        else if (username !== undefined) headers.set('authorization',
+          `Basic ${Buffer.from(`${username}:${password ?? ''}`).toString('base64')}`);
+        const deadline = Date.now() + 120_000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const response = await fetch(visibilityUrl, { headers, signal: AbortSignal.timeout(3_000) });
+            await response.arrayBuffer();
+            if (response.status < 500) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // The integration service is still starting.
+          }
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+        }
+        if (!ready) throw new Error(`Visibility service did not become ready at ${visibilityUrl}`);
+        database = await createFreshDatabase('postgres');
+        index = `temporal-test-${process.pid}-${randomUUID()}`.toLowerCase();
+        return {
+          TEMPORAL_PERSISTENCE_DRIVER: 'postgres',
+          TEMPORAL_DATABASE_URL: database.url,
+          TEMPORAL_VISIBILITY_DRIVER: visibilityDriver,
+          TEMPORAL_VISIBILITY_URL: visibilityUrl,
+          TEMPORAL_VISIBILITY_INDEX: index,
+          ...(username !== undefined ? { TEMPORAL_VISIBILITY_USERNAME: username } : {}),
+          ...(password !== undefined ? { TEMPORAL_VISIBILITY_PASSWORD: password } : {}),
+          ...(token ? { TEMPORAL_VISIBILITY_TOKEN: token } : {}),
+        };
+      },
+      release: async environment => {
+        const username = environment.TEMPORAL_VISIBILITY_USERNAME;
+        const password = environment.TEMPORAL_VISIBILITY_PASSWORD;
+        const token = environment.TEMPORAL_VISIBILITY_TOKEN;
+        const headers = new Headers();
+        if (token) headers.set('authorization', `Bearer ${token}`);
+        else if (username !== undefined) headers.set('authorization',
+          `Basic ${Buffer.from(`${username}:${password ?? ''}`).toString('base64')}`);
+        try {
+          if (index) {
+            const response = await fetch(`${visibilityUrl}/${encodeURIComponent(index)}`, {
+              method: 'DELETE', headers, signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok && response.status !== 404) {
+              await response.arrayBuffer();
+              throw new Error(`Unable to delete visibility test index ${index}: HTTP ${response.status}`);
+            }
+          }
+        } finally {
+          await database?.drop();
+          database = undefined;
+          index = undefined;
+        }
+      },
+    });
+  }
   return backends;
 }
 
@@ -98,6 +236,12 @@ async function freePorts(count: number): Promise<number[]> {
 
 export interface ServerProcess {
   readonly frontendAddress: string;
+  readonly historyAddress: string;
+  readonly matchingAddress: string;
+  readonly historyServiceAddress: string;
+  readonly adminAddress: string;
+  readonly httpUrl: string;
+  readonly httpAddress: string;
   readonly healthUrl: string;
   /** The Prometheus scrape endpoint. */
   readonly metricsUrl: string;
@@ -111,42 +255,69 @@ export interface LaunchOptions {
   startupTimeoutMs?: number;
   /** Modules to preload with `node --import`, after tsx. */
   preloadModules?: string[];
+  /** Bind addresses reserved in advance for a deployment with multiple service roles. */
+  addresses?: ServerAddresses;
+}
+
+export interface ServerAddresses {
+  frontendAddress: string;
+  historyAddress: string;
+  matchingAddress: string;
+  historyServiceAddress: string;
+  adminAddress: string;
+  httpAddress: string;
+  healthAddress: string;
+  matchingHealthAddress: string;
+  metricsAddress: string;
+}
+
+/** Reserves a process's full set of loopback listener addresses before a role is started. */
+export async function reserveServerAddresses(): Promise<ServerAddresses> {
+  const allocated = await freePorts(9);
+  const loopback = (port: number) => `127.0.0.1:${port}`;
+  return {
+    frontendAddress: loopback(allocated[0]!),
+    historyAddress: loopback(allocated[1]!),
+    matchingAddress: loopback(allocated[2]!),
+    historyServiceAddress: loopback(allocated[3]!),
+    adminAddress: loopback(allocated[4]!),
+    httpAddress: loopback(allocated[5]!),
+    healthAddress: loopback(allocated[6]!),
+    matchingHealthAddress: loopback(allocated[7]!),
+    metricsAddress: loopback(allocated[8]!),
+  };
 }
 
 /** Starts `src/server.ts` in its own process with every listener on a free loopback port. */
 export async function launchServer(options: LaunchOptions): Promise<ServerProcess> {
-  const allocated = await freePorts(9);
-  const ports = {
-    frontend: allocated[0]!,
-    history: allocated[1]!,
-    matching: allocated[2]!,
-    historyService: allocated[3]!,
-    admin: allocated[4]!,
-    http: allocated[5]!,
-    health: allocated[6]!,
-    matchingHealth: allocated[7]!,
-    metrics: allocated[8]!,
-  };
-  const loopback = (port: number) => `127.0.0.1:${port}`;
+  return launchServerAttempt(options, 0);
+}
+
+async function launchServerAttempt(
+  options: LaunchOptions,
+  addressRetry: number,
+): Promise<ServerProcess> {
+  const addresses = options.addresses ?? await reserveServerAddresses();
+  const port = (address: string) => Number(address.slice(address.lastIndexOf(':') + 1));
   const environment: Record<string, string> = {
     PATH: process.env.PATH ?? '',
     HOME: process.env.HOME ?? '',
-    TEMPORAL_ADDRESS: loopback(ports.frontend),
-    TEMPORAL_HISTORY_ADDRESS: loopback(ports.history),
-    TEMPORAL_HISTORY_TARGET: loopback(ports.history),
-    TEMPORAL_MATCHING_ADDRESS: loopback(ports.matching),
-    TEMPORAL_MATCHING_TARGET: loopback(ports.matching),
-    TEMPORAL_HISTORY_SERVICE_ADDRESS: loopback(ports.historyService),
-    TEMPORAL_HISTORY_SERVICE_TARGET: loopback(ports.historyService),
-    TEMPORAL_ADMIN_ADDRESS: loopback(ports.admin),
+    TEMPORAL_ADDRESS: addresses.frontendAddress,
+    TEMPORAL_HISTORY_ADDRESS: addresses.historyAddress,
+    TEMPORAL_HISTORY_TARGET: addresses.historyAddress,
+    TEMPORAL_MATCHING_ADDRESS: addresses.matchingAddress,
+    TEMPORAL_MATCHING_TARGET: addresses.matchingAddress,
+    TEMPORAL_HISTORY_SERVICE_ADDRESS: addresses.historyServiceAddress,
+    TEMPORAL_HISTORY_SERVICE_TARGET: addresses.historyServiceAddress,
+    TEMPORAL_ADMIN_ADDRESS: addresses.adminAddress,
     TEMPORAL_HTTP_HOST: '127.0.0.1',
-    TEMPORAL_HTTP_PORT: String(ports.http),
+    TEMPORAL_HTTP_PORT: String(port(addresses.httpAddress)),
     TEMPORAL_HEALTH_HOST: '127.0.0.1',
-    TEMPORAL_HEALTH_PORT: String(ports.health),
+    TEMPORAL_HEALTH_PORT: String(port(addresses.healthAddress)),
     TEMPORAL_MATCHING_HEALTH_HOST: '127.0.0.1',
-    TEMPORAL_MATCHING_HEALTH_PORT: String(ports.matchingHealth),
+    TEMPORAL_MATCHING_HEALTH_PORT: String(port(addresses.matchingHealthAddress)),
     TEMPORAL_METRICS_HOST: '127.0.0.1',
-    TEMPORAL_METRICS_PORT: String(ports.metrics),
+    TEMPORAL_METRICS_PORT: String(port(addresses.metricsAddress)),
     // Default the history database to the data directory too, so no test ever writes ./temporal.sqlite in the repo.
     TEMPORAL_DATABASE: join(options.dataDirectory, 'temporal.sqlite'),
     TEMPORAL_MATCHING_DATABASE: join(options.dataDirectory, 'matching.sqlite'),
@@ -172,7 +343,9 @@ export async function launchServer(options: LaunchOptions): Promise<ServerProces
     output += String(chunk);
     if (echo) process.stderr.write(chunk);
   });
-  const exited = new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
+  let processError: Error | undefined;
+  child.on('error', error => { processError ??= error; });
+  const exited = new Promise<number | null>(resolve => child.once('close', code => resolve(code)));
   let running = true;
   // A caller that exits without stopping the server (a crash, or a benchmark piped into `head` dying of EPIPE)
   // would otherwise leave it running against its database.
@@ -183,27 +356,52 @@ export async function launchServer(options: LaunchOptions): Promise<ServerProces
     process.off('exit', stopOnExit);
   });
 
-  const healthUrl = `http://127.0.0.1:${ports.health}/healthz`;
+  const serviceRole = environment.TEMPORAL_SERVICE_ROLE ?? 'all';
+  const healthUrl = serviceRole === 'matching'
+    ? `http://${addresses.matchingHealthAddress}/healthz`
+    : `http://${addresses.healthAddress}/healthz`;
+  const readinessUrl = serviceRole === 'api' ? `http://${addresses.httpAddress}/` : healthUrl;
   const deadline = Date.now() + (options.startupTimeoutMs ?? 60_000);
   for (;;) {
-    if (!running) throw new Error(`Temporal server exited during startup:\n${output}`);
+    if (processError) {
+      await exited;
+      process.off('exit', stopOnExit);
+      throw new Error(`Temporal server process failed to start: ${processError.message}\n${output}`, { cause: processError });
+    }
+    if (!running) {
+      await exited;
+      process.off('exit', stopOnExit);
+      const customListeners = Object.keys(options.environment).some(key =>
+        /_(?:ADDRESS|TARGET|HOST|PORT)$/.test(key));
+      if (options.addresses === undefined && !customListeners && addressRetry < 4 &&
+        output.includes('EADDRINUSE')) {
+        return launchServerAttempt(options, addressRetry + 1);
+      }
+      throw new Error(`Temporal server exited during startup:\n${output}`);
+    }
     try {
-      const response = await fetch(healthUrl);
-      if (response.ok) break;
+      const requestTimeoutMs = Math.max(1, Math.min(5_000, deadline - Date.now()));
+      const response = await fetch(readinessUrl, { signal: AbortSignal.timeout(requestTimeoutMs) });
+      const ready = response.ok || (serviceRole === 'api' && response.status < 500);
+      await response.arrayBuffer();
+      if (ready && Date.now() < deadline) break;
     } catch {
       // The health listener is not bound yet.
     }
-    if (Date.now() > deadline) {
+    if (Date.now() >= deadline) {
       child.kill('SIGKILL');
+      await exited;
+      process.off('exit', stopOnExit);
       throw new Error(`Temporal server did not become healthy:\n${output}`);
     }
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline - Date.now())));
   }
 
   return {
-    frontendAddress: loopback(ports.frontend),
+    ...addresses,
+    httpUrl: `http://${addresses.httpAddress}`,
     healthUrl,
-    metricsUrl: `http://127.0.0.1:${ports.metrics}/metrics`,
+    metricsUrl: `http://${addresses.metricsAddress}/metrics`,
     output: () => output,
     async stop(signal: NodeJS.Signals = 'SIGTERM') {
       if (!running) return exited;
@@ -235,6 +433,24 @@ export function workflowClient(address: string): WorkflowClient {
     call(methodName, request, timeoutMs = 10_000) {
       const method = (client as unknown as Record<string, UnaryMethod>)[methodName];
       if (!method) throw new Error(`WorkflowService client has no ${methodName} method`);
+      return new Promise((resolve, reject) => {
+        method.call(client, request, { deadline: new Date(Date.now() + timeoutMs) }, (error, response) => {
+          if (error) reject(error);
+          else resolve(response ?? {});
+        });
+      });
+    },
+    close: () => client.close(),
+  };
+}
+
+export function adminClient(address: string): WorkflowClient {
+  const Constructor = makeGenericClientConstructor(adminServiceDefinition, 'AdminService');
+  const client = new Constructor(address, credentials.createInsecure()) as Client;
+  return {
+    call(methodName, request, timeoutMs = 10_000) {
+      const method = (client as unknown as Record<string, UnaryMethod>)[methodName];
+      if (!method) throw new Error(`AdminService client has no ${methodName} method`);
       return new Promise((resolve, reject) => {
         method.call(client, request, { deadline: new Date(Date.now() + timeoutMs) }, (error, response) => {
           if (error) reject(error);

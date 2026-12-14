@@ -559,9 +559,11 @@ function validatePrimaryKey(
 /** Creates the additive Cassandra tables used by the TypeScript Matching store. */
 export async function initializeCassandraMatchingSchema(connection: CassandraConnection): Promise<void> {
   for (const statement of matchingSchemaStatements) {
-    const withCompaction = statement.includes(' WITH CLUSTERING ORDER BY ')
-      ? `${statement}${compaction.replace(' WITH ', ' AND ')}`
-      : `${statement}${compaction}`;
+    const withCompaction = statement.startsWith('CREATE TABLE ')
+      ? statement.includes(' WITH CLUSTERING ORDER BY ')
+        ? `${statement}${compaction.replace(' WITH ', ' AND ')}`
+        : `${statement}${compaction}`
+      : statement;
     await connection.execute(withCompaction, [], { prepare: false });
   }
   const outboxColumns = await connection.execute(`SELECT column_name FROM system_schema.columns

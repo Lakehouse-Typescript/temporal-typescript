@@ -6,6 +6,7 @@
  * Invariants:
  * - Every sweep returns immediately unless this host is the History cluster leader
  *   (isHistoryClusterLeader).
+ * - Deletion sweeps lock namespaces before lifecycle rows, matching finalization and avoiding lock-order deadlocks.
  * - Candidates are claimed with FOR UPDATE SKIP LOCKED so concurrent sweeps take disjoint rows.
  * - Expired workflows are deleted inside withActiveShardLeasesTransaction for their History shards;
  *   CHASM retention tasks are created in an owned-shard transaction for the execution's shard.
@@ -38,35 +39,43 @@ export class PostgresRetentionStore {
     this.host.assertStarted();
     if (!await this.host.isHistoryClusterLeader()) return 0;
     return withPostgresTransaction(this.host.pool, async client => {
-      const pending = await client.query<{ namespace_id: string; delete_delay_ms: string | number }>(`SELECT lifecycle.namespace_id,
-          lifecycle.delete_delay_ms
-        FROM namespace_lifecycle AS lifecycle
-        JOIN namespaces ON namespaces.id = lifecycle.namespace_id
+      const pending = await client.query<{ namespace_id: string }>(`SELECT namespaces.id AS namespace_id
+        FROM namespaces
+        JOIN namespace_lifecycle AS lifecycle ON lifecycle.namespace_id = namespaces.id
         WHERE namespaces.state = 3 AND lifecycle.resources_deleted = false
           AND NOT EXISTS (SELECT 1 FROM replication_outbox WHERE replication_outbox.namespace_id = namespaces.id)
-        ORDER BY lifecycle.namespace_id LIMIT $1 FOR UPDATE OF lifecycle, namespaces SKIP LOCKED`, [limit]);
+        ORDER BY lifecycle.namespace_id LIMIT $1 FOR UPDATE OF namespaces SKIP LOCKED`, [limit]);
       let processed = 0;
-      for (const namespace of pending.rows) {
-        if (this.host.workflowVisibilityOutboxEnabled) {
+      for (const { namespace_id: namespaceId } of pending.rows) {
+        const lifecycle = await client.query<{ delete_delay_ms: string | number }>(`SELECT delete_delay_ms
+          FROM namespace_lifecycle WHERE namespace_id = $1 AND resources_deleted = false FOR UPDATE`, [namespaceId]);
+        if (!lifecycle.rowCount) continue;
+        const live = await client.query<{ workflow_id: string; run_id: string }>(`SELECT workflow_id, run_id
+          FROM workflow_executions WHERE namespace_id = $1 ORDER BY workflow_id, run_id
+          LIMIT 500 FOR UPDATE SKIP LOCKED`, [namespaceId]);
+        if (this.host.workflowVisibilityOutboxEnabled && live.rows.length > 0) {
+          const visibilityValues: unknown[] = [namespaceId, now];
+          const visibilityRows = live.rows.map(workflow => {
+            visibilityValues.push(workflow.workflow_id, workflow.run_id);
+            const workflowParameter = visibilityValues.length - 1;
+            const runParameter = visibilityValues.length;
+            return `($1, $${workflowParameter}, $${runParameter}, 1, $2)`;
+          }).join(', ');
           await client.query(`INSERT INTO workflow_visibility_projection_outbox(
               namespace_id, workflow_id, run_id, revision, available_at
-            ) SELECT namespace_id, workflow_id, run_id, 1, $2 FROM workflow_executions
-              WHERE namespace_id = $1 LIMIT 500
+            ) VALUES ${visibilityRows}
             ON CONFLICT(namespace_id, workflow_id, run_id) DO UPDATE SET
               revision = workflow_visibility_projection_outbox.revision + 1,
               available_at = EXCLUDED.available_at, lease_until = NULL, attempts = 0, last_error = NULL`,
-          [namespace.namespace_id, now]);
+          visibilityValues);
         }
-        const live = await client.query<{ workflow_id: string; run_id: string }>(`SELECT workflow_id, run_id
-          FROM workflow_executions WHERE namespace_id = $1 ORDER BY workflow_id, run_id
-          LIMIT 500 FOR UPDATE SKIP LOCKED`, [namespace.namespace_id]);
         const archived = await client.query<{ workflow_id: string; run_id: string }>(`SELECT workflow_id, run_id
           FROM archived_workflow_executions WHERE namespace_id = $1 ORDER BY workflow_id, run_id
-          LIMIT 500 FOR UPDATE SKIP LOCKED`, [namespace.namespace_id]);
+          LIMIT 500 FOR UPDATE SKIP LOCKED`, [namespaceId]);
         const workflowKeys = new Map<string, WorkflowKey>();
         for (const workflow of [...live.rows, ...archived.rows]) {
           const key: WorkflowKey = {
-            namespaceId: namespace.namespace_id,
+            namespaceId,
             workflowId: workflow.workflow_id,
             runId: workflow.run_id,
           };
@@ -76,15 +85,15 @@ export class PostgresRetentionStore {
         for (const workflow of live.rows) {
           await client.query(`DELETE FROM workflow_executions
             WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
-          [namespace.namespace_id, workflow.workflow_id, workflow.run_id]);
+          [namespaceId, workflow.workflow_id, workflow.run_id]);
         }
         for (const workflow of archived.rows) {
           await client.query(`DELETE FROM archived_workflow_executions
             WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
-          [namespace.namespace_id, workflow.workflow_id, workflow.run_id]);
+          [namespaceId, workflow.workflow_id, workflow.run_id]);
         }
         const remaining = await client.query(`SELECT 1 FROM workflow_executions WHERE namespace_id = $1
-          UNION ALL SELECT 1 FROM archived_workflow_executions WHERE namespace_id = $1 LIMIT 1`, [namespace.namespace_id]);
+          UNION ALL SELECT 1 FROM archived_workflow_executions WHERE namespace_id = $1 LIMIT 1`, [namespaceId]);
         if (remaining.rowCount) {
           processed++;
           continue;
@@ -96,11 +105,12 @@ export class PostgresRetentionStore {
           'task_queue_fairness_state', 'worker_configs', 'worker_build_id_compatibility',
           'worker_versioning_rules', 'worker_build_id_pollers',
         ]) {
-          await client.query(`DELETE FROM ${table} WHERE namespace_id = $1`, [namespace.namespace_id]);
+          await client.query(`DELETE FROM ${table} WHERE namespace_id = $1`, [namespaceId]);
         }
-        const delayMs = Number(namespace.delete_delay_ms);
+        const delayMs = Number(lifecycle.rows[0]!.delete_delay_ms);
+        const deleteAfter = Math.max(now, Date.now()) + delayMs;
         await client.query(`UPDATE namespace_lifecycle SET resources_deleted = true, delete_after = $1
-          WHERE namespace_id = $2`, [now + delayMs, namespace.namespace_id]);
+          WHERE namespace_id = $2`, [deleteAfter, namespaceId]);
         processed++;
       }
       return processed;
@@ -123,14 +133,18 @@ export class PostgresRetentionStore {
   async finalizeNamespaceDeletion(namespaceId: string, now: number): Promise<boolean> {
     this.host.assertStarted();
     if (!await this.host.isHistoryClusterLeader()) return false;
-    const result = await this.host.pool.query(`DELETE FROM namespaces
-      WHERE id = $1 AND state = 3
-        AND EXISTS (SELECT 1 FROM namespace_lifecycle AS lifecycle
-          WHERE lifecycle.namespace_id = namespaces.id AND lifecycle.resources_deleted = true
-            AND lifecycle.delete_after IS NOT NULL AND lifecycle.delete_after <= $2)
-        AND NOT EXISTS (SELECT 1 FROM replication_outbox WHERE replication_outbox.namespace_id = namespaces.id)`,
-    [namespaceId, now]);
-    return result.rowCount === 1;
+    return withPostgresTransaction(this.host.pool, async client => {
+      const namespace = await client.query('SELECT id FROM namespaces WHERE id = $1 AND state = 3 FOR UPDATE', [namespaceId]);
+      if (!namespace.rowCount) return false;
+      const lifecycle = await client.query(`SELECT namespace_id FROM namespace_lifecycle
+        WHERE namespace_id = $1 AND resources_deleted = true AND delete_after IS NOT NULL AND delete_after <= $2
+        FOR UPDATE`, [namespaceId, now]);
+      if (!lifecycle.rowCount) return false;
+      const pending = await client.query('SELECT 1 FROM replication_outbox WHERE namespace_id = $1 LIMIT 1', [namespaceId]);
+      if (pending.rowCount) return false;
+      const deleted = await client.query('DELETE FROM namespaces WHERE id = $1 AND state = 3', [namespaceId]);
+      return deleted.rowCount === 1;
+    });
   }
 
   async listDueWorkflowRetention(now: number, limit: number, afterKey?: WorkflowKey): Promise<WorkflowKey[]> {

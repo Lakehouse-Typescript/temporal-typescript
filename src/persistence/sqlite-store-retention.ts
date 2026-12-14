@@ -15,7 +15,8 @@ import type { SQLiteEventStoreHost } from './sqlite-store-host.js';
 /** Members of the owning store that this component reads; see SQLiteEventStoreHost. */
 export type SQLiteRetentionStoreHost = Pick<SQLiteEventStoreHost,
   'db' | 'localClusterName' | 'isHistoryShardOwner' | 'assertHistoryShardOwnership'
-  | 'queueWorkflowVisibilityProjectionInsideTransaction' | 'insertChasmTaskInsideTransaction'
+  | 'queueWorkflowVisibilityProjectionInsideTransaction'
+  | 'queueWorkflowVisibilityProjectionBatchInsideTransaction' | 'insertChasmTaskInsideTransaction'
   | 'queueWorkflowExpirationReplicationInsideTransaction' | 'assertNamespaceCanProgress'
 >;
 
@@ -31,7 +32,7 @@ export class SQLiteRetentionStore {
           AND NOT EXISTS (SELECT 1 FROM replication_outbox WHERE replication_outbox.namespace_id = namespaces.id)
         ORDER BY namespace_lifecycle.namespace_id LIMIT ?`).all(limit) as Array<{ namespace_id: string; delete_delay_ms: number }>;
       const deleteExecutionBatch = this.host.db.prepare(`DELETE FROM workflow_executions WHERE rowid IN (
-        SELECT rowid FROM workflow_executions WHERE namespace_id = ? LIMIT 500
+        SELECT rowid FROM workflow_executions WHERE namespace_id = ? ORDER BY workflow_id, run_id LIMIT 500
       )`);
       const hasExecutions = this.host.db.prepare('SELECT 1 FROM workflow_executions WHERE namespace_id = ? LIMIT 1');
       const deleteArchivedExecutionBatch = this.host.db.prepare(`DELETE FROM archived_workflow_executions WHERE rowid IN (
@@ -41,6 +42,7 @@ export class SQLiteRetentionStore {
       const completeResources = this.host.db.prepare('UPDATE namespace_lifecycle SET resources_deleted = 1, delete_after = ? WHERE namespace_id = ?');
       let processed = 0;
       for (const row of pending) {
+        this.host.queueWorkflowVisibilityProjectionBatchInsideTransaction(row.namespace_id, 500, now);
         deleteExecutionBatch.run(row.namespace_id);
         deleteArchivedExecutionBatch.run(row.namespace_id);
         if (hasExecutions.get(row.namespace_id) || hasArchivedExecutions.get(row.namespace_id)) {
@@ -48,7 +50,7 @@ export class SQLiteRetentionStore {
           continue;
         }
         this.deleteNamespaceResources(row.namespace_id);
-        const deleteAfter = now + row.delete_delay_ms;
+        const deleteAfter = Math.max(now, Date.now()) + row.delete_delay_ms;
         completeResources.run(deleteAfter, row.namespace_id);
         processed++;
       }

@@ -368,6 +368,12 @@ export interface CassandraPrimaryHistoryRuntimeOptions {
       taskToken: string,
       now?: number,
     ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined>;
+    reserveTaskStart?(
+      taskId: string,
+      taskToken: string,
+      expectedHistoryRevision: number,
+      now?: number,
+    ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined>;
     completeTaskByToken?(taskToken: string): Promise<boolean>;
     listWorkflowTaskSnapshots?(key: WorkflowKey): Promise<MatchingTaskSnapshot[]>;
     getLeasedTaskForStart(
@@ -3578,6 +3584,10 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
 
   processPendingNamespaceFailoverTransitions(limit = 100): Promise<number> {
     return this.namespaceLifecycle.processPendingNamespaceFailoverTransitions(limit);
+  }
+
+  processClusterSearchAttributeReplicationBatch(limit = 100): Promise<number> {
+    return this.namespaceLifecycle.processClusterSearchAttributeReplicationBatch(limit);
   }
 
   softDeleteNamespace(namespaceId: string): Promise<boolean> {

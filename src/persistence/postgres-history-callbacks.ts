@@ -250,7 +250,8 @@ export class PostgresCallbackDeliveryStore {
     const candidate = await this.host.pool.query<{
       namespace_id: string; workflow_id: string; run_id: string; history_shard_id: string | number;
     }>(`SELECT namespace_id, workflow_id, run_id, history_shard_id FROM tasks
-      WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased'`, [taskToken]);
+      WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased' AND lease_until > $2`,
+    [taskToken, completedAt]);
     const row = candidate.rows[0];
     if (!row) return false;
     const key = { namespaceId: row.namespace_id, workflowId: row.workflow_id, runId: row.run_id };
@@ -259,12 +260,14 @@ export class PostgresCallbackDeliveryStore {
     }
     return this.host.withOwnedWorkflowTransaction(key, async client => {
       const initial = await client.query<TaskRow>(`SELECT * FROM tasks
-        WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased'`, [taskToken]);
+        WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased' AND lease_until > $2`,
+      [taskToken, completedAt]);
       const initialTask = initial.rows[0];
       if (!initialTask?.callback_delivery_id || !initialTask.callback_delivery_attempt) return false;
       await this.host.assertNamespaceCanProgress(client, initialTask.namespace_id);
       const candidate = await client.query<TaskRow>(`SELECT * FROM tasks
-        WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased' FOR UPDATE`, [taskToken]);
+        WHERE task_token = $1 AND task_kind = 'nexus-handler-callback' AND state = 'leased'
+          AND lease_until > $2 FOR UPDATE`, [taskToken, completedAt]);
       const candidateTask = candidate.rows[0];
       if (!candidateTask?.callback_delivery_id || !candidateTask.callback_delivery_attempt) return false;
       if (candidateTask.namespace_id !== initialTask.namespace_id ||
@@ -277,14 +280,16 @@ export class PostgresCallbackDeliveryStore {
       if (!delivery || delivery.namespace_id !== candidateTask.namespace_id ||
         delivery.workflow_id !== candidateTask.workflow_id || delivery.run_id !== candidateTask.run_id) return false;
       const selected = await client.query<TaskRow>(`SELECT * FROM tasks WHERE id = $1 AND task_token = $2
-        AND task_kind = 'nexus-handler-callback' AND state = 'leased' FOR UPDATE`, [candidateTask.id, taskToken]);
+        AND task_kind = 'nexus-handler-callback' AND state = 'leased' AND lease_until > $3 FOR UPDATE`,
+      [candidateTask.id, taskToken, completedAt]);
       const task = selected.rows[0];
       if (!task?.callback_delivery_id || !task.callback_delivery_attempt ||
         Number(task.callback_delivery_attempt) !== Number(delivery.attempt) + 1) return false;
       const state: CallbackDeliveryRecord['state'] = outcome.success ? 'succeeded'
         : outcome.permanentFailure ? 'failed' : 'backing-off';
       const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
-        WHERE id = $1 AND task_token = $2 AND state = 'leased' RETURNING *`, [task.id, taskToken]);
+        WHERE id = $1 AND task_token = $2 AND state = 'leased' AND lease_until > $3 RETURNING *`,
+      [task.id, taskToken, completedAt]);
       if (!completed.rows[0]) return false;
       const updated = await client.query(`UPDATE callback_deliveries SET state = $1, attempt = $2,
           last_attempt_complete_time = $3, last_attempt_failure_json = $4::jsonb, next_attempt_schedule_time = $5,
@@ -323,7 +328,8 @@ export class PostgresCallbackDeliveryStore {
   ): Promise<boolean> {
     this.host.assertStarted();
     const candidate = await this.host.pool.query<CallbackDeliveryRow>(
-      'SELECT * FROM callback_deliveries WHERE id = $1 AND lease_owner = $2', [id, leaseOwner]);
+      'SELECT * FROM callback_deliveries WHERE id = $1 AND lease_owner = $2 AND lease_until > $3',
+      [id, leaseOwner, completedAt]);
     const deliveryCandidate = candidate.rows[0];
     if (!deliveryCandidate) return false;
     const key = {
@@ -333,19 +339,20 @@ export class PostgresCallbackDeliveryStore {
     };
     return this.host.withOwnedWorkflowTransaction(key, async client => {
       const initial = await client.query<CallbackDeliveryRow>(`SELECT * FROM callback_deliveries
-        WHERE id = $1 AND lease_owner = $2`, [id, leaseOwner]);
+        WHERE id = $1 AND lease_owner = $2 AND lease_until > $3`, [id, leaseOwner, completedAt]);
       const initialDelivery = initial.rows[0];
       if (!initialDelivery) return false;
       await this.host.assertNamespaceCanProgress(client, initialDelivery.namespace_id);
       const candidate = await client.query<CallbackDeliveryRow>(`SELECT * FROM callback_deliveries
-        WHERE id = $1 AND lease_owner = $2 FOR UPDATE`, [id, leaseOwner]);
+        WHERE id = $1 AND lease_owner = $2 AND lease_until > $3 FOR UPDATE`, [id, leaseOwner, completedAt]);
       const delivery = candidate.rows[0];
       if (!delivery || delivery.namespace_id !== initialDelivery.namespace_id ||
         delivery.workflow_id !== initialDelivery.workflow_id || delivery.run_id !== initialDelivery.run_id) return false;
       if (outcome.blockedReason) {
         const blocked = await client.query(`UPDATE callback_deliveries SET state = 'blocked',
             next_attempt_schedule_time = $1, lease_owner = NULL, lease_until = NULL, blocked_reason = $2
-          WHERE id = $3 AND lease_owner = $4`, [outcome.retryAt ?? completedAt, outcome.blockedReason, id, leaseOwner]);
+          WHERE id = $3 AND lease_owner = $4 AND lease_until > $5`,
+        [outcome.retryAt ?? completedAt, outcome.blockedReason, id, leaseOwner, completedAt]);
         if (blocked.rowCount) await this.host.queueWorkflowReplicationInsideTransaction(client, {
           namespaceId: delivery.namespace_id,
           workflowId: delivery.workflow_id,
@@ -358,9 +365,9 @@ export class PostgresCallbackDeliveryStore {
       const updated = await client.query(`UPDATE callback_deliveries SET state = $1, attempt = attempt + 1,
           last_attempt_complete_time = $2, last_attempt_failure_json = $3::jsonb, next_attempt_schedule_time = $4,
           lease_owner = NULL, lease_until = NULL, blocked_reason = ''
-        WHERE id = $5 AND lease_owner = $6`, [
+        WHERE id = $5 AND lease_owner = $6 AND lease_until > $7`, [
         state, completedAt, outcome.failure ? JSON.stringify(outcome.failure) : null,
-        state === 'backing-off' ? outcome.retryAt ?? completedAt : null, id, leaseOwner,
+        state === 'backing-off' ? outcome.retryAt ?? completedAt : null, id, leaseOwner, completedAt,
       ]);
       if (updated.rowCount) await this.host.queueWorkflowReplicationInsideTransaction(client, {
         namespaceId: delivery.namespace_id,

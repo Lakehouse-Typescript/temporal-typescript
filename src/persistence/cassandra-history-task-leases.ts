@@ -4,7 +4,7 @@ import type { TaskKind, WorkflowKey } from '../domain.js';
 import { cassandraInt64, type CassandraConnection, type CassandraStatement } from './cassandra.js';
 import { commitCassandraHistoryShardBatch } from './cassandra-history-shards.js';
 import { isCassandraHistoryTaskKind } from './cassandra-history-task-codec.js';
-import type { CassandraHistoryTask } from './cassandra-history-tasks.js';
+import { cassandraHistoryTaskLeaseGuardStatement, type CassandraHistoryTask } from './cassandra-history-tasks.js';
 import { CassandraRowType } from './cassandra-row-types.js';
 
 const taskLeaseRowType = CassandraRowType.historyTaskLease;
@@ -190,7 +190,11 @@ export class CassandraHistoryTaskLeaseStore {
     const key = leaseRowKey(locator);
     for (let retries = 0; retries < 4; retries += 1) {
       const previous = await this.read(locator);
-      if (previous && previous.leaseUntil > now) return undefined;
+      const leaseNow = Math.max(now, Date.now());
+      if (previous && previous.leaseUntil > leaseNow) return undefined;
+      if (!Number.isSafeInteger(leaseNow + leaseMs)) {
+        throw new RangeError('Cassandra History task lease expiration is outside the safe integer range');
+      }
       const attempt = Math.max(previous?.attempt ?? 0, lookup.attempt ?? 0) + 1;
       if (!Number.isSafeInteger(attempt) || attempt > 2_147_483_647) {
         throw new RangeError('Cassandra History task lease attempt exceeds the safe integer range');
@@ -203,7 +207,7 @@ export class CassandraHistoryTaskLeaseStore {
         kind: lookup.taskKind,
         taskToken: leaseToken(locator),
         leaseOwner: owner,
-        leaseUntil: now + leaseMs,
+        leaseUntil: leaseNow + leaseMs,
         attempt,
       };
       const payload = storedLeasePayload(next);
@@ -218,7 +222,10 @@ export class CassandraHistoryTaskLeaseStore {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS`,
         parameters: [...key, payload, 'json/plain'],
       };
-      if (!await commitCassandraHistoryShardBatch(this.connection, locator.historyShardId, rangeId, [statement])) continue;
+      if (!await commitCassandraHistoryShardBatch(this.connection, locator.historyShardId, rangeId, [
+        cassandraHistoryTaskLeaseGuardStatement(task),
+        statement,
+      ])) continue;
       return {
         ...locator,
         storageKind: next.storageKind,
@@ -235,16 +242,66 @@ export class CassandraHistoryTaskLeaseStore {
     return undefined;
   }
 
+  async renew(
+    lease: CassandraHistoryTaskLease,
+    leaseMs: number,
+    now: number,
+    rangeId: bigint,
+  ): Promise<CassandraHistoryTaskLease | undefined> {
+    if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(leaseMs) || leaseMs < 1 ||
+      !Number.isSafeInteger(now + leaseMs)) {
+      throw new TypeError('Cassandra History task lease renewal request is invalid');
+    }
+    for (let retries = 0; retries < 4; retries += 1) {
+      const current = await this.getByLocator(lease);
+      const renewalNow = Math.max(now, Date.now());
+      if (!current || current.taskToken !== lease.taskToken || current.leaseOwner !== lease.leaseOwner ||
+        current.leaseUntil <= renewalNow) return undefined;
+      if (!Number.isSafeInteger(renewalNow + leaseMs)) {
+        throw new RangeError('Cassandra History task lease renewal expiration is outside the safe integer range');
+      }
+      const leaseUntil = renewalNow + leaseMs;
+      if (leaseUntil <= current.leaseUntil) return current;
+      const next: StoredLease = {
+        taskId: current.taskId.toString(),
+        storageKind: current.storageKind,
+        storageRowType: current.storageRowType,
+        storageVisibilityTimeMs: current.storageVisibilityTimeMs,
+        kind: current.kind,
+        taskToken: current.taskToken,
+        leaseOwner: current.leaseOwner,
+        leaseUntil,
+        attempt: current.attempt,
+      };
+      const payload = storedLeasePayload(next);
+      const applied = await commitCassandraHistoryShardBatch(this.connection, current.historyShardId, rangeId, [{
+        query: `UPDATE executions SET task_data = ?, task_encoding = 'json/plain'
+          WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+            AND visibility_ts = ? AND task_id = ? IF task_data = ? AND task_encoding = 'json/plain'`,
+        parameters: [payload, ...leaseRowKey(current), current.payload],
+      }]);
+      if (applied) return { ...current, leaseUntil, payload };
+    }
+    return undefined;
+  }
+
+  /** Reads the current row even when its lease has expired, for recovery and completion checks. */
+  async getByLocator(locator: CassandraHistoryTaskLeaseLocator): Promise<CassandraHistoryTaskLease | undefined> {
+    return this.read(locator);
+  }
+
   async getByToken(token: string, now = Date.now()): Promise<CassandraHistoryTaskLease | undefined> {
     const locator = parseCassandraHistoryTaskLeaseToken(token);
     if (!locator) return undefined;
-    const lease = await this.read(locator);
-    return lease?.taskToken === token && lease.leaseUntil > now ? lease : undefined;
+    const lease = await this.getByLocator(locator);
+    const lookupNow = Math.max(now, Date.now());
+    return lease?.taskToken === token && lease.leaseUntil > lookupNow ? lease : undefined;
   }
 
   async getByTask(task: CassandraHistoryTask, now = Date.now()): Promise<CassandraHistoryTaskLease | undefined> {
-    const lease = await this.read(locatorForTask(task));
-    return lease && lease.leaseUntil > now ? lease : undefined;
+    const lease = await this.getByLocator(locatorForTask(task));
+    const lookupNow = Math.max(now, Date.now());
+    return lease && lease.leaseUntil > lookupNow ? lease : undefined;
   }
 
   deleteStatement(lease: CassandraHistoryTaskLease): CassandraStatement {
@@ -284,7 +341,7 @@ export class CassandraHistoryTaskLeaseStore {
       leaseOwner: stored.leaseOwner,
       leaseUntil: stored.leaseUntil,
       attempt: stored.attempt,
-      payload: Uint8Array.from(row.task_data),
+      payload: Buffer.from(row.task_data),
     };
   }
 }

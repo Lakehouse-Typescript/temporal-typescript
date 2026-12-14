@@ -51,7 +51,37 @@ MySQL startup aligns existing History and Matching text columns to `utf8mb4_0900
 
 Releases that change a wire format between hosts (for example the replication signature) say so in their notes and need every affected host upgraded together.
 
-Cassandra deployments that manage schema outside the server can prepare the current schema before upgrading. Create `ts_workflow_queries_by_namespace_bucket`, and add the lease-session columns to existing membership tables:
+For Cassandra, run every History host on the same release when upgrading the Workflow Visibility sort index. The first active or archived Visibility listing for a namespace rebuilds its sort keys with UTF-8 byte ordering and replaces legacy keyword keys so pages use one consistent order.
+
+Removing a custom Search Attribute also clears its active and archived sort-index partitions. Cluster-scoped removals apply across the listed namespaces.
+
+Cassandra deployments that prepare schema outside the server can apply the additive History tables before upgrading. Create `ts_workflow_queries_by_namespace_bucket` and these tables used by Visibility sort-index migrations and cluster Search Attribute replication:
+
+```cql
+CREATE TABLE IF NOT EXISTS ts_workflow_visibility_sort_index_locks_by_namespace (
+  namespace_id uuid,
+  lock_owner text,
+  lease_until bigint,
+  PRIMARY KEY (namespace_id)
+);
+
+CREATE TABLE IF NOT EXISTS ts_cluster_search_attribute_replication_state (
+  cluster_id text,
+  completed_version bigint,
+  scan_version bigint,
+  namespace_cursor text,
+  PRIMARY KEY ((cluster_id))
+);
+
+CREATE TABLE IF NOT EXISTS ts_cluster_search_attribute_replication_leases (
+  cluster_id text,
+  lock_owner text,
+  lease_until bigint,
+  PRIMARY KEY ((cluster_id))
+);
+```
+
+Add the lease-session columns to existing membership tables:
 
 ```cql
 ALTER TABLE ts_history_hosts ADD IF NOT EXISTS instance_id text;

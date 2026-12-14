@@ -115,15 +115,19 @@ test('activity heartbeats extend the lease only for the matching token, workflow
   assert.equal(await store.renewActivityTaskLease(leased.taskToken, key, 7, 0), true, 'a zero extension keeps the lease');
   assert.equal(leaseUntil(), original);
   const now = Date.now();
+  const renewalStartedAt = Date.now();
   assert.equal(await store.renewActivityTaskLease(leased.taskToken, key, 7, 120_000, now), true);
-  assert.equal(leaseUntil(), BigInt(now + 120_000));
+  const renewalFinishedAt = Date.now();
+  const renewedLeaseUntil = Number(leaseUntil());
+  assert.ok(renewedLeaseUntil >= Math.max(now, renewalStartedAt) + 120_000);
+  assert.ok(renewedLeaseUntil <= Math.max(now, renewalFinishedAt) + 120_000);
   assert.deepEqual(fake.dump('ts_matching_tasks_by_expiry').filter(row => row.task_id === snapshot.id).map(row => row.lease_until),
-    [BigInt(now + 120_000)], 'the expiry index follows the lease');
+    [BigInt(renewedLeaseUntil)], 'the expiry index follows the lease');
 
   assert.equal(await store.renewActivityTaskLease(leased.taskToken, { ...key, runId: 'other-run' }, 7, 1_000, now), false);
   assert.equal(await store.renewActivityTaskLease(leased.taskToken, key, 8, 1_000, now), false);
   assert.equal(await store.renewActivityTaskLease('unknown-token', key, 7, 1_000, now), false);
-  assert.equal(leaseUntil(), BigInt(now + 120_000), 'rejected heartbeats leave the lease alone');
+  assert.equal(leaseUntil(), BigInt(renewedLeaseUntil), 'rejected heartbeats leave the lease alone');
   await assert.rejects(store.renewActivityTaskLease('', key, 7, 1_000), TypeError);
   await assert.rejects(store.renewActivityTaskLease(leased.taskToken, key, 0, 1_000), TypeError);
   await assert.rejects(store.renewActivityTaskLease(leased.taskToken, key, 7, -1), TypeError);

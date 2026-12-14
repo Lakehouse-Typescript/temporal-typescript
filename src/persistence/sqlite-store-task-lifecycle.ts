@@ -86,8 +86,8 @@ export class SQLiteTaskLifecycleStore {
 
   leaseTask(namespaceId: string, taskQueue: string, kind: NewTask['kind'], owner: string, leaseMs: number): LeasedTask | undefined {
     if (!this.host.isHistoryShardOwner()) return undefined;
-    const now = Date.now();
     const transaction = this.host.db.transaction(() => {
+      const now = Date.now();
       const isUnroutedWorkerCommand = taskQueue === '' && kind === 'worker-command';
       const queuePredicate = isUnroutedWorkerCommand
         ? "task.task_kind = 'worker-command'"
@@ -126,7 +126,7 @@ export class SQLiteTaskLifecycleStore {
       this.host.recordTaskQueueMetricEvent(namespaceId, taskQueue, kind, 'dispatch', now, leased.priority_key, leased.id);
       return leasedTask(leased);
     });
-    return transaction();
+    return transaction.immediate();
   }
 
   leaseTaskAndAppendHistory(
@@ -456,7 +456,7 @@ export class SQLiteTaskLifecycleStore {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged from sqlite-store.ts (on the explicit-any allowlist)
         ? yield (leaseMs as (...args: any[]) => unknown)(provisional, workflow, transactionContext)
         : leaseMs) as number;
-      const leaseUntil = now + Math.max(1_000, requestedLease);
+      const leaseUntil = Date.now() + Math.max(1_000, requestedLease);
       const leasedUpdate = this.host.statement(`
         UPDATE tasks
         SET state = 'leased', task_token = ?, lease_owner = ?, lease_until = ?, attempt = attempt + 1,

@@ -8,7 +8,7 @@ import { compareStringsOrdinal } from '../string-order.js';
  * a change here should alter the schema of existing MySQL databases (new or different indexes,
  * column types, collations, triggers): the next start then re-runs schema setup once.
  */
-export const MYSQL_PG_COMPAT_SCHEMA_REVISION = 5;
+export const MYSQL_PG_COMPAT_SCHEMA_REVISION = 7;
 export const MYSQL_TEXT_COLLATION = 'utf8mb4_0900_bin';
 const mysqlSchemaMigrationLockKey = createHash('sha256').update('temporal-typescript-mysql-schema-migration').digest('hex');
 
@@ -1210,6 +1210,9 @@ async function executeHistoryCteReturning<Row>(
     if (updated.rowCount !== selected.rows.length) {
       throw new Error('MySQL History inbound replication outbox claim changed while rows were locked');
     }
+    // The selected rows are the locked pre-update image. PostgreSQL RETURNING exposes the new
+    // lease value, so keep the emulation's result consistent with that contract.
+    for (const row of selected.rows) row.lease_until = leaseUntil;
     return { rows: selected.rows as Row[], rowCount: selected.rows.length };
   }
   return undefined;
@@ -1739,11 +1742,32 @@ function translatePostgresCollations(sql: string): string {
       result += character;
       continue;
     }
+    if (sql.startsWith('--', index)) {
+      const newline = sql.indexOf('\n', index);
+      const end = newline < 0 ? sql.length : newline + 1;
+      result += sql.slice(index, end);
+      index = end - 1;
+      continue;
+    }
+    if (sql.startsWith('/*', index)) {
+      const end = findBlockCommentEnd(sql, index);
+      result += sql.slice(index, end);
+      index = end - 1;
+      continue;
+    }
+    const dollarQuotedEnd = character === '$' &&
+      (index === 0 || !/[\w$]/.test(sql[index - 1]!))
+      ? findDollarQuotedSqlTokenEnd(sql, index) : undefined;
+    if (dollarQuotedEnd !== undefined) {
+      result += sql.slice(index, dollarQuotedEnd);
+      index = dollarQuotedEnd - 1;
+      continue;
+    }
     const startsCollate = sql.slice(index, index + 7).toUpperCase() === 'COLLATE' &&
       (index === 0 || !/[\w$]/.test(sql[index - 1]!)) &&
       /\s/.test(sql[index + 7] ?? '');
     if (startsCollate) {
-      const match = /^COLLATE\s+"C"/i.exec(sql.slice(index));
+      const match = /^COLLATE\s+(?:"C"|`C`|C)(?=$|[\s),;]|::)/i.exec(sql.slice(index));
       if (match) {
         result += 'COLLATE utf8mb4_0900_bin';
         index += match[0].length - 1;
@@ -1756,19 +1780,91 @@ function translatePostgresCollations(sql: string): string {
 }
 
 function translateJsonOperators(sql: string): string {
-  return sql.replace(/([\w.`]+)\s*(->>|->)\s*'([^']+)'/g, (_match, column: string, operator: string, key: string) => {
-    const path = `$.${key.replaceAll('"', '\\"')}`;
-    const expression = `JSON_EXTRACT(${column}, '${path}')`;
-    return operator === '->>' ? `JSON_UNQUOTE(${expression})` : expression;
-  })
+  const protectedTokens: string[] = [];
+  let statement = '';
+  for (let index = 0; index < sql.length;) {
+    const character = sql[index]!;
+    let end = index;
+    if (character === '\'' || character === '"' || character === '`') {
+      end = findQuotedSqlTokenEnd(sql, index, character);
+    } else if (sql.startsWith('--', index)) {
+      end = sql.indexOf('\n', index);
+      end = end < 0 ? sql.length : end + 1;
+    } else if (sql.startsWith('/*', index)) {
+      end = findBlockCommentEnd(sql, index);
+    } else if (character === '$' && (index === 0 || !/[\w$]/.test(sql[index - 1]!))) {
+      end = findDollarQuotedSqlTokenEnd(sql, index) ?? index;
+    }
+    if (end > index) {
+      const tokenIndex = protectedTokens.push(sql.slice(index, end)) - 1;
+      statement += `\u0001${tokenIndex}\u0002`;
+      index = end;
+    } else {
+      statement += character;
+      index += 1;
+    }
+  }
+
+  const tokenPattern = '\\x01\\d+\\x02';
+  const columnPattern = `(?:${tokenPattern}|[\\w.\\x60"])+`;
+  statement = statement.replace(new RegExp(`(${columnPattern})\\s*(->>|->)\\s*(${tokenPattern})`, 'g'),
+    (match, column: string, operator: string, keyReference: string) => {
+      const keyTokenIndex = Number(keyReference.slice(1, -1));
+      const keyToken = protectedTokens[keyTokenIndex];
+      if (!keyToken?.startsWith('\'') || !keyToken.endsWith('\'')) return match;
+      const key = keyToken.slice(1, -1).replaceAll("''", "'");
+      const path = `$.${/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) ? key : JSON.stringify(key)}`
+        .replaceAll('\\', '\\\\').replaceAll("'", "''");
+      const pathReference = protectedTokens.push(`'${path}'`) - 1;
+      const expression = `JSON_EXTRACT(${column}, \u0001${pathReference}\u0002)`;
+      return operator === '->>' ? `JSON_UNQUOTE(${expression})` : expression;
+    })
     // jsonb_typeof returns lower-case type names; MySQL's JSON_TYPE returns upper-case ones.
     .replace(/\bjsonb_typeof\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/gi, 'LOWER(JSON_TYPE($1))')
     .replace(new RegExp(`(${nullSafeOperand})\\s+IS\\s+NOT\\s+DISTINCT\\s+FROM\\s+(${nullSafeOperand})`, 'gi'), '($1 <=> $2)')
     .replace(new RegExp(`(${nullSafeOperand})\\s+IS\\s+DISTINCT\\s+FROM\\s+(${nullSafeOperand})`, 'gi'), 'NOT ($1 <=> $2)');
+
+  return statement.replace(new RegExp(`\\x01(\\d+)\\x02`, 'g'), (_match, tokenIndex: string) =>
+    protectedTokens[Number(tokenIndex)]!);
 }
 
-/** Operands accepted around IS [NOT] DISTINCT FROM: identifiers, $N parameters, and NULL. */
-const nullSafeOperand = '[\\w.`]+|\\$\\d+';
+function findQuotedSqlTokenEnd(sql: string, start: number, quote: string): number {
+  for (let index = start + 1; index < sql.length; index += 1) {
+    if (quote === '\'' && sql[index] === '\\') {
+      index += 1;
+      continue;
+    }
+    if (sql[index] !== quote) continue;
+    if (sql[index + 1] === quote) index += 1;
+    else return index + 1;
+  }
+  return sql.length;
+}
+
+function findBlockCommentEnd(sql: string, start: number): number {
+  let depth = 1;
+  for (let index = start + 2; index < sql.length; index += 1) {
+    if (sql.startsWith('/*', index)) {
+      depth += 1;
+      index += 1;
+    } else if (sql.startsWith('*/', index)) {
+      depth -= 1;
+      index += 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return sql.length;
+}
+
+function findDollarQuotedSqlTokenEnd(sql: string, start: number): number | undefined {
+  const delimiter = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(sql.slice(start))?.[0];
+  if (!delimiter) return undefined;
+  const close = sql.indexOf(delimiter, start + delimiter.length);
+  return close < 0 ? sql.length : close + delimiter.length;
+}
+
+/** Operands accepted around IS [NOT] DISTINCT FROM: identifiers, parameters, NULL, and quoted tokens. */
+const nullSafeOperand = '(?:\\x01\\d+\\x02|[\\w.`]+|\\$\\d+)';
 
 /**
  * Translates `INSERT … ON CONFLICT [(target)] DO NOTHING | DO UPDATE SET …`. MySQL has no conflict
@@ -2014,7 +2110,7 @@ async function translateCreateIndex(connection: PoolConnection, sql: string): Pr
 
 /** Translates a PostgreSQL index expression or predicate (casts, JSON operators) to MySQL. */
 function translateIndexExpression(expression: string): string {
-  return replacePostgresCasts(translateJsonOperators(expression.trim()));
+  return replacePostgresCasts(translatePostgresCollations(translateJsonOperators(expression.trim())));
 }
 
 type MySqlReferentialAction = 'CASCADE' | 'RESTRICT' | 'SET NULL' | 'NO ACTION';
@@ -2189,20 +2285,39 @@ async function ensureMySqlForeignKeyTriggers(
   const changedParentKey = foreignKey.parentColumns.map(column =>
     `NOT (OLD.${quoteIdentifier(column)} <=> NEW.${quoteIdentifier(column)})`).join(' OR ');
   const signal = `SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MySQL ${serviceName} foreign key constraint failed'`;
-  const triggers: Array<{ table: string; event: string; timing: string; body: string; suffix: string }> = [
+  const triggers: Array<{
+    table: string;
+    event: string;
+    timing: string;
+    body: string;
+    suffix: string;
+    legacySuffix?: string;
+  }> = [
     {
       table: foreignKey.childTable,
       event: 'INSERT',
       timing: 'BEFORE',
-      body: `IF ${childReferenceCheck} AND NOT EXISTS (SELECT 1 FROM ${quoteIdentifier(foreignKey.parentTable)} WHERE ${parentMatch}) THEN ${signal}; END IF;`,
-      suffix: 'bi',
+      body: `DECLARE __temporal_parent_exists BOOLEAN DEFAULT FALSE;
+        IF ${childReferenceCheck} THEN
+          SELECT TRUE FROM ${quoteIdentifier(foreignKey.parentTable)} WHERE ${parentMatch}
+            FOR SHARE INTO __temporal_parent_exists;
+          IF NOT __temporal_parent_exists THEN ${signal}; END IF;
+        END IF;`,
+      suffix: 'bi_v2',
+      legacySuffix: 'bi',
     },
     {
       table: foreignKey.childTable,
       event: 'UPDATE',
       timing: 'BEFORE',
-      body: `IF ${childReferenceCheck} AND NOT EXISTS (SELECT 1 FROM ${quoteIdentifier(foreignKey.parentTable)} WHERE ${parentMatch}) THEN ${signal}; END IF;`,
-      suffix: 'bu',
+      body: `DECLARE __temporal_parent_exists BOOLEAN DEFAULT FALSE;
+        IF ${childReferenceCheck} THEN
+          SELECT TRUE FROM ${quoteIdentifier(foreignKey.parentTable)} WHERE ${parentMatch}
+            FOR SHARE INTO __temporal_parent_exists;
+          IF NOT __temporal_parent_exists THEN ${signal}; END IF;
+        END IF;`,
+      suffix: 'bu_v2',
+      legacySuffix: 'bu',
     },
   ];
 
@@ -2267,15 +2382,24 @@ async function ensureMySqlForeignKeyTriggers(
     onDelete: foreignKey.onDelete,
     onUpdate: foreignKey.onUpdate,
   });
+  const legacyTriggerNames: string[] = [];
   for (const trigger of triggers) {
     const triggerName = `__temporal_fk_${createHash('sha256').update(`${identity}:${trigger.suffix}`).digest('hex').slice(0, 20)}`;
     const [existing] = await connection.query(
       'SELECT 1 FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND trigger_name = ? LIMIT 1',
       [triggerName],
     );
-    if (Array.isArray(existing) && existing.length > 0) continue;
-    await connection.query(`CREATE TRIGGER ${quoteIdentifier(triggerName)} ${trigger.timing} ${trigger.event}
-      ON ${quoteIdentifier(trigger.table)} FOR EACH ROW BEGIN ${trigger.body} END`);
+    if (!Array.isArray(existing) || existing.length === 0) {
+      await connection.query(`CREATE TRIGGER ${quoteIdentifier(triggerName)} ${trigger.timing} ${trigger.event}
+        ON ${quoteIdentifier(trigger.table)} FOR EACH ROW BEGIN ${trigger.body} END`);
+    }
+    if (trigger.legacySuffix) {
+      legacyTriggerNames.push(`__temporal_fk_${createHash('sha256')
+        .update(`${identity}:${trigger.legacySuffix}`).digest('hex').slice(0, 20)}`);
+    }
+  }
+  for (const legacyName of legacyTriggerNames) {
+    await connection.query(`DROP TRIGGER IF EXISTS ${quoteIdentifier(legacyName)}`);
   }
 }
 

@@ -43,6 +43,7 @@ import {
   historyEventId,
   historyEventVersionNumber,
   timestamp,
+  workflowTaskHistoryState,
 } from '../events.js';
 import { RpcError, type RpcRequest } from '../../transport/grpc.js';
 import type { Int64Like } from '../../transport/proto-types.js';
@@ -566,7 +567,8 @@ export class InternalHistoryRpcs {
             decisions[task.id] = { eligible: false, dropReason: 'auto_reset' };
             continue;
           }
-          eligible = this.host.workerCanStartWorkflowSessionTask(workflow, history, sessionInfo);
+          eligible = workflowTaskHistoryState(history) !== 'started' &&
+            this.host.workerCanStartWorkflowSessionTask(workflow, history, sessionInfo);
         }
       }
       if (kind === 'workflow-query') {
@@ -581,6 +583,12 @@ export class InternalHistoryRpcs {
         }
       }
       if (kind === 'activity') {
+        if ((await this.host.asyncStore.getActivityExecutionState(
+          this.host.key(workflow), task.scheduledEventId,
+        ))?.state === 'started') {
+          decisions[task.id] = { eligible: false };
+          continue;
+        }
         if (await this.host.workflowRules.applyActivityStartRulesAsync(
           namespaceId, task, workflow, undefined, undefined, undefined, history,
         ) ||

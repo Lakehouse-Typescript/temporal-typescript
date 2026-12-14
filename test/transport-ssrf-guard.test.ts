@@ -21,6 +21,16 @@ test('classifies non-public IPv4 and IPv6 addresses', () => {
   }
 });
 
+test('classifies registered globally reachable IPv6 special-purpose ranges', () => {
+  for (const address of [
+    '2001:20::1', '2001:2f:ffff::1', '2001:30::1', '2001:3f:ffff::1',
+    '2001:4:112::1', '2620:4f:8000::1',
+  ]) {
+    assert.equal(isNonPublicAddress(address), false, address);
+  }
+  assert.equal(isNonPublicAddress('2001:40::1'), true, 'unallocated 2001 space stays non-public');
+});
+
 test('extracts only exact IP literals from allow-list patterns', () => {
   assert.deepEqual([...exactIpAllowList([
     '10.0.0.5:8443', 'https://192.168.1.20', '[fd00::1]:443', '10.0.*.*:80', 'callbacks.internal:443', '*',

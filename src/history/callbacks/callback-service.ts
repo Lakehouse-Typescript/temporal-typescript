@@ -259,12 +259,22 @@ export class CallbackService {
    */
   async processDueCallbackDeliveries(namespace: NamespaceRecord, batchLimit: number): Promise<number> {
     let processed = 0;
-    for (let count = 0; count < batchLimit && this.callbackDispatches < 8; count++) {
-      const timeoutMs = this.deps.config
-        .callbackRequestTimeoutLeaseMsForNamespace(namespace.name);
-      const delivery = await this.deps.store.leaseCallbackDelivery(namespace.id, Date.now(), timeoutMs + 5_000);
-      if (!delivery) break;
+    for (let count = 0; count < batchLimit; count++) {
+      if (this.callbackDispatches >= 8) break;
       this.callbackDispatches++;
+      let delivery: CallbackDeliveryRecord | undefined;
+      try {
+        const timeoutMs = this.deps.config
+          .callbackRequestTimeoutLeaseMsForNamespace(namespace.name);
+        delivery = await this.deps.store.leaseCallbackDelivery(namespace.id, Date.now(), timeoutMs + 5_000);
+      } catch (error) {
+        this.callbackDispatches--;
+        throw error;
+      }
+      if (!delivery) {
+        this.callbackDispatches--;
+        break;
+      }
       try {
         if (delivery.callback.nexusHandler) await this.scheduleNexusHandlerCallback(delivery);
         else await this.processCallbackDelivery(delivery, namespace.name);

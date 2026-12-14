@@ -131,6 +131,14 @@ export function createOutboxDrains(deps: OutboxDeliveryDependencies): OutboxDrai
     const historyStore = asyncStore;
     if (!historyStore || !cassandraPrimaryStore && !await historyStore.isHistoryClusterLeader() ||
       cassandraPrimaryStore && !await historyStore.hasOwnedHistoryShards()) return result;
+    if (cassandraPrimaryStore) {
+      try {
+        result.processed += await cassandraPrimaryStore.processClusterSearchAttributeReplicationBatch();
+      } catch (error) {
+        result.failures += 1;
+        console.error('Cluster Search Attribute replication reconciliation failed', error);
+      }
+    }
     if (!replicationAuthConfig) return result;
     const requestTimeoutMs = replicationRequestTimeoutMs();
     const outboxLeaseMs = requestTimeoutMs + REPLICATION_OUTBOX_LEASE_GRACE_MS;

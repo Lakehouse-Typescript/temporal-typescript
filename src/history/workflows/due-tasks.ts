@@ -110,6 +110,17 @@ export type DueTaskProcessorHost = Pick<WorkflowServiceHost,
 export class DueTaskProcessor {
   constructor(private readonly host: DueTaskProcessorHost) {}
 
+  private tryReserveNexusExternalDispatch(): (() => void) | undefined {
+    if (this.host.nexusExternalDispatches >= 8) return undefined;
+    this.host.nexusExternalDispatches++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.host.nexusExternalDispatches--;
+    };
+  }
+
   async maybeDispatchWorkflowHeartbeatNotification(
     key: WorkflowKey,
     appendedInputEvents: readonly Uint8Array[],
@@ -286,13 +297,17 @@ export class DueTaskProcessor {
    * others. A write conflict is not a failure: the task is handled again at once (see handleDueTask). Each kind is bounded per namespace per pass so one busy namespace cannot starve the
    * rest; whatever is left is picked up by the next pass.
    */
-  async processDueTimers(): Promise<number> {
+  async processDueTimers(options: {
+    skipInternalTransferTasks?: boolean;
+    skipTimerAndTimeoutTasks?: boolean;
+  } = {}): Promise<number> {
     let processed = 0;
     const skippedTimes = new Map<string, Set<number>>();
     await this.host.timeSkipping.advanceDueWorkflows();
     for (const namespace of await this.host.asyncStore.listNamespaces()) {
       try {
-        processed += await this.processDueNamespaceTasks(namespace, skippedTimes);
+        processed += await this.processDueNamespaceTasks(namespace, skippedTimes,
+          !options.skipInternalTransferTasks, !options.skipTimerAndTimeoutTasks);
       } catch (error) {
         console.error(`Background task pass failed for namespace ${namespace.name}`, error);
       }
@@ -304,38 +319,40 @@ export class DueTaskProcessor {
   private async processDueNamespaceTasks(
     namespace: NamespaceRecord,
     skippedTimes: Map<string, Set<number>>,
+    processInternalTransferTasks = true,
+    processTimerAndTimeoutTasks = true,
   ): Promise<number> {
     let processed = 0;
     // Timers and timeouts change only their own workflow, so they take its turn in the process's per-workflow write
     // order (WorkflowWriteSerializer) instead of losing commits to a signal burst. Child, parent and external tasks
     // act on a second workflow and stay outside it, so two workflows never wait on each other.
-    processed += await this.drainDueTasks(namespace, 'timer', 'temporal-timer-processor', 30_000,
-      task => this.host.workflowWrites.run(task, () => this.fireTimerTask(task, skippedTimes)));
-    processed += await this.drainDueTasks(namespace, 'timeout', 'temporal-timeout-processor', 30_000,
-      task => this.host.workflowWrites.run(task, () => this.host.processTimeoutTask(task)));
+    if (processTimerAndTimeoutTasks) {
+      processed += await this.drainDueTasks(namespace, 'timer', 'temporal-timer-processor', 30_000,
+        task => this.host.workflowWrites.run(task, () => this.fireTimerTask(task, skippedTimes)));
+      processed += await this.drainDueTasks(namespace, 'timeout', 'temporal-timeout-processor', 30_000,
+        task => this.host.workflowWrites.run(task, () => this.host.processTimeoutTask(task)));
+    }
     processed += await this.processDueWorkerCommandTasks(namespace.id);
-    for (const kind of ['child-start', 'child-close', 'parent-close', 'external-signal', 'external-cancel'] as const) {
-      processed += await this.drainDueTasks(namespace, kind, 'temporal-child-processor', 30_000, task => {
-        if (kind === 'child-start') return this.host.processChildStartTask(task);
-        if (kind === 'child-close') return this.host.processChildCloseTask(task);
-        if (kind === 'parent-close') return this.host.processParentCloseTask(task);
-        return this.host.processExternalWorkflowTask(task);
-      });
+    if (processInternalTransferTasks) {
+      for (const kind of ['child-start', 'child-close', 'parent-close', 'external-signal', 'external-cancel'] as const) {
+        processed += await this.drainDueTasks(namespace, kind, 'temporal-child-processor', 30_000, task => {
+          if (kind === 'child-start') return this.host.processChildStartTask(task);
+          if (kind === 'child-close') return this.host.processChildCloseTask(task);
+          if (kind === 'parent-close') return this.host.processParentCloseTask(task);
+          return this.host.processExternalWorkflowTask(task);
+        });
+      }
     }
     for (const kind of ['nexus-external', 'nexus-external-cancel', 'nexus-http-callback'] as const) {
       processed += await this.drainDueTasks(namespace, kind, 'temporal-nexus-http-processor', nexusExternalTaskLeaseMs(),
         async task => {
-          this.host.nexusExternalDispatches++;
-          try {
-            if (kind === 'nexus-http-callback') await this.host.nexus.processNexusHttpCallbackTask(task);
-            else await this.host.nexus.processExternalNexusTask(task);
-          } finally {
-            this.host.nexusExternalDispatches--;
-          }
+          if (kind === 'nexus-http-callback') await this.host.nexus.processNexusHttpCallbackTask(task);
+          else await this.host.nexus.processExternalNexusTask(task);
         },
         () => this.host.nexusExternalDispatches < 8,
         // A Nexus handler calls out over HTTP before it commits, so it is not re-run at once on a conflict.
-        false);
+        false,
+        () => this.tryReserveNexusExternalDispatch());
     }
     processed += await this.host.callbacks.processDueCallbackDeliveries(namespace, dueTaskBatchLimit);
     return processed;
@@ -355,13 +372,20 @@ export class DueTaskProcessor {
     handle: (task: LeasedTask) => Promise<void>,
     canLease: () => boolean = () => true,
     retryConflicts = true,
+    reserveSlot?: () => (() => void) | undefined,
   ): Promise<number> {
     let processed = 0;
     while (processed < dueTaskBatchLimit && canLease()) {
-      const task = await this.host.asyncStore.leaseTask(namespace.id, '', kind, owner, leaseMs);
-      if (!task) break;
-      processed++;
-      await this.handleDueTask(namespace, kind, task, handle, retryConflicts ? dueTaskConflictRetries : 0);
+      const releaseSlot = reserveSlot?.();
+      if (reserveSlot && !releaseSlot) break;
+      try {
+        const task = await this.host.asyncStore.leaseTask(namespace.id, '', kind, owner, leaseMs);
+        if (!task) break;
+        processed++;
+        await this.handleDueTask(namespace, kind, task, handle, retryConflicts ? dueTaskConflictRetries : 0);
+      } finally {
+        releaseSlot?.();
+      }
     }
     return processed;
   }
@@ -489,13 +513,27 @@ export class DueTaskProcessor {
     }
   }
 
+  async processCassandraTimerTask(task: LeasedTask): Promise<void> {
+    if (task.kind !== 'timer' && task.kind !== 'timeout') {
+      throw new TypeError(`Unsupported Cassandra timer task kind: ${task.kind}`);
+    }
+    const namespace = await this.host.asyncStore.getNamespaceById(task.namespaceId);
+    if (!namespace) {
+      await this.host.asyncStore.completeTask(task.taskToken);
+      return;
+    }
+    await this.handleDueTask(namespace, task.kind, task, () => this.host.workflowWrites.run(task, () =>
+      task.kind === 'timer' ? this.fireTimerTask(task, new Map()) : this.host.processTimeoutTask(task)), dueTaskConflictRetries);
+  }
+
   private async processDueWorkerCommandTasks(namespaceId: string): Promise<number> {
     let processed = 0;
-    for (;;) {
-      const batches = new Map<string, Array<{ task: LeasedTask; command: Record<string, unknown> }>>();
+    while (processed < dueTaskBatchLimit) {
+      let batchTaskQueue: string | undefined;
+      const entries: Array<{ task: LeasedTask; command: Record<string, unknown> }> = [];
       let leasedCount = 0;
-      for (let index = 0; index < 50; index++) {
-        const task = await this.host.asyncStore.leaseTask(namespaceId, '', 'worker-command',
+      for (let index = 0; index < 50 && processed < dueTaskBatchLimit; index++) {
+        const task = await this.host.asyncStore.leaseTask(namespaceId, batchTaskQueue ?? '', 'worker-command',
           'temporal-worker-command-processor', 15_000);
         if (!task) break;
         leasedCount++;
@@ -517,20 +555,28 @@ export class DueTaskProcessor {
           await this.host.asyncStore.completeTask(task.taskToken);
           continue;
         }
-        const commands = batches.get(taskQueue) ?? [];
-        commands.push({
+        if (batchTaskQueue === undefined) batchTaskQueue = taskQueue;
+        if (taskQueue !== batchTaskQueue) {
+          throw new Error('Worker command lease returned a task from a different queue');
+        }
+        entries.push({
           task,
           command: { cancelActivity: { taskToken: taskTokenBytes(workerTaskToken) } },
         });
-        batches.set(taskQueue, commands);
       }
       if (leasedCount === 0) break;
-      for (const [taskQueue, entries] of batches) {
-        const commands = entries.map(entry => entry.command);
-        try {
-          const requestPayload = workerCommandsProto.ExecuteCommandsRequest.encode({ commands }).finish();
-          const result = this.host.matchingClient
-            ? await this.host.matchingClient.dispatchWorkerCommand(namespaceId, taskQueue, {
+      if (!batchTaskQueue || entries.length === 0) continue;
+      const taskQueue = batchTaskQueue;
+      const commands = entries.map(entry => entry.command);
+      const completeAtAttemptLimit = async (): Promise<void> => {
+        await Promise.all(entries
+          .filter(entry => entry.task.attempt >= maximumWorkerCommandAttempts)
+          .map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
+      };
+      try {
+        const requestPayload = workerCommandsProto.ExecuteCommandsRequest.encode({ commands }).finish();
+        const result = this.host.matchingClient
+          ? await this.host.matchingClient.dispatchWorkerCommand(namespaceId, taskQueue, {
               variant: 'startOperation',
               startOperation: {
                 service: 'temporal.api.nexusservices.workerservice.v1.WorkerService',
@@ -541,41 +587,43 @@ export class DueTaskProcessor {
                 },
               },
             }, 5_000)
-            : { timedOut: true };
-          if (result.timedOut) {
-            // A missing poller is transient; keep the task leased for another attempt until the cap is reached.
-            await Promise.all(entries
-              .filter(entry => entry.task.attempt >= maximumWorkerCommandAttempts)
-              .map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
-            continue;
-          }
-          if (result.failureJson) {
-            console.warn(`Worker command was rejected by the worker on ${taskQueue}`, result.failureJson);
-            await Promise.all(entries.map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
-            continue;
-          }
-          const responsePayload = result.responsePayload instanceof Uint8Array
-            ? result.responsePayload : new Uint8Array();
-          let response: { results: unknown[] };
-          try {
-            response = workerCommandsProto.ExecuteCommandsResponse.decode(responsePayload);
-          } catch (error) {
-            console.warn(`Worker command response from ${taskQueue} could not be decoded`, error);
-            await Promise.all(entries.map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
-            continue;
-          }
-          if (response.results.length !== entries.length) {
-            console.warn(`Worker command response count did not match on ${taskQueue}`);
-          }
-          await Promise.all(entries.map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
-        } catch (error) {
-          for (const entry of entries) {
-            if (entry.task.attempt >= maximumWorkerCommandAttempts) {
-              await this.host.asyncStore.completeTask(entry.task.taskToken);
-            }
-          }
-          console.error(`Worker command dispatch to ${taskQueue} failed`, error);
+          : { timedOut: true };
+        if (result.timedOut) {
+          // A missing poller is transient; keep the task leased for another attempt until the cap is reached.
+          await completeAtAttemptLimit();
+          continue;
         }
+        if (result.failureJson) {
+          console.warn(`Worker command was rejected by the worker on ${taskQueue}`, result.failureJson);
+          await Promise.all(entries.map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
+          continue;
+        }
+        const responsePayload = result.responsePayload instanceof Uint8Array
+          ? result.responsePayload : new Uint8Array();
+        let response: { results: unknown[] };
+        try {
+          response = workerCommandsProto.ExecuteCommandsResponse.decode(responsePayload);
+        } catch (error) {
+          console.warn(`Worker command response from ${taskQueue} could not be decoded`, error);
+          await completeAtAttemptLimit();
+          continue;
+        }
+        const responseHasCancellationResultForEveryCommand = response.results.length === entries.length &&
+          response.results.every(result => {
+            if (!result || typeof result !== 'object') return false;
+            const cancelActivity = (result as { cancelActivity?: unknown }).cancelActivity;
+            return cancelActivity !== null && typeof cancelActivity === 'object' && !Array.isArray(cancelActivity);
+          });
+        if (!responseHasCancellationResultForEveryCommand) {
+          console.warn(`Worker command response from ${taskQueue} did not acknowledge all cancellation commands ` +
+            `(expected ${entries.length} results, received ${response.results.length}); retrying until the attempt cap`);
+          await completeAtAttemptLimit();
+          continue;
+        }
+        await Promise.all(entries.map(entry => this.host.asyncStore.completeTask(entry.task.taskToken)));
+      } catch (error) {
+        await completeAtAttemptLimit();
+        console.error(`Worker command dispatch to ${taskQueue} failed`, error);
       }
     }
     return processed;

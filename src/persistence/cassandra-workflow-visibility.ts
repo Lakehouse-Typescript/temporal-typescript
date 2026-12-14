@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { types } from 'cassandra-driver';
 import { forEachConcurrent } from '../async-concurrency.js';
 import { parseCassandraUuid, requireCassandraShardId } from './cassandra-shared.js';
@@ -27,6 +28,7 @@ import { parseDateTimeString } from '../datetime.js';
 import { tokenizeText } from '../visibility-query.js';
 import { cassandraInt64, type CassandraConnection, type CassandraStatement } from './cassandra.js';
 import { commitCassandraHistoryShardBatch } from './cassandra-history-shards.js';
+import { leaseRefreshIntervalMs } from '../timers.js';
 import type { CassandraDecodedWorkflowRecord } from './cassandra-workflow-record-codec.js';
 import type {
   StaleStickyWorkflowTaskPage,
@@ -40,6 +42,7 @@ import {
 } from './workflow-visibility.js';
 import { CassandraRowType } from './cassandra-row-types.js';
 import { assertSearchAttributeTypeLimits } from '../search-attributes.js';
+import { compareVisibilityStrings } from '../visibility-order.js';
 
 const indexedValueType = temporal.api.enums.v1.IndexedValueType;
 const getAttributesQuery = `SELECT attributes_json, conflict_version FROM ts_custom_search_attributes_by_namespace
@@ -60,8 +63,14 @@ const visibilityOutboxEncoding = 'json';
 const visibilityIndexBucketCount = 64;
 const stickyQueuePageBucketCount = 8;
 const visibilitySortIndexBucketCount = 16;
+const visibilitySortIndexMutationLeaseMs = 30_000;
+const visibilitySortIndexMutationWaitMs = 60_000;
 const visibilityIndexUpdateAttempts = 32;
-const visibilitySortIndexVersion = 2;
+const visibilitySortIndexVersion = 4;
+const visibilitySortIndexKeywordPrefix =
+  `v${String(visibilitySortIndexVersion).padStart(8, '0')}:`;
+const visibilitySortIndexKeywordPrefixEnd =
+  `v${String(visibilitySortIndexVersion + 1).padStart(8, '0')}:`;
 const visibilitySortIndexNullValue = 'g';
 const workflowVisibilitySortDataset = 0;
 const archivedWorkflowVisibilitySortDataset = 1;
@@ -278,6 +287,11 @@ interface WorkflowVisibilitySortIndexStateRow {
   attribute_conflict_version: unknown;
 }
 
+interface WorkflowVisibilitySortIndexLockRow {
+  lock_owner: unknown;
+  lease_until: unknown;
+}
+
 export interface WorkflowVisibilityAttributeOrder {
   attributeName: string;
   attributeType: number;
@@ -475,7 +489,7 @@ function workflowVisibilityAttributeOrder(filter: WorkflowFilter): WorkflowVisib
   };
 }
 
-function sortableVisibilityAttributeTypes(customTypes: Record<string, number>): Record<string, number> {
+export function sortableVisibilityAttributeTypes(customTypes: Record<string, number>): Record<string, number> {
   const result = { ...systemSearchAttributes, ...customTypes };
   for (const [name, type] of Object.entries(result)) {
     if (type === temporal.api.enums.v1.IndexedValueType.INDEXED_VALUE_TYPE_TEXT ||
@@ -487,7 +501,11 @@ function sortableVisibilityAttributeTypes(customTypes: Record<string, number>): 
 }
 
 export function visibilitySortIndexKey(value: unknown, type: number): string {
-  if (value === null || value === undefined) return visibilitySortIndexNullValue;
+  if (value === null || value === undefined) {
+    return type === indexedValueType.INDEXED_VALUE_TYPE_KEYWORD
+      ? `${visibilitySortIndexKeywordPrefix}${visibilitySortIndexNullValue}`
+      : visibilitySortIndexNullValue;
+  }
   if (type === indexedValueType.INDEXED_VALUE_TYPE_BOOL) {
     if (typeof value !== 'boolean') throw new TypeError('Workflow visibility boolean sort value is invalid');
     return value ? '1' : '0';
@@ -509,11 +527,7 @@ export function visibilitySortIndexKey(value: unknown, type: number): string {
   }
   if (type === indexedValueType.INDEXED_VALUE_TYPE_KEYWORD) {
     if (typeof value !== 'string') throw new TypeError('Workflow visibility keyword sort value is invalid');
-    let encoded = '';
-    for (let index = 0; index < value.length; index += 1) {
-      encoded += value.charCodeAt(index).toString(16).padStart(4, '0');
-    }
-    return `0${encoded}`;
+    return `${visibilitySortIndexKeywordPrefix}0${Buffer.from(value, 'utf8').toString('hex')}`;
   }
   throw new TypeError(`Workflow visibility sort type ${type} is not supported`);
 }
@@ -525,6 +539,7 @@ export function workflowVisibilitySortIndexBucket(key: WorkflowKey): number {
 function scalarOrder(left: unknown, right: unknown): number {
   if (typeof left === 'number' && typeof right === 'number') return left < right ? -1 : left > right ? 1 : 0;
   if (typeof left === 'boolean' && typeof right === 'boolean') return Number(left) - Number(right);
+  if (typeof left === 'string' && typeof right === 'string') return compareVisibilityStrings(left, right);
   const leftText = String(left);
   const rightText = String(right);
   return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
@@ -754,6 +769,90 @@ export class CassandraWorkflowVisibilityStore {
     this.clusterSearchAttributesEnabled = enabled;
   }
 
+  async withVisibilitySortIndexMutationLock<T>(
+    namespaceIdValue: string,
+    operation: (assertLockHeld: () => void) => Promise<T>,
+  ): Promise<T> {
+    const namespaceId = uuid(namespaceIdValue);
+    await this.connection.execute(`INSERT INTO ts_workflow_visibility_sort_index_locks_by_namespace(
+        namespace_id, lock_owner, lease_until
+      ) VALUES (?, '', 0) IF NOT EXISTS`, [namespaceId], this.connection.conditionalOptions());
+
+    const owner = randomUUID();
+    const waitUntil = Date.now() + visibilitySortIndexMutationWaitMs;
+    let retryDelayMs = 25;
+    let leaseUntil = 0;
+    while (Date.now() < waitUntil) {
+      const selected = await this.connection.execute(`SELECT lock_owner, lease_until
+        FROM ts_workflow_visibility_sort_index_locks_by_namespace WHERE namespace_id = ?`, [namespaceId]);
+      const current = selected.rows[0] as WorkflowVisibilitySortIndexLockRow | undefined;
+      if (!current) throw new Error(`Cassandra Visibility sort-index lock for ${namespaceId} disappeared`);
+      if (typeof current.lock_owner !== 'string') {
+        throw new TypeError('Cassandra Visibility sort-index lock owner is invalid');
+      }
+      const currentLeaseUntil = cassandraInt64(current.lease_until, 'Visibility sort-index lock lease');
+      if (currentLeaseUntil <= BigInt(Date.now())) {
+        const requestedLeaseUntil = Date.now() + visibilitySortIndexMutationLeaseMs;
+        const acquired = await this.connection.execute(`UPDATE ts_workflow_visibility_sort_index_locks_by_namespace
+          SET lock_owner = ?, lease_until = ? WHERE namespace_id = ?
+            IF lock_owner = ? AND lease_until = ?`, [
+          owner,
+          cassandraInt64(requestedLeaseUntil, 'Visibility sort-index lock lease'),
+          namespaceId,
+          current.lock_owner,
+          cassandraInt64(currentLeaseUntil, 'Visibility sort-index lock lease'),
+        ], this.connection.conditionalOptions());
+        if (acquired.wasApplied()) {
+          leaseUntil = requestedLeaseUntil;
+          break;
+        }
+      }
+      const jitterMs = Math.floor(Math.random() * 25);
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs + jitterMs));
+      retryDelayMs = Math.min(250, retryDelayMs * 2);
+    }
+    if (!leaseUntil || leaseUntil <= Date.now()) {
+      throw new Error(`Timed out acquiring the Cassandra Visibility sort-index lock for ${namespaceId}`);
+    }
+
+    let lostLock = false;
+    let renewal = Promise.resolve();
+    const renew = (): void => {
+      renewal = renewal.then(async () => {
+        if (lostLock) return;
+        const nextLeaseUntil = Date.now() + visibilitySortIndexMutationLeaseMs;
+        const result = await this.connection.execute(`UPDATE ts_workflow_visibility_sort_index_locks_by_namespace
+          SET lease_until = ? WHERE namespace_id = ? IF lock_owner = ? AND lease_until = ?`, [
+          cassandraInt64(nextLeaseUntil, 'Visibility sort-index lock lease'),
+          namespaceId,
+          owner,
+          cassandraInt64(leaseUntil, 'Visibility sort-index lock lease'),
+        ], this.connection.conditionalOptions());
+        if (!result.wasApplied()) lostLock = true;
+        else leaseUntil = nextLeaseUntil;
+      }).catch(() => { lostLock = true; });
+    };
+    const renewalTimer = setInterval(renew, leaseRefreshIntervalMs(visibilitySortIndexMutationLeaseMs));
+    renewalTimer.unref();
+    const assertLockHeld = (): void => {
+      if (lostLock || Date.now() >= leaseUntil) {
+        throw new Error(`Cassandra Visibility sort-index lock for ${namespaceId} was lost`);
+      }
+    };
+    try {
+      const result = await operation(assertLockHeld);
+      await renewal;
+      assertLockHeld();
+      return result;
+    } finally {
+      clearInterval(renewalTimer);
+      await renewal;
+      await this.connection.execute(`UPDATE ts_workflow_visibility_sort_index_locks_by_namespace
+          SET lock_owner = '', lease_until = 0 WHERE namespace_id = ? IF lock_owner = ?`, [namespaceId, owner],
+      this.connection.conditionalOptions()).catch(() => undefined);
+    }
+  }
+
   private async forEachVisibilityDocument(
     namespaceId: types.Uuid,
     operation: (document: WorkflowVisibilityDocument, revision: bigint) => Promise<void>,
@@ -830,7 +929,9 @@ export class CassandraWorkflowVisibilityStore {
         cassandraInt64(revision, 'visibility sort index revision'),
         deleted,
       ], this.connection.conditionalOptions());
-      if (inserted.wasApplied()) return;
+      if (inserted.wasApplied()) {
+        return;
+      }
     }
     throw new Error(`Cassandra Workflow Visibility sort index for ${key.workflowId}/${key.runId} changed too often`);
   }
@@ -857,7 +958,111 @@ export class CassandraWorkflowVisibilityStore {
     });
   }
 
+  async removeLegacyKeywordVisibilitySortIndexEntries(
+    namespaceIdValue: string,
+    dataset: 0 | 1,
+    attributeTypes: Record<string, number>,
+    assertLockHeld?: () => void,
+  ): Promise<void> {
+    const namespaceId = uuid(namespaceIdValue);
+    const keywordType = indexedValueType.INDEXED_VALUE_TYPE_KEYWORD;
+    const partitions = Object.entries(attributeTypes)
+      .filter(([, attributeType]) => attributeType === keywordType)
+      .flatMap(([attributeName, attributeType]) => Array.from(
+        { length: visibilitySortIndexBucketCount },
+        (_, bucket) => ({ attributeName, attributeType, bucket }),
+      ));
+    await forEachConcurrent(partitions, 8, async ({ attributeName, attributeType, bucket }) => {
+      assertLockHeld?.();
+      await this.connection.execute(`DELETE FROM ts_workflow_visibility_sort_by_attribute_bucket_v2
+        WHERE namespace_id = ? AND dataset = ? AND attribute_name = ? AND attribute_type = ? AND bucket = ?
+          AND sort_value < ?`, [
+        namespaceId,
+        dataset,
+        attributeName,
+        attributeType,
+        bucket,
+        visibilitySortIndexKeywordPrefix,
+      ]);
+    });
+  }
+
+  async removeObsoleteVisibilitySortIndexEntries(
+    namespaceIdValue: string,
+    removedAttributeTypes: Record<string, number>,
+  ): Promise<void> {
+    const sortableTypes = Object.entries(removedAttributeTypes).filter(([, type]) =>
+      type !== indexedValueType.INDEXED_VALUE_TYPE_TEXT &&
+      type !== indexedValueType.INDEXED_VALUE_TYPE_KEYWORD_LIST);
+    if (!sortableTypes.length) return;
+    const currentAttributeTypes = await this.listCustomSearchAttributes(namespaceIdValue);
+    if (!sortableTypes.some(([name, type]) => currentAttributeTypes[name] !== type)) return;
+    await this.withVisibilitySortIndexMutationLock(namespaceIdValue, assertLockHeld =>
+      this.removeObsoleteVisibilitySortIndexEntriesWhileLocked(
+        namespaceIdValue, removedAttributeTypes, assertLockHeld,
+      ));
+  }
+
+  async removeObsoleteVisibilitySortIndexEntriesWhileLocked(
+    namespaceIdValue: string,
+    removedAttributeTypes: Record<string, number>,
+    assertLockHeld: () => void,
+  ): Promise<void> {
+    assertLockHeld();
+    const namespaceId = uuid(namespaceIdValue);
+    const sortableTypes = Object.entries(removedAttributeTypes).filter(([, type]) =>
+      type !== indexedValueType.INDEXED_VALUE_TYPE_TEXT &&
+      type !== indexedValueType.INDEXED_VALUE_TYPE_KEYWORD_LIST);
+    if (!sortableTypes.length) return;
+    const currentAttributeTypes = await this.listCustomSearchAttributes(namespaceIdValue);
+    assertLockHeld();
+    const obsoleteTypes = sortableTypes.filter(([name, type]) => currentAttributeTypes[name] !== type);
+    const partitions = ([workflowVisibilitySortDataset, archivedWorkflowVisibilitySortDataset] as const)
+      .flatMap(dataset => obsoleteTypes.flatMap(([attributeName, attributeType]) => Array.from(
+        { length: visibilitySortIndexBucketCount },
+        (_, bucket) => ({ dataset, attributeName, attributeType, bucket }),
+      )));
+    await forEachConcurrent(partitions, 8, async ({ dataset, attributeName, attributeType, bucket }) => {
+      assertLockHeld();
+      await this.connection.execute(`DELETE FROM ts_workflow_visibility_sort_by_attribute_bucket_v2
+        WHERE namespace_id = ? AND dataset = ? AND attribute_name = ? AND attribute_type = ? AND bucket = ?`, [
+        namespaceId, dataset, attributeName, attributeType, bucket,
+      ]);
+    });
+  }
+
   private async ensureVisibilitySortIndexInitialized(namespaceId: types.Uuid): Promise<void> {
+    if (await this.visibilitySortIndexIsCurrent(namespaceId)) return;
+    await this.withVisibilitySortIndexMutationLock(namespaceId.toString(), assertLockHeld =>
+      this.ensureVisibilitySortIndexInitializedWhileLocked(namespaceId, assertLockHeld));
+  }
+
+  private async visibilitySortIndexIsCurrent(namespaceId: types.Uuid): Promise<boolean> {
+    const attributeResult = await this.connection.execute(getAttributesQuery, [namespaceId]);
+    const attributeRow = attributeResult.rows[0] as CustomSearchAttributesRow | undefined;
+    const attributeConflictVersion = attributeRow
+      ? safeInteger(attributeRow.conflict_version, 'conflict version')
+      : 0;
+    if (attributeConflictVersion < 0) throw new RangeError('Cassandra Search Attributes conflict version is invalid');
+    const clusterRegistry = this.clusterSearchAttributesEnabled
+      ? await this.listClusterCustomSearchAttributes()
+      : { attributes: {}, conflictVersion: 0 };
+    const attributeConflictVersionValue = workflowVisibilitySearchAttributeConflictVersion(
+      BigInt(attributeConflictVersion), BigInt(clusterRegistry.conflictVersion),
+    );
+    const stateResult = await this.connection.execute(`SELECT index_version, attribute_conflict_version
+      FROM ts_workflow_visibility_sort_index_state WHERE namespace_id = ?`, [namespaceId]);
+    const state = stateResult.rows[0] as WorkflowVisibilitySortIndexStateRow | undefined;
+    return Boolean(state && safeInteger(state.index_version, 'visibility sort index version') >= visibilitySortIndexVersion &&
+      cassandraInt64(state.attribute_conflict_version, 'visibility sort index attribute version') ===
+        attributeConflictVersionValue);
+  }
+
+  private async ensureVisibilitySortIndexInitializedWhileLocked(
+    namespaceId: types.Uuid,
+    assertLockHeld: () => void,
+  ): Promise<void> {
+    assertLockHeld();
     const attributeResult = await this.connection.execute(getAttributesQuery, [namespaceId]);
     const attributeRow = attributeResult.rows[0] as CustomSearchAttributesRow | undefined;
     const namespaceCustomTypes = customAttributes(attributeRow);
@@ -883,14 +1088,27 @@ export class CassandraWorkflowVisibilityStore {
       currentAttributeVersion === attributeConflictVersionValue) return;
 
     const attributeTypes = sortableVisibilityAttributeTypes(customTypes);
-    await this.forEachVisibilityDocument(namespaceId, async (document, revision) => {
-      const key = { namespaceId: document.namespaceId, workflowId: document.workflowId, runId: document.runId };
-      await this.projectVisibilitySortIndexTransition(
-        key, workflowVisibilitySortDataset, undefined, document, revision, attributeTypes,
+    try {
+      await this.forEachVisibilityDocument(namespaceId, async (document, revision) => {
+        assertLockHeld();
+        const key = { namespaceId: document.namespaceId, workflowId: document.workflowId, runId: document.runId };
+        await this.projectVisibilitySortIndexTransition(
+          key, workflowVisibilitySortDataset, undefined, document, revision, attributeTypes,
+        );
+      });
+      await this.removeLegacyKeywordVisibilitySortIndexEntries(
+        namespaceId.toString(), workflowVisibilitySortDataset, attributeTypes, assertLockHeld,
       );
-    });
+    } finally {
+      if (Object.keys(customTypes).length) {
+        await this.removeObsoleteVisibilitySortIndexEntriesWhileLocked(
+          namespaceId.toString(), customTypes, assertLockHeld,
+        );
+      }
+    }
 
     for (let attempt = 0; attempt < visibilityIndexUpdateAttempts; attempt += 1) {
+      assertLockHeld();
       const selected = await this.connection.execute(`SELECT index_version, attribute_conflict_version
         FROM ts_workflow_visibility_sort_index_state WHERE namespace_id = ?`, [namespaceId]);
       const current = selected.rows[0] as WorkflowVisibilitySortIndexStateRow | undefined;
@@ -926,19 +1144,26 @@ export class CassandraWorkflowVisibilityStore {
     key: WorkflowKey,
     document: WorkflowVisibilityDocument,
     customTypes: Record<string, number>,
+    cleanupObsoleteAttributes = true,
   ): Promise<void> {
     if (document.namespaceId !== uuid(key.namespaceId).toString() || document.workflowId !== key.workflowId ||
       document.runId !== uuid(key.runId).toString()) {
       throw new TypeError('Cassandra archived Workflow Visibility index key does not match its snapshot');
     }
-    await this.projectVisibilitySortIndexTransition(
-      key,
-      archivedWorkflowVisibilitySortDataset,
-      undefined,
-      document,
-      BigInt(document.nextEventId),
-      sortableVisibilityAttributeTypes(customTypes),
-    );
+    try {
+      await this.projectVisibilitySortIndexTransition(
+        key,
+        archivedWorkflowVisibilitySortDataset,
+        undefined,
+        document,
+        BigInt(document.nextEventId),
+        sortableVisibilityAttributeTypes(customTypes),
+      );
+    } finally {
+      if (cleanupObsoleteAttributes && Object.keys(customTypes).length) {
+        await this.removeObsoleteVisibilitySortIndexEntries(key.namespaceId, customTypes);
+      }
+    }
   }
 
   async deleteArchivedVisibilitySortIndex(
@@ -953,23 +1178,29 @@ export class CassandraWorkflowVisibilityStore {
     const namespaceId = uuid(key.namespaceId);
     const runId = uuid(key.runId);
     const bucket = workflowVisibilitySortIndexBucket(key);
-    await forEachConcurrent(Object.entries(sortableVisibilityAttributeTypes(customTypes)), 8,
-      async ([attributeName, attributeType]) => {
-        const order: WorkflowVisibilityAttributeOrder = { attributeName, attributeType, direction: 'ASC' };
-        const sortValue = visibilitySortIndexKey(workflowVisibilityOrderValue(document, order), attributeType);
-        await this.connection.execute(`DELETE FROM ts_workflow_visibility_sort_by_attribute_bucket_v2
-          WHERE namespace_id = ? AND dataset = ? AND attribute_name = ? AND attribute_type = ? AND bucket = ?
-            AND sort_value = ? AND workflow_id = ? AND run_id = ?`, [
-          namespaceId,
-          archivedWorkflowVisibilitySortDataset,
-          attributeName,
-          attributeType,
-          bucket,
-          sortValue,
-          key.workflowId,
-          runId,
-        ]);
-      });
+    try {
+      await forEachConcurrent(Object.entries(sortableVisibilityAttributeTypes(customTypes)), 8,
+        async ([attributeName, attributeType]) => {
+          const order: WorkflowVisibilityAttributeOrder = { attributeName, attributeType, direction: 'ASC' };
+          const sortValue = visibilitySortIndexKey(workflowVisibilityOrderValue(document, order), attributeType);
+          await this.connection.execute(`DELETE FROM ts_workflow_visibility_sort_by_attribute_bucket_v2
+            WHERE namespace_id = ? AND dataset = ? AND attribute_name = ? AND attribute_type = ? AND bucket = ?
+              AND sort_value = ? AND workflow_id = ? AND run_id = ?`, [
+            namespaceId,
+            archivedWorkflowVisibilitySortDataset,
+            attributeName,
+            attributeType,
+            bucket,
+            sortValue,
+            key.workflowId,
+            runId,
+          ]);
+        });
+    } finally {
+      if (Object.keys(customTypes).length) {
+        await this.removeObsoleteVisibilitySortIndexEntries(key.namespaceId, customTypes);
+      }
+    }
   }
 
   private async readCurrentVisibilitySortIndexDocument(
@@ -1056,6 +1287,19 @@ export class CassandraWorkflowVisibilityStore {
       ? visibilitySortIndexKey(cursor.sortValues[0], order.attributeType)
       : undefined;
     const direction = order.direction;
+    const keywordSortRange = order.attributeType === indexedValueType.INDEXED_VALUE_TYPE_KEYWORD;
+    const sortValuePredicate = keywordSortRange
+      ? `AND sort_value >= ? AND sort_value ${cursorSortValue !== undefined && direction === 'DESC' ? '<=' : '<'} ?`
+      : cursorSortValue === undefined
+        ? ''
+        : direction === 'ASC' ? 'AND sort_value >= ?' : 'AND sort_value <= ?';
+    const sortValueParameters = keywordSortRange
+      ? direction === 'ASC' && cursorSortValue !== undefined
+        ? [cursorSortValue, visibilitySortIndexKeywordPrefixEnd]
+        : direction === 'DESC' && cursorSortValue !== undefined
+          ? [visibilitySortIndexKeywordPrefix, cursorSortValue]
+          : [visibilitySortIndexKeywordPrefix, visibilitySortIndexKeywordPrefixEnd]
+      : cursorSortValue === undefined ? [] : [cursorSortValue];
     type SortIndexIterator = {
       peek(): Promise<WorkflowVisibilitySortIndexRow | undefined>;
       take(): Promise<WorkflowVisibilitySortIndexRow | undefined>;
@@ -1076,14 +1320,14 @@ export class CassandraWorkflowVisibilityStore {
             const page = await this.connection.execute(`SELECT namespace_id, dataset, bucket, workflow_id, run_id,
                 revision, deleted, sort_value FROM ts_workflow_visibility_sort_by_attribute_bucket_v2
               WHERE namespace_id = ? AND dataset = ? AND attribute_name = ? AND attribute_type = ? AND bucket = ?
-                ${cursorSortValue === undefined ? '' : direction === 'ASC' ? 'AND sort_value >= ?' : 'AND sort_value <= ?'}
+                ${sortValuePredicate}
               ORDER BY sort_value ${direction}`, [
               namespaceId,
               dataset,
               order.attributeName,
               order.attributeType,
               bucket,
-              ...(cursorSortValue === undefined ? [] : [cursorSortValue]),
+              ...sortValueParameters,
             ], { fetchSize: 32, ...(pageState ? { pageState } : {}) });
             rows = page.rows as unknown as WorkflowVisibilitySortIndexRow[];
             rowIndex = 0;
@@ -1168,8 +1412,9 @@ export class CassandraWorkflowVisibilityStore {
             deleted: row.deleted === true,
           };
           const document = await readDocument(candidate, order);
-          if (!document || !workflowVisibilityMatchesFilter(document, document.namespaceId, filter)) return;
-          if (cursor && compareWorkflowVisibilityCursor(document, cursor, filter, includeNamespaceTieBreaker) <= 0) return;
+          const matches = document && workflowVisibilityMatchesFilter(document, document.namespaceId, filter);
+          const afterCursor = document && (!cursor || compareWorkflowVisibilityCursor(document, cursor, filter, includeNamespaceTieBreaker) > 0);
+          if (!document || !matches || !afterCursor) return;
           retainTopOrderedCandidate(group, document, groupLimit, compare);
         });
       }
@@ -1655,72 +1900,79 @@ export class CassandraWorkflowVisibilityStore {
     }
     const deleted = document === undefined;
     const documentJson = deleted ? '' : JSON.stringify(document);
-    const attributeTypes = sortableVisibilityAttributeTypes(await this.listCustomSearchAttributes(namespaceId.toString()));
+    const customTypes = await this.listCustomSearchAttributes(namespaceId.toString());
+    const attributeTypes = sortableVisibilityAttributeTypes(customTypes);
 
-    for (let attempt = 0; attempt < visibilityIndexUpdateAttempts; attempt += 1) {
-      const selected = await this.connection.execute(`SELECT revision, deleted, document_json
-        FROM ts_workflow_visibility_by_namespace_bucket
-        WHERE namespace_id = ? AND bucket = ? AND workflow_id = ? AND run_id = ?`,
-      [namespaceId, bucket, key.workflowId, runId]);
-      const current = selected.rows[0] as {
-        revision?: unknown;
-        deleted?: unknown;
-        document_json?: unknown;
-      } | undefined;
-      const currentRevision = current
-        ? cassandraInt64(current.revision, 'visibility index revision')
-        : 0n;
-      const currentDocument = current ? indexedVisibilityDocument({
-        namespace_id: namespaceId,
-        bucket,
-        workflow_id: key.workflowId,
-        run_id: runId,
-        revision: current.revision,
-        deleted: current.deleted,
-        document_json: current.document_json,
-      }) : undefined;
-      if (current) {
-        if (currentRevision >= BigInt(revision)) {
-          if (currentDocument) {
-            await this.projectStickyQueueIndexTransition(key, undefined, currentDocument, currentRevision);
-            await this.projectVisibilitySortIndexTransition(
-              key, workflowVisibilitySortDataset, undefined, currentDocument, currentRevision, attributeTypes,
-            );
+    try {
+      for (let attempt = 0; attempt < visibilityIndexUpdateAttempts; attempt += 1) {
+        const selected = await this.connection.execute(`SELECT revision, deleted, document_json
+          FROM ts_workflow_visibility_by_namespace_bucket
+          WHERE namespace_id = ? AND bucket = ? AND workflow_id = ? AND run_id = ?`,
+        [namespaceId, bucket, key.workflowId, runId]);
+        const current = selected.rows[0] as {
+          revision?: unknown;
+          deleted?: unknown;
+          document_json?: unknown;
+        } | undefined;
+        const currentRevision = current
+          ? cassandraInt64(current.revision, 'visibility index revision')
+          : 0n;
+        const currentDocument = current ? indexedVisibilityDocument({
+          namespace_id: namespaceId,
+          bucket,
+          workflow_id: key.workflowId,
+          run_id: runId,
+          revision: current.revision,
+          deleted: current.deleted,
+          document_json: current.document_json,
+        }) : undefined;
+        if (current) {
+          if (currentRevision >= BigInt(revision)) {
+            if (currentDocument) {
+              await this.projectStickyQueueIndexTransition(key, undefined, currentDocument, currentRevision);
+              await this.projectVisibilitySortIndexTransition(
+                key, workflowVisibilitySortDataset, undefined, currentDocument, currentRevision, attributeTypes,
+              );
+            }
+            return;
           }
-          return;
+          await this.projectStickyQueueIndexTransition(key, currentDocument, document, BigInt(revision));
+          await this.projectVisibilitySortIndexTransition(
+            key, workflowVisibilitySortDataset, currentDocument, document, BigInt(revision), attributeTypes,
+          );
+          const updated = await this.connection.execute(`UPDATE ts_workflow_visibility_by_namespace_bucket
+            SET revision = ?, deleted = ?, document_json = ?
+            WHERE namespace_id = ? AND bucket = ? AND workflow_id = ? AND run_id = ? IF revision = ?`,
+          [
+            cassandraInt64(revision, 'visibility index revision'), deleted, documentJson,
+            namespaceId, bucket, key.workflowId, runId, current.revision,
+          ], this.connection.conditionalOptions());
+          if (updated.wasApplied()) return;
+          continue;
         }
-        await this.projectStickyQueueIndexTransition(key, currentDocument, document, BigInt(revision));
+        await this.projectStickyQueueIndexTransition(key, undefined, document, BigInt(revision));
         await this.projectVisibilitySortIndexTransition(
-          key, workflowVisibilitySortDataset, currentDocument, document, BigInt(revision), attributeTypes,
+          key, workflowVisibilitySortDataset, undefined, document, BigInt(revision), attributeTypes,
         );
-        const updated = await this.connection.execute(`UPDATE ts_workflow_visibility_by_namespace_bucket
-          SET revision = ?, deleted = ?, document_json = ?
-          WHERE namespace_id = ? AND bucket = ? AND workflow_id = ? AND run_id = ? IF revision = ?`,
-        [
-          cassandraInt64(revision, 'visibility index revision'), deleted, documentJson,
-          namespaceId, bucket, key.workflowId, runId, current.revision,
+        const inserted = await this.connection.execute(`INSERT INTO ts_workflow_visibility_by_namespace_bucket(
+            namespace_id, bucket, workflow_id, run_id, revision, deleted, document_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS`, [
+          namespaceId,
+          bucket,
+          key.workflowId,
+          runId,
+          cassandraInt64(revision, 'visibility index revision'),
+          deleted,
+          documentJson,
         ], this.connection.conditionalOptions());
-        if (updated.wasApplied()) return;
-        continue;
+        if (inserted.wasApplied()) return;
       }
-      await this.projectStickyQueueIndexTransition(key, undefined, document, BigInt(revision));
-      await this.projectVisibilitySortIndexTransition(
-        key, workflowVisibilitySortDataset, undefined, document, BigInt(revision), attributeTypes,
-      );
-      const inserted = await this.connection.execute(`INSERT INTO ts_workflow_visibility_by_namespace_bucket(
-          namespace_id, bucket, workflow_id, run_id, revision, deleted, document_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS`, [
-        namespaceId,
-        bucket,
-        key.workflowId,
-        runId,
-        cassandraInt64(revision, 'visibility index revision'),
-        deleted,
-        documentJson,
-      ], this.connection.conditionalOptions());
-      if (inserted.wasApplied()) return;
+      throw new Error(`Cassandra Workflow Visibility index for ${key.workflowId}/${key.runId} changed too often`);
+    } finally {
+      if (Object.keys(customTypes).length) {
+        await this.removeObsoleteVisibilitySortIndexEntries(namespaceId.toString(), customTypes);
+      }
     }
-    throw new Error(`Cassandra Workflow Visibility index for ${key.workflowId}/${key.runId} changed too often`);
   }
 
   async listVisibilityDocuments(namespaceIdValue: string): Promise<WorkflowVisibilityDocument[]> {
@@ -1829,20 +2081,27 @@ export class CassandraWorkflowVisibilityStore {
   }
 
   async removeClusterCustomSearchAttributes(names: string[]): Promise<boolean> {
-    if (!names.length) return false;
+    return (await this.removeClusterCustomSearchAttributesWithTypes(names)) !== undefined;
+  }
+
+  async removeClusterCustomSearchAttributesWithTypes(
+    names: string[],
+  ): Promise<Record<string, number> | undefined> {
+    if (!names.length) return undefined;
     for (let attempt = 0; attempt < 32; attempt++) {
       const result = await this.connection.execute(getClusterAttributesQuery, [clusterSearchAttributeRegistryId]);
       const row = result.rows[0] as CustomSearchAttributesRow | undefined;
-      if (!row) return false;
+      if (!row) return undefined;
       const current = customAttributes(row);
-      if (names.some(name => !Object.hasOwn(current, name))) return false;
+      if (names.some(name => !Object.hasOwn(current, name))) return undefined;
+      const removed = Object.fromEntries(names.map(name => [name, current[name]!]));
       const next = { ...current };
       for (const name of names) delete next[name];
       const updated = await this.connection.execute(`UPDATE ts_custom_search_attributes_by_cluster
           SET attributes_json = ?, conflict_version = ? WHERE cluster_id = ? IF conflict_version = ?`,
       [JSON.stringify(next), nextConflictVersion(row.conflict_version), clusterSearchAttributeRegistryId, row.conflict_version],
       this.connection.conditionalOptions());
-      if (updated.wasApplied()) return true;
+      if (updated.wasApplied()) return removed;
     }
     throw new Error('Cassandra cluster Search Attributes registry changed too often');
   }
@@ -1850,7 +2109,7 @@ export class CassandraWorkflowVisibilityStore {
   async applyReplicatedClusterCustomSearchAttributes(
     attributes: Record<string, number>,
     conflictVersion: number,
-  ): Promise<void> {
+  ): Promise<Record<string, number>> {
     if (!Number.isSafeInteger(conflictVersion) || conflictVersion < 0) {
       throw new TypeError('Replicated cluster Search Attributes conflict version is invalid');
     }
@@ -1867,7 +2126,9 @@ export class CassandraWorkflowVisibilityStore {
         throw new RangeError('Cassandra cluster Search Attributes conflict version exceeds the safe integer range');
       }
       const currentVersion = Number(currentVersionValue);
-      if (conflictVersion <= currentVersion) return;
+      if (conflictVersion <= currentVersion) return {};
+      const removed = Object.fromEntries(Object.entries(customAttributes(row))
+        .filter(([name, type]) => attributes[name] !== type));
       const applied = row
         ? await this.connection.execute(`UPDATE ts_custom_search_attributes_by_cluster
             SET attributes_json = ?, conflict_version = ? WHERE cluster_id = ? IF conflict_version = ?`,
@@ -1877,7 +2138,7 @@ export class CassandraWorkflowVisibilityStore {
             cluster_id, attributes_json, conflict_version
           ) VALUES (?, ?, ?) IF NOT EXISTS`, [clusterSearchAttributeRegistryId, JSON.stringify(attributes), BigInt(conflictVersion)],
         this.connection.conditionalOptions());
-      if (applied.wasApplied()) return;
+      if (applied.wasApplied()) return removed;
     }
     throw new Error('Cassandra replicated cluster Search Attributes registry changed too often');
   }
@@ -1987,7 +2248,10 @@ export class WorkflowVisibilityHistoryDocumentBuilder {
   }
 
   build(workflow: CassandraDecodedWorkflowRecord): WorkflowVisibilityDocument {
-    return workflowVisibilityDocument(workflow, [...this.indexedValues.values()].flat());
+    const record = { ...workflow };
+    delete record.currentHistoryBranchToken;
+    delete record.historyVersionHistories;
+    return workflowVisibilityDocument(record, [...this.indexedValues.values()].flat());
   }
 
   setSystemAttribute(name: string, value: unknown): void {

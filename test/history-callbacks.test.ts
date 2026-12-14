@@ -132,6 +132,29 @@ test('callback registration enforces the allow-list, non-public IP literals, ena
     /does not match a configured callback address/);
 });
 
+test('concurrent callback passes reserve dispatch capacity before waiting for a lease', async () => {
+  const { store } = fakeStore([]);
+  let activeLeases = 0;
+  let maximumActiveLeases = 0;
+  let leaseCalls = 0;
+  store.leaseCallbackDelivery = async () => {
+    leaseCalls++;
+    activeLeases++;
+    maximumActiveLeases = Math.max(maximumActiveLeases, activeLeases);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return undefined;
+    } finally {
+      activeLeases--;
+    }
+  };
+  const { service } = callbackService(store);
+  const results = await Promise.all(Array.from({ length: 12 }, () => service.processDueCallbackDeliveries(namespace, 1)));
+  assert.deepEqual(results, Array.from({ length: 12 }, () => 0));
+  assert.equal(leaseCalls, 8);
+  assert.equal(maximumActiveLeases, 8);
+});
+
 test('an internal callback completes the caller operation directly and records success', async () => {
   const { store, outcomes } = fakeStore([delivery({ nexus: {
     url: 'temporal://system', header: { 'Nexus-Callback-Token': 'caller-token' },

@@ -117,8 +117,9 @@ function isGloballyReachable2001Allocation(groups: number[]): boolean {
   }
   if (second === 3) return true; // AMT
   if (second === 4 && groups[2] === 0x0112) return true; // AS112-v6
-  // ORCHIDv2 and Drone Remote ID each use only their registered /28.
-  return (second === 0x0020 || second === 0x0030) && (groups[2]! & 0xfff0) === 0;
+  // ORCHIDv2 and Drone Remote ID each use their registered /28.
+  const secondPrefix = second & 0xfff0;
+  return secondPrefix === 0x0020 || secondPrefix === 0x0030;
 }
 
 /** True for loopback, private, link-local, metadata, multicast, documentation, and other non-routable ranges. */
@@ -140,6 +141,7 @@ export function isNonPublicAddress(address: string): boolean {
   if (first === 0x2002) return ipv4IsNonPublic([second >> 8, second & 0xff, groups[2]! >> 8, groups[2]! & 0xff]);
   if (first === 0x0100 && groups.slice(1, 4).every(group => group === 0)) return true; // discard-only
   if (first === 0x0100 && second === 0 && groups[2] === 0 && groups[3] === 1) return true; // dummy prefix
+  if (first === 0x2620 && second === 0x004f && groups[2] === 0x8000) return false; // AS112-v6
   if (first === 0x2001 && second <= 0x01ff && !isGloballyReachable2001Allocation(groups)) return true;
   if (first === 0x2001 && second === 0x0db8) return true; // documentation
   if (first === 0x3fff && (second & 0xf000) === 0) return true; // documentation

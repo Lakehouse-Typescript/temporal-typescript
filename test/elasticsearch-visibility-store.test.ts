@@ -270,15 +270,17 @@ test('applyProjections surfaces the first failed bulk item, a missing index and 
     { index: { status: 201 } },
     { index: { status: 400, error: { type: 'mapper_parsing_exception', reason: 'failed to parse field [startTime]' } } },
   ] } });
-  await assert.rejects(store.applyProjections(projections), {
-    message: `Visibility projection for ${namespaceId}/${second.workflowId}/${second.runId} failed: ` +
+  assert.deepEqual(await store.applyProjections(projections), [{
+    item: projections[1]!.item,
+    error: `Visibility projection for ${namespaceId}/${second.workflowId}/${second.runId} failed: ` +
       'mapper_parsing_exception: failed to parse field [startTime]',
-  });
+  }]);
 
   server.enqueue('POST', `/${INDEX}/_bulk`, { body: { items: [{ index: { status: 404 } }, { index: { status: 201 } }] } });
-  await assert.rejects(store.applyProjections(projections), {
-    message: `Visibility projection for ${namespaceId}/${first.workflowId}/${first.runId} failed: 404: unknown error`,
-  }, 'a 404 on an index (not a delete) is a failure');
+  assert.deepEqual(await store.applyProjections(projections), [{
+    item: projections[0]!.item,
+    error: `Visibility projection for ${namespaceId}/${first.workflowId}/${first.runId} failed: 404: unknown error`,
+  }], 'a 404 on an index (not a delete) is a failure');
 
   server.enqueue('POST', `/${INDEX}/_bulk`, { body: { items: [{ index: { status: 201 } }] } });
   await assert.rejects(store.applyProjections(projections), {
@@ -286,9 +288,10 @@ test('applyProjections surfaces the first failed bulk item, a missing index and 
   });
 
   server.enqueue('POST', `/${INDEX}/_bulk`, { body: { items: [{ index: { status: 201 } }, {}] } });
-  await assert.rejects(store.applyProjections(projections), {
-    message: `Visibility projection for ${namespaceId}/${second.workflowId}/${second.runId} returned no result`,
-  });
+  assert.deepEqual(await store.applyProjections(projections), [{
+    item: projections[1]!.item,
+    error: `Visibility projection for ${namespaceId}/${second.workflowId}/${second.runId} returned no result`,
+  }]);
 
   server.enqueue('POST', `/${INDEX}/_bulk`, { status: 204 });
   await assert.rejects(store.applyProjections(projections.slice(0, 1)), {
@@ -350,7 +353,7 @@ test('listWorkflowsAcrossNamespaces drops the namespace filter and adds a namesp
   assert.deepEqual(await store.listWorkflowsAcrossNamespaces({ includeInternal: true }, 10, 0), []);
   assert.deepEqual(server.requests[0]!.body, {
     query: { bool: { filter: [] } },
-    sort: [...defaultSort, { namespaceId: { order: 'asc' } }],
+    sort: [defaultSort[0]!, defaultSort[1]!, { namespaceId: { order: 'asc' } }, defaultSort[2]!],
     from: 0,
     size: 10,
   });
@@ -471,12 +474,12 @@ test('listWorkflowsPage rejects a cursor of the wrong shape and a hit without a 
 test('listWorkflowsAcrossNamespacesPage sends the cursor as search_after and adds the namespace sort', async t => {
   const { server, store } = await harness(t);
   server.route('POST', SEARCH, { body: { hits: { hits: [] } } });
-  await store.listWorkflowsAcrossNamespacesPage({}, 4, { sortValues: [10, 'wf', 'run', 'ns'] });
+  await store.listWorkflowsAcrossNamespacesPage({}, 4, { sortValues: [10, 'wf', 'ns', 'run'] });
   assert.deepEqual(server.requests[0]!.body, {
     query: { bool: { filter: [excludeInternal] } },
-    sort: [...defaultSort, { namespaceId: { order: 'asc' } }],
+    sort: [defaultSort[0]!, defaultSort[1]!, { namespaceId: { order: 'asc' } }, defaultSort[2]!],
     size: 4,
-    search_after: [10, 'wf', 'run', 'ns'],
+    search_after: [10, 'wf', 'ns', 'run'],
   });
 });
 
@@ -505,8 +508,8 @@ test('ORDER BY system and custom attributes maps to direct and nested sorts with
     nestedSort('sortNumber', 'CustomIntField', IndexedValueType.INDEXED_VALUE_TYPE_INT, 'desc'),
     nestedSort('sortBool', 'CustomBoolField', IndexedValueType.INDEXED_VALUE_TYPE_BOOL, 'asc'),
     nestedSort('sortText', 'CustomKeywordField', IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD, 'desc'),
-    { workflowId: { order: 'asc' } },
     { runId: { order: 'asc' } },
+    { workflowId: { order: 'asc' } },
   ]);
 
   await store.listWorkflowsAcrossNamespaces({ orderBy: [
@@ -522,8 +525,8 @@ test('ORDER BY system and custom attributes maps to direct and nested sorts with
   assert.deepEqual(searchBodies(server.requests)[2]!.sort, [
     { closeTime: { order: 'desc', missing: '_first' } },
     { startTime: { order: 'desc' } },
-    { workflowId: { order: 'asc' } },
     { runId: { order: 'asc' } },
+    { workflowId: { order: 'asc' } },
   ], 'a query without ORDER BY lists open workflows first, then by close time');
 });
 

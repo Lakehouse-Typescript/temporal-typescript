@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import type { IncomingHttpHeaders } from 'node:http';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import {
@@ -111,33 +110,16 @@ test('reads per-cluster keys from TEMPORAL_REPLICATION_CLUSTER_SECRETS and rejec
   assert.equal(replicationSecretConfiguredFor('east', {}), false);
 });
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      server.close(() => {
-        if (address && typeof address === 'object') resolve(address.port);
-        else reject(new Error('Unable to allocate a test port'));
-      });
-    });
-  });
-}
-
 describe('replication endpoint with per-cluster keys', () => {
   const data = temporaryDataDirectory();
-  let httpPort = 0;
   let server: ServerProcess | undefined;
 
   before(async () => {
-    httpPort = await freePort();
     server = await launchServer({
       dataDirectory: data.path,
       environment: {
         TEMPORAL_PERSISTENCE_DRIVER: 'sqlite',
         TEMPORAL_DATABASE: join(data.path, 'temporal.sqlite'),
-        TEMPORAL_HTTP_PORT: String(httpPort),
         TEMPORAL_REPLICATION_SHARED_SECRET: sharedSecret,
         [replicationClusterSecretsVariable]: JSON.stringify({ east: eastKey, west: [westKey, westPreviousKey] }),
       },
@@ -152,7 +134,7 @@ describe('replication endpoint with per-cluster keys', () => {
   /** Sends a signed but incomplete snapshot: 400 means it authenticated, 401 that it did not. */
   async function send(secret: string, sender: string): Promise<number> {
     const body = JSON.stringify({ senderClusterName: sender, snapshotSequence: 1 });
-    const response = await fetch(`http://127.0.0.1:${httpPort}${replicationRequestPath}`, {
+    const response = await fetch(`${server!.httpUrl}${replicationRequestPath}`, {
       method: 'POST',
       body,
       headers: { 'content-type': 'application/json', ...signReplicationRequest(secret, sender, body) },

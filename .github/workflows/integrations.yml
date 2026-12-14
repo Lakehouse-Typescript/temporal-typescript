@@ -1,0 +1,151 @@
+name: Optional integrations
+
+on:
+  workflow_dispatch:
+    inputs:
+      integration:
+        description: Live integration suite to run
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - cassandra
+          - elasticsearch
+          - opensearch
+          - distributed
+
+permissions:
+  contents: read
+
+jobs:
+  cassandra:
+    if: inputs.integration == 'all' || inputs.integration == 'cassandra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      cassandra:
+        image: cassandra:5.0.9
+        ports: ['9042:9042']
+        options: >-
+          --health-cmd "cqlsh 127.0.0.1 9042 -e 'DESCRIBE CLUSTER'"
+          --health-interval 10s --health-timeout 10s --health-retries 30 --health-start-period 90s
+    env:
+      TEMPORAL_TEST_CASSANDRA_CONTACT_POINTS: 127.0.0.1
+      TEMPORAL_TEST_CASSANDRA_LOCAL_DATACENTER: datacenter1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts
+
+  elasticsearch:
+    if: inputs.integration == 'all' || inputs.integration == 'elasticsearch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ['9200:9200']
+        options: >-
+          --health-cmd "curl -fsS http://127.0.0.1:9200/_cluster/health"
+          --health-interval 10s --health-timeout 10s --health-retries 30 --health-start-period 90s
+    env:
+      TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
+      TEMPORAL_TEST_VISIBILITY_DRIVER: elasticsearch
+      TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: >-
+          curl -fsS -X PUT http://127.0.0.1:9200/_cluster/settings
+          -H 'Content-Type: application/json'
+          --data-binary '{"transient":{"cluster.routing.allocation.disk.threshold_enabled":false}}'
+      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts
+
+  opensearch:
+    if: inputs.integration == 'all' || inputs.integration == 'opensearch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      opensearch:
+        image: opensearchproject/opensearch:3.10.1
+        env:
+          discovery.type: single-node
+          DISABLE_INSTALL_DEMO_CONFIG: 'true'
+          DISABLE_SECURITY_PLUGIN: 'true'
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ['9200:9200']
+        options: >-
+          --health-cmd "curl -fsS http://127.0.0.1:9200/_cluster/health"
+          --health-interval 10s --health-timeout 10s --health-retries 30 --health-start-period 90s
+    env:
+      TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
+      TEMPORAL_TEST_VISIBILITY_DRIVER: opensearch
+      TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: >-
+          curl -fsS -X PUT http://127.0.0.1:9200/_cluster/settings
+          -H 'Content-Type: application/json'
+          --data-binary '{"transient":{"cluster.routing.allocation.disk.threshold_enabled":false}}'
+      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts
+
+  distributed:
+    if: inputs.integration == 'all' || inputs.integration == 'distributed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --import tsx --test --test-concurrency=1 test/distributed-deployment-e2e.test.ts

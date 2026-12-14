@@ -65,6 +65,42 @@ function fakeStore() {
     async listWorkflowRules(_namespaceId, limit, offset) {
       return [...rules.values()].slice(offset, offset + limit);
     },
+    async listWorkflowRulesPage(namespaceId, pageSize, position, isVisible) {
+      const ordered = [...rules.values()]
+        .filter(rule => rule.namespaceId === namespaceId)
+        .sort((left, right) => left.createdAt - right.createdAt || left.ruleId.localeCompare(right.ruleId));
+      const afterCursor = position.cursor
+        ? ordered.findIndex(rule => rule.createdAt > position.cursor!.createdAt ||
+          (rule.createdAt === position.cursor!.createdAt && rule.ruleId > position.cursor!.ruleId))
+        : 0;
+      let skip = position.cursor ? 0 : position.offset;
+      let nextOffset = position.offset;
+      let cursor = position.cursor;
+      const records: WorkflowRuleRecord[] = [];
+      let hasMore = false;
+      for (const record of ordered.slice(Math.max(0, afterCursor))) {
+        if (skip > 0) {
+          skip--;
+          cursor = { createdAt: record.createdAt, ruleId: record.ruleId };
+          continue;
+        }
+        if (isVisible(record)) {
+          if (records.length === pageSize) {
+            hasMore = true;
+            break;
+          }
+          records.push(record);
+        }
+        cursor = { createdAt: record.createdAt, ruleId: record.ruleId };
+        nextOffset++;
+      }
+      return {
+        records,
+        hasMore,
+        nextOffset,
+        ...(hasMore && cursor ? { nextCursor: cursor } : {}),
+      };
+    },
     async listDueWorkflowRules(now, _limit, namespaceIds) {
       return [...rules.values()].filter(rule => namespaceIds?.includes(rule.namespaceId) &&
         (rule.expirationTime ?? 0) > 0 && (rule.expirationTime ?? 0) <= now);

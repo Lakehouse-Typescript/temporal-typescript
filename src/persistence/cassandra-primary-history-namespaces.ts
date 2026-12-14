@@ -7,27 +7,47 @@
  * marker for every other namespace, each under its own namespace lock.
  */
 import { NamespaceFailoverPendingError, type NewNamespace, type NamespaceRecord, type NamespaceRestoreRecord } from '../domain.js';
+import { randomUUID } from 'node:crypto';
+import { forEachConcurrent } from '../async-concurrency.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
+import { cassandraInt64 } from './cassandra.js';
 import type { CassandraNamespaceFailoverTransition } from './cassandra-namespaces.js';
 import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-history-runtime-host.js';
+import { leaseRefreshIntervalMs } from '../timers.js';
+
+const CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_BATCH_SIZE = 100;
+const CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_MAX_ATTEMPTS = 32;
+const CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_LEASE_MS = 30_000;
+
+interface ClusterSearchAttributeReplicationState {
+  completedVersion: bigint;
+  scanVersion: bigint;
+  namespaceCursor: string;
+}
 
 /** Members of the owning store that this component reads; see CassandraPrimaryHistoryRuntimeHost. */
 export type CassandraPrimaryNamespacesHost = Pick<CassandraPrimaryHistoryRuntimeHost,
   'namespaces' | 'namespaceFailoverFences' | 'replicationOutbox' | 'historyShardCount' | 'workflowVisibility' | 'localClusterName'
   | 'clusterSearchAttributesEnabled' | 'enqueueNamespaceReplicationMarker' | 'withNamespaceWriteLock'
-  | 'withNamespaceFailoverFence'
+  | 'withNamespaceFailoverFence' | 'connection'
 >;
 
 export class CassandraPrimaryNamespaces {
   constructor(private readonly host: CassandraPrimaryNamespacesHost) {}
 
   async ensureNamespace(input: NewNamespace): Promise<NamespaceRecord> {
-    return this.host.withNamespaceWriteLock(input.id, async () => {
-      const namespace = await this.host.namespaces.ensureNamespace(input);
-      await this.host.withNamespaceFailoverFence(namespace, false, () =>
-        this.host.enqueueNamespaceReplicationMarker(namespace.id));
-      return namespace;
-    });
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const ensured = await this.host.namespaces.ensureNamespace(input);
+      const namespace = await this.host.withNamespaceWriteLock(ensured.id, async () => {
+        const current = await this.host.namespaces.getNamespaceById(ensured.id);
+        if (!current || current.name !== ensured.name) return undefined;
+        await this.host.withNamespaceFailoverFence(current, false, () =>
+          this.host.enqueueNamespaceReplicationMarker(current.id));
+        return current;
+      });
+      if (namespace) return namespace;
+    }
+    throw new Error(`Cassandra namespace ${input.name} changed too often during ensure`);
   }
 
   async updateNamespace(input: NewNamespace): Promise<NamespaceRecord> {
@@ -131,6 +151,12 @@ export class CassandraPrimaryNamespaces {
     return processed;
   }
 
+  processClusterSearchAttributeReplicationBatch(
+    limit = CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_BATCH_SIZE,
+  ): Promise<number> {
+    return this.reconcileClusterSearchAttributeReplication(limit, false);
+  }
+
   private async finishNamespaceFailoverTransition(
     namespaceId: string,
     transition: CassandraNamespaceFailoverTransition,
@@ -231,11 +257,22 @@ export class CassandraPrimaryNamespaces {
     if (this.host.clusterSearchAttributesEnabled) {
       return this.removeScopedSearchAttributes(namespaceId, names);
     }
+    let removedAttributeTypes: Record<string, number> = {};
     return this.mutateNamespaceResource(
       namespaceId,
-      () => this.host.workflowVisibility.removeCustomSearchAttributes(namespaceId, names),
+      async () => {
+        const current = await this.host.workflowVisibility.listNamespaceCustomSearchAttributes(namespaceId);
+        removedAttributeTypes = Object.fromEntries(names.flatMap(name =>
+          current[name] === undefined ? [] : [[name, current[name]!]]));
+        return this.host.workflowVisibility.removeCustomSearchAttributes(namespaceId, names);
+      },
       changed => changed,
-    );
+    ).then(async changed => {
+      if (changed) {
+        await this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntries(namespaceId, removedAttributeTypes);
+      }
+      return changed;
+    });
   }
 
   private async addClusterSearchAttributes(namespaceId: string, attributes: Record<string, number>): Promise<boolean> {
@@ -265,33 +302,222 @@ export class CassandraPrimaryNamespaces {
     }
     const clusterNames = names.filter(name => Object.hasOwn(cluster.attributes, name));
     const namespaceNames = names.filter(name => !Object.hasOwn(cluster.attributes, name));
+    let removedClusterAttributeTypes: Record<string, number> = {};
     const removed = await this.mutateNamespaceResource(
       namespaceId,
       async () => {
         let changed = false;
         if (clusterNames.length) {
-          changed = await this.host.workflowVisibility.removeClusterCustomSearchAttributes(clusterNames);
-          if (!changed) return false;
+          const removedClusterAttributes =
+            await this.host.workflowVisibility.removeClusterCustomSearchAttributesWithTypes(clusterNames);
+          if (removedClusterAttributes) {
+            removedClusterAttributeTypes = removedClusterAttributes;
+            changed = true;
+          }
         }
         if (namespaceNames.length) {
           const localChanged = await this.host.workflowVisibility.removeCustomSearchAttributes(namespaceId, namespaceNames);
-          if (!localChanged) return false;
-          changed = true;
+          if (localChanged) changed = true;
         }
         return changed;
       },
       changed => changed,
     );
-    if (removed && clusterNames.length) await this.enqueueClusterSearchAttributesReplication(namespaceId);
+    if (removed && Object.keys(removedClusterAttributeTypes).length > 0) {
+      await this.enqueueClusterSearchAttributesReplication(namespaceId);
+    }
+    if (removed && namespaceNames.length) {
+      await this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntries(
+        namespaceId,
+        Object.fromEntries(namespaceNames.map(name => [name, namespaceAttributes[name]!])),
+      );
+    }
+    if (removed && Object.keys(removedClusterAttributeTypes).length > 0) {
+      const namespaces = await this.host.namespaces.listNamespaces();
+      await forEachConcurrent(namespaces, 2, namespace =>
+        this.host.workflowVisibility.removeObsoleteVisibilitySortIndexEntries(
+          namespace.id, removedClusterAttributeTypes,
+        ));
+    }
     return removed;
   }
 
   private async enqueueClusterSearchAttributesReplication(excludedNamespaceId: string): Promise<void> {
-    const namespaces = await this.host.namespaces.listNamespaces();
-    for (const namespace of namespaces) {
-      if (!namespace.isGlobalNamespace || namespace.id === excludedNamespaceId ||
-        namespace.replicationConfig.activeClusterName !== this.host.localClusterName) continue;
-      await this.host.withNamespaceWriteLock(namespace.id, () => this.host.enqueueNamespaceReplicationMarker(namespace.id));
+    await this.reconcileClusterSearchAttributeReplication(
+      CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_BATCH_SIZE, true, excludedNamespaceId,
+    );
+  }
+
+  private async reconcileClusterSearchAttributeReplication(
+    limit: number,
+    drainToCompletion: boolean,
+    excludedNamespaceId?: string,
+  ): Promise<number> {
+    if (!this.host.clusterSearchAttributesEnabled) return 0;
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new TypeError('Cluster Search Attribute replication batch size must be a positive safe integer');
     }
+
+    const currentCluster = await this.host.workflowVisibility.listClusterCustomSearchAttributes();
+    const currentState = await this.readClusterSearchAttributeReplicationState();
+    if (currentState.completedVersion >= BigInt(currentCluster.conflictVersion)) return 0;
+    return this.withClusterSearchAttributeReplicationLease(async assertLeaseHeld => {
+      let processed = 0;
+      let failedAttempts = 0;
+      while (failedAttempts < CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_MAX_ATTEMPTS) {
+        assertLeaseHeld();
+        const cluster = await this.host.workflowVisibility.listClusterCustomSearchAttributes();
+        const version = BigInt(cluster.conflictVersion);
+        const state = await this.readClusterSearchAttributeReplicationState();
+        if (state.completedVersion >= version) return processed;
+
+        if (state.scanVersion !== version) {
+          const reset = await this.host.connection.execute(`UPDATE ts_cluster_search_attribute_replication_state
+              SET scan_version = ?, namespace_cursor = '' WHERE cluster_id = ?
+                IF completed_version = ? AND scan_version = ? AND namespace_cursor = ?`,
+          [version, this.host.localClusterName, state.completedVersion, state.scanVersion, state.namespaceCursor],
+          this.host.connection.conditionalOptions());
+          if (!reset.wasApplied()) {
+            failedAttempts += 1;
+            continue;
+          }
+          failedAttempts = 0;
+          continue;
+        }
+
+        const page = await this.host.namespaces.listNamespaceReplicationTargetsPage(state.namespaceCursor, limit);
+        for (const namespace of page.namespaces) {
+          if (namespace.id === excludedNamespaceId || !namespace.isGlobalNamespace ||
+            namespace.replicationConfig.activeClusterName !== this.host.localClusterName) continue;
+          await this.host.withNamespaceWriteLock(namespace.id, async () => {
+            assertLeaseHeld();
+            const current = await this.host.namespaces.getNamespaceById(namespace.id);
+            if (!current?.isGlobalNamespace ||
+              current.replicationConfig.activeClusterName !== this.host.localClusterName) return;
+            assertLeaseHeld();
+            await this.host.enqueueNamespaceReplicationMarker(namespace.id);
+            processed += 1;
+          });
+        }
+
+        if (!page.hasMore) {
+          assertLeaseHeld();
+          const completed = await this.host.connection.execute(`UPDATE ts_cluster_search_attribute_replication_state
+              SET completed_version = ?, namespace_cursor = '' WHERE cluster_id = ?
+                IF completed_version = ? AND scan_version = ? AND namespace_cursor = ?`,
+          [version, this.host.localClusterName, state.completedVersion, version, state.namespaceCursor],
+          this.host.connection.conditionalOptions());
+          if (completed.wasApplied()) {
+            failedAttempts = 0;
+            if (!drainToCompletion) return processed;
+          } else {
+            failedAttempts += 1;
+          }
+          continue;
+        }
+
+        if (page.cursor === state.namespaceCursor) {
+          throw new Error('Cassandra namespace page did not advance the Search Attribute replication cursor');
+        }
+        assertLeaseHeld();
+        const advanced = await this.host.connection.execute(`UPDATE ts_cluster_search_attribute_replication_state
+            SET namespace_cursor = ? WHERE cluster_id = ?
+              IF completed_version = ? AND scan_version = ? AND namespace_cursor = ?`,
+        [page.cursor, this.host.localClusterName, state.completedVersion, version, state.namespaceCursor],
+        this.host.connection.conditionalOptions());
+        if (!advanced.wasApplied()) {
+          failedAttempts += 1;
+          continue;
+        }
+        failedAttempts = 0;
+        if (!drainToCompletion) return processed;
+      }
+
+      throw new Error('Cassandra cluster Search Attribute replication cursor changed too often');
+    });
+  }
+
+  private async withClusterSearchAttributeReplicationLease(
+    operation: (assertLeaseHeld: () => void) => Promise<number>,
+  ): Promise<number> {
+    const connection = this.host.connection;
+    const clusterId = this.host.localClusterName;
+    const select = `SELECT lock_owner, lease_until
+      FROM ts_cluster_search_attribute_replication_leases WHERE cluster_id = ?`;
+    let currentResult = await connection.execute(select, [clusterId]);
+    if (!currentResult.rows[0]) {
+      await connection.execute(`INSERT INTO ts_cluster_search_attribute_replication_leases(
+          cluster_id, lock_owner, lease_until
+        ) VALUES (?, '', 0) IF NOT EXISTS`, [clusterId], connection.conditionalOptions());
+      currentResult = await connection.execute(select, [clusterId]);
+    }
+    const current = currentResult.rows[0];
+    if (!current) throw new Error('Cassandra cluster Search Attribute replication lease could not be loaded');
+    const currentOwner = typeof current.lock_owner === 'string' ? current.lock_owner : '';
+    const currentLeaseUntil = cassandraInt64(current.lease_until, 'cluster Search Attribute replication lease');
+    if (currentLeaseUntil > BigInt(Date.now())) return 0;
+
+    const owner = randomUUID();
+    let leaseUntil = Date.now() + CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_LEASE_MS;
+    const acquired = await connection.execute(`UPDATE ts_cluster_search_attribute_replication_leases
+        SET lock_owner = ?, lease_until = ? WHERE cluster_id = ?
+          IF lock_owner = ? AND lease_until = ?`,
+    [owner, BigInt(leaseUntil), clusterId, currentOwner, currentLeaseUntil], connection.conditionalOptions());
+    if (!acquired.wasApplied()) return 0;
+
+    let lostLease = false;
+    let renewal = Promise.resolve();
+    const renew = (): void => {
+      renewal = renewal.then(async () => {
+        if (lostLease) return;
+        const nextLeaseUntil = Date.now() + CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_LEASE_MS;
+        const renewed = await connection.execute(`UPDATE ts_cluster_search_attribute_replication_leases
+            SET lease_until = ? WHERE cluster_id = ? IF lock_owner = ? AND lease_until = ?`,
+        [BigInt(nextLeaseUntil), clusterId, owner, BigInt(leaseUntil)], connection.conditionalOptions());
+        if (!renewed.wasApplied()) lostLease = true;
+        else leaseUntil = nextLeaseUntil;
+      }).catch(() => { lostLease = true; });
+    };
+    const renewalTimer = setInterval(renew, leaseRefreshIntervalMs(CLUSTER_SEARCH_ATTRIBUTE_REPLICATION_LEASE_MS));
+    renewalTimer.unref();
+    const assertLeaseHeld = (): void => {
+      if (lostLease || Date.now() >= leaseUntil) {
+        throw new Error('Cassandra cluster Search Attribute replication lease was lost');
+      }
+    };
+    try {
+      const result = await operation(assertLeaseHeld);
+      await renewal;
+      assertLeaseHeld();
+      return result;
+    } finally {
+      clearInterval(renewalTimer);
+      await renewal;
+      await connection.execute(`UPDATE ts_cluster_search_attribute_replication_leases
+          SET lock_owner = '', lease_until = 0 WHERE cluster_id = ? IF lock_owner = ?`, [clusterId, owner],
+      connection.conditionalOptions()).catch(() => undefined);
+    }
+  }
+
+  private async readClusterSearchAttributeReplicationState(): Promise<ClusterSearchAttributeReplicationState> {
+    const select = `SELECT completed_version, scan_version, namespace_cursor
+      FROM ts_cluster_search_attribute_replication_state WHERE cluster_id = ?`;
+    let result = await this.host.connection.execute(select, [this.host.localClusterName]);
+    if (!result.rows[0]) {
+      await this.host.connection.execute(`INSERT INTO ts_cluster_search_attribute_replication_state(
+          cluster_id, completed_version, scan_version, namespace_cursor
+        ) VALUES (?, 0, 0, '') IF NOT EXISTS`, [this.host.localClusterName],
+      this.host.connection.conditionalOptions());
+      result = await this.host.connection.execute(select, [this.host.localClusterName]);
+    }
+    const row = result.rows[0];
+    if (!row) throw new Error('Cassandra cluster Search Attribute replication state could not be loaded');
+    const completedVersion = cassandraInt64(row.completed_version, 'cluster Search Attribute completed version');
+    const scanVersion = cassandraInt64(row.scan_version, 'cluster Search Attribute scan version');
+    const namespaceCursor = row.namespace_cursor;
+    if (completedVersion < 0n || scanVersion < 0n || typeof namespaceCursor !== 'string') {
+      throw new Error('Cassandra cluster Search Attribute replication state is invalid');
+    }
+    return { completedVersion, scanVersion, namespaceCursor };
   }
 }
