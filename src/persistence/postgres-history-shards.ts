@@ -8,6 +8,7 @@ import {
   HISTORY_SHARD_HASH_ALGORITHM,
   validateHistoryShardCount,
 } from '../history/history-shards.js';
+import { HistoryShardLeaseRefreshLogger } from './history-shard-lease-logging.js';
 import { createPostgresPool, withPostgresTransaction } from './postgres.js';
 
 interface HistoryShardRow {
@@ -42,8 +43,8 @@ export class PostgresHistoryShardCoordinator {
   private readonly serviceAddress: string | undefined;
   private readonly backgroundProcessor: boolean;
   private readonly leaseMs: number;
-  private readonly debug: boolean;
   private readonly ownsPool: boolean;
+  private readonly refreshLogger = new HistoryShardLeaseRefreshLogger('history-shards');
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
   private leaseRefresh: Promise<void> | undefined;
   private hasCompletedFirstRefresh = false;
@@ -59,7 +60,6 @@ export class PostgresHistoryShardCoordinator {
     this.serviceAddress = options.serviceAddress?.trim() || undefined;
     this.backgroundProcessor = options.backgroundProcessor ?? true;
     this.leaseMs = options.leaseMs ?? Number(process.env.TEMPORAL_HISTORY_SHARD_LEASE_MS ?? 15_000);
-    this.debug = options.debug ?? process.env.TEMPORAL_HISTORY_SHARD_DEBUG === 'true';
     this.ownsPool = options.ownsPool ?? false;
     validateHistoryShardCount(this.historyShardCount);
     if (!this.ownerId) throw new Error('TEMPORAL_HISTORY_HOST_ID must not be empty');
@@ -308,6 +308,10 @@ export class PostgresHistoryShardCoordinator {
     this.leaseRefresh = refresh;
     try {
       await refresh;
+      this.refreshLogger.recovered(this.ownerId);
+    } catch (error) {
+      this.refreshLogger.failure(this.ownerId, error);
+      throw error;
     } finally {
       if (this.leaseRefresh === refresh) this.leaseRefresh = undefined;
     }
@@ -397,7 +401,6 @@ export class PostgresHistoryShardCoordinator {
       this.hasCompletedFirstRefresh = true;
     } catch (error) {
       this.leases.clear();
-      if (this.debug) console.error(`[history-shards] lease refresh failed for host=${this.ownerId}`, error);
       throw error;
     }
   }
@@ -527,9 +530,7 @@ export class PostgresHistoryShardCoordinator {
 
   private startLeaseRefresh(): void {
     this.refreshTimer = setInterval(() => {
-      void this.refreshLeases().catch(error => {
-        if (this.debug) console.error(`[history-shards] lease refresh failed for host=${this.ownerId}`, error);
-      });
+      void this.refreshLeases().catch(() => undefined);
     }, leaseRefreshIntervalMs(this.leaseMs));
     this.refreshTimer.unref();
   }

@@ -6,6 +6,7 @@ import type { BedrockAgentCoreControlClient } from '@aws-sdk/client-bedrock-agen
 import {
   awsClientOptions, loadAgentCoreControlSdk, loadAgentCoreSdk, loadSmithyHttpHandler, loadStsSdk,
 } from './cloud-sdks.js';
+import { roleExternalIdForNamespace } from './aws-role-trust.js';
 import type { WorkerComputeConfig, WorkerComputeProvider, WorkerControllerRequestContext } from './providers.js';
 import { WorkerComputeClientCache, type WorkerComputeClientLease } from './worker-compute-client-cache.js';
 
@@ -35,13 +36,16 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function agentCoreConfiguration(config: WorkerComputeConfig, requireRoleAndExternalId: boolean): AgentCoreConfiguration {
+function agentCoreConfiguration(
+  config: WorkerComputeConfig,
+  requireRoleAndExternalId: boolean,
+  namespaceId: string,
+): AgentCoreConfiguration {
   const endpointArn = stringValue(config.endpoint_arn);
   const role = stringValue(config.role);
-  const roleExternalId = stringValue(config.role_external_id);
+  const configuredExternalId = stringValue(config.role_external_id);
   if (!endpointArn) throw new Error('AWS AgentCore compute provider requires "endpoint_arn"');
   if (requireRoleAndExternalId && !role) throw new Error('AWS AgentCore compute provider requires "role"');
-  if (requireRoleAndExternalId && !roleExternalId) throw new Error('AWS AgentCore compute provider requires "role_external_id"');
 
   const arnParts = endpointArn.split(':');
   if (arnParts.length < 6 || arnParts[0] !== 'arn' || arnParts[2] !== 'bedrock-agentcore' ||
@@ -56,7 +60,8 @@ function agentCoreConfiguration(config: WorkerComputeConfig, requireRoleAndExter
   if (role && !/^arn:[^:]+:iam::\d{12}:role\/.+$/.test(role)) {
     throw new Error('AWS AgentCore compute provider requires a valid IAM role ARN');
   }
-  if (roleExternalId && !role) throw new Error('AWS AgentCore "role_external_id" requires "role"');
+  if (configuredExternalId && !role) throw new Error('AWS AgentCore "role_external_id" requires "role"');
+  const roleExternalId = role ? roleExternalIdForNamespace(namespaceId, config.role_external_id) : undefined;
 
   return {
     endpointArn,
@@ -122,8 +127,8 @@ export class AwsAgentCoreWorkerComputeProvider implements WorkerComputeProvider 
     await Promise.all([this.dataClients.close(), this.controlClients.close()]);
   }
 
-  async validateConfig(config: WorkerComputeConfig): Promise<void> {
-    const settings = agentCoreConfiguration(config, this.requireRoleAndExternalId());
+  async validateConfig(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<void> {
+    const settings = agentCoreConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     const { GetAgentRuntimeEndpointCommand } = await loadAgentCoreControlSdk();
     const lease = await this.controlClient(settings);
     try {
@@ -138,7 +143,7 @@ export class AwsAgentCoreWorkerComputeProvider implements WorkerComputeProvider 
   }
 
   async invokeWorker(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<void> {
-    const settings = agentCoreConfiguration(config, this.requireRoleAndExternalId());
+    const settings = agentCoreConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     const requestAttempt: RequestAttempt = { requestSent: false, attempt: 0 };
     const { InvokeAgentRuntimeCommand } = await loadAgentCoreSdk();
     const lease = await this.dataClient(settings);

@@ -553,12 +553,26 @@ export class PostgresWorkflowVisibilityStore {
   ): Promise<boolean> {
     this.host.assertStarted();
     if (!this.host.workflowVisibilityOutboxEnabled) return false;
-    const result = await this.host.pool.query(`UPDATE workflow_visibility_projection_outbox
-      SET sent_revision = GREATEST(sent_revision, $1), lease_until = NULL, last_error = NULL
-      WHERE namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND revision >= $1 AND lease_until = $5
-        AND sent_revision < revision`,
-    [revision, key.namespaceId, key.workflowId, key.runId, leaseUntil]);
-    return result.rowCount === 1;
+    return withPostgresTransaction(this.host.pool, async client => {
+      const result = await client.query<{ revision: string | number; sent_revision: string | number }>(
+        `UPDATE workflow_visibility_projection_outbox
+          SET sent_revision = GREATEST(sent_revision, $1), lease_until = NULL, last_error = NULL
+          WHERE namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND revision >= $1 AND lease_until = $5
+            AND sent_revision < revision
+          RETURNING revision, sent_revision`,
+        [revision, key.namespaceId, key.workflowId, key.runId, leaseUntil],
+      );
+      const completed = result.rows[0];
+      if (!completed) return false;
+      const completedRevision = Number(completed.revision);
+      if (Number(completed.sent_revision) >= completedRevision) {
+        await client.query(`DELETE FROM workflow_visibility_projection_outbox
+          WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 AND revision = $4
+            AND sent_revision >= revision`,
+        [key.namespaceId, key.workflowId, key.runId, completedRevision]);
+      }
+      return true;
+    });
   }
 
   async retryWorkflowVisibilityProjectionOutbox(

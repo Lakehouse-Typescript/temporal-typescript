@@ -302,6 +302,7 @@ export class PrometheusRpcMetrics {
   private readonly startedAtSeconds = Date.now() / 1000;
   private backgroundQueueSnapshotAtSeconds = 0;
   private backgroundQueueSnapshotFailures = 0;
+  private historyShardsOwned: number | undefined;
   private outboundCircuitBreakerBlocked = 0;
   private outboundCircuitBreakerUntracked = 0;
 
@@ -435,6 +436,10 @@ export class PrometheusRpcMetrics {
 
   recordBackgroundQueueSnapshotFailure(): void {
     this.backgroundQueueSnapshotFailures += 1;
+  }
+
+  recordHistoryShardsOwned(count: number): void {
+    if (Number.isSafeInteger(count) && count >= 0) this.historyShardsOwned = count;
   }
 
   recordOutboundCircuitBreakerBlocked(): void {
@@ -628,6 +633,7 @@ export class PrometheusRpcMetrics {
   }
 
   render(): string {
+    const nowSeconds = Date.now() / 1000;
     const lines = [
       '# HELP temporal_rpc_requests_total Completed gRPC requests by service, method, and status code.',
       '# TYPE temporal_rpc_requests_total counter',
@@ -859,6 +865,18 @@ export class PrometheusRpcMetrics {
         `temporal_background_processor_last_success_timestamp_seconds{${processorLabels(series.processor)}} ${labelValue(this.processorLastSuccess.get(series.processor) ?? 0)}`,
       );
     }
+    lines.push(
+      '# HELP temporal_background_processor_success_age_seconds Seconds since the last successful processor run.',
+      '# TYPE temporal_background_processor_success_age_seconds gauge',
+    );
+    for (const series of [...this.activeProcessors.values()].sort((left, right) =>
+      compareStringsOrdinal(left.processor, right.processor))) {
+      const lastSuccess = this.processorLastSuccess.get(series.processor) ?? this.startedAtSeconds;
+      lines.push(
+        `temporal_background_processor_success_age_seconds{${processorLabels(series.processor)}} ` +
+        `${labelValue(Math.max(0, nowSeconds - lastSuccess))}`,
+      );
+    }
 
     lines.push(
       '# HELP temporal_background_processor_last_error_timestamp_seconds Unix timestamp of the last failed processor run.',
@@ -887,6 +905,13 @@ export class PrometheusRpcMetrics {
       '# TYPE temporal_background_queue_snapshot_failures_total counter',
       `temporal_background_queue_snapshot_failures_total ${this.backgroundQueueSnapshotFailures}`,
     );
+    if (this.historyShardsOwned !== undefined) {
+      lines.push(
+        '# HELP temporal_history_shards_owned Number of History shard leases currently held by this process.',
+        '# TYPE temporal_history_shards_owned gauge',
+        `temporal_history_shards_owned ${this.historyShardsOwned}`,
+      );
+    }
 
     lines.push(
       '# HELP temporal_outbound_circuit_breaker_blocked_total Outbound tasks deferred while a destination circuit breaker is open.',

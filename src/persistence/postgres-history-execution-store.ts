@@ -105,6 +105,7 @@ import {
   historyEventVersion,
   historyEventVersionNumber,
   historyEventWithId,
+  historyEventsWithIds,
   historyEventWithVersion,
   historyVersionHistoryItems,
   isWorkflowTaskBufferableHistoryBatch,
@@ -3056,14 +3057,9 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
         [key.namespaceId, key.workflowId, key.runId]);
         if (bufferedRows.rows.length > 0) {
           const eventIdOffset = bufferedRows.rows.length;
-          const bufferedEvents = bufferedRows.rows.map((row, index) =>
-            historyEventWithId(row.event_data, eventId + index));
-          eventsToAppend = [
-            ...bufferedEvents,
-            ...eventsToAppend.map(eventData => historyEventWithId(
-              eventData, historyEventId(eventData) + eventIdOffset,
-            )),
-          ];
+          eventsToAppend = historyEventsWithIds(
+            [...bufferedRows.rows.map(row => new Uint8Array(row.event_data)), ...eventsToAppend], eventId,
+          );
           effectiveNewTasks = effectiveNewTasks.map(task =>
             task.kind === 'workflow' && task.namespaceId === key.namespaceId &&
               task.workflowId === key.workflowId && task.runId === key.runId &&

@@ -80,6 +80,19 @@ export class ChildWorkflows {
         });
       return;
     }
+    if (childNamespace.id !== parent.namespaceId) {
+      await this.appendChildStartResolution(task, EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
+        'startChildWorkflowExecutionFailedEventAttributes', {
+          namespace: namespaceName,
+          namespaceId: '',
+          workflowId: initiated.workflowId ?? '',
+          workflowType: initiated.workflowType,
+          initiatedEventId: task.scheduledEventId,
+          cause: StartChildFailureCause.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND,
+          workflowTaskCompletedEventId: Number(initiated.workflowTaskCompletedEventId ?? 0),
+        });
+      return;
+    }
 
     const childTaskQueue = String(initiated.taskQueue?.name ?? parent.taskQueue);
     const recordChildStartFailure = (cause: number) => this.appendChildStartResolution(
@@ -226,6 +239,7 @@ export class ChildWorkflows {
     const parentExecution = started?.parentWorkflowExecution;
     const parentNamespaceId = String(started?.parentWorkflowNamespaceId ?? '');
     const initiatedEventId = Number(started?.parentInitiatedEventId ?? task.scheduledEventId);
+    const firstExecutionRunId = String(started?.firstExecutionRunId ?? child.runId);
     if (!parentExecution?.workflowId || !parentExecution?.runId || !parentNamespaceId || initiatedEventId <= 0) {
       await this.host.asyncStore.completeTask(task.taskToken);
       return;
@@ -242,7 +256,8 @@ export class ChildWorkflows {
       const attributes = eventAttributes(data, 'childWorkflowExecutionStartedEventAttributes');
       const execution = attributes?.workflowExecution;
       return Number(attributes?.initiatedEventId ?? 0) === initiatedEventId &&
-        String(execution?.workflowId ?? '') === child.workflowId && String(execution?.runId ?? '') === child.runId;
+        String(execution?.workflowId ?? '') === child.workflowId &&
+        String(execution?.runId ?? '') === firstExecutionRunId;
     });
     let startedInParent = findStartedInParent(parentHistory);
     if ((!parent || !isOpenWorkflow(parent.status) || !startedInParent) && parentExecution.workflowId) {
@@ -311,6 +326,7 @@ export class ChildWorkflows {
       : [event];
     await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, parent, events, {
       newTasks: tasks,
+      taskKey: this.host.key(child),
     });
   }
 
@@ -401,10 +417,14 @@ export class ChildWorkflows {
   private async findCurrentChildRun(key: WorkflowKey): Promise<WorkflowRecord | undefined> {
     let record = await this.host.asyncStore.getWorkflow(key);
     const seen = new Set<string>();
+    let firstExecutionRunId: string | undefined;
     while (record && !isOpenWorkflow(record.status)) {
       if (seen.has(record.runId)) return undefined;
       seen.add(record.runId);
       const history = await this.host.asyncStore.listHistory(record);
+      const startedEvent = history.find(data => historyEventId(data) === 1);
+      const started = startedEvent ? eventAttributes(startedEvent, 'workflowExecutionStartedEventAttributes') : undefined;
+      firstExecutionRunId ??= String(started?.firstExecutionRunId ?? record.runId);
       const terminal = history.at(-1);
       if (!terminal) return undefined;
       const type = historyEventType(terminal);
@@ -416,8 +436,18 @@ export class ChildWorkflows {
             ? eventAttributes(terminal, 'workflowExecutionContinuedAsNewEventAttributes')
             : undefined;
       const nextRunId = attrs?.newExecutionRunId;
-      if (!nextRunId) return undefined;
-      record = await this.host.asyncStore.getWorkflow({ ...key, runId: nextRunId });
+      if (nextRunId) {
+        record = await this.host.asyncStore.getWorkflow({ ...key, runId: nextRunId });
+        continue;
+      }
+      const current = await this.host.asyncStore.getCurrentWorkflow(key.namespaceId, key.workflowId);
+      if (!current || current.runId === record.runId) return undefined;
+      const currentHistory = await this.host.asyncStore.listHistory(current);
+      const currentStartEvent = currentHistory.find(data => historyEventId(data) === 1);
+      const currentStarted = currentStartEvent
+        ? eventAttributes(currentStartEvent, 'workflowExecutionStartedEventAttributes') : undefined;
+      if (String(currentStarted?.firstExecutionRunId ?? current.runId) !== firstExecutionRunId) return undefined;
+      record = current;
     }
     return record;
   }
@@ -501,12 +531,13 @@ export class ChildWorkflows {
     }
     const namespaceName = String(initiated.namespace || sourceNamespace.name);
     const targetNamespace = await this.host.asyncStore.getNamespaceByName(namespaceName);
+    const targetNamespaceIsLocal = targetNamespace?.id === source.namespaceId;
     const execution = initiated.workflowExecution;
     const workflowId = String(execution?.workflowId ?? '');
     const runId = String(execution?.runId ?? '');
     let target: WorkflowRecord | undefined;
     let failureCause: number | undefined;
-    if (!targetNamespace) {
+    if (!targetNamespace || targetNamespace.id !== source.namespaceId) {
       failureCause = signal
         ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND
         : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND;
@@ -601,7 +632,7 @@ export class ChildWorkflows {
       cause: failureCause ?? 0,
       workflowTaskCompletedEventId: Number(initiated.workflowTaskCompletedEventId ?? 0),
       namespace: namespaceName,
-      namespaceId: targetNamespace?.id ?? '',
+      namespaceId: targetNamespaceIsLocal ? targetNamespace!.id : '',
       workflowExecution: { workflowId, runId },
       initiatedEventId: task.scheduledEventId,
       control: initiated.control ?? '',

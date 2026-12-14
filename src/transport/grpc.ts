@@ -38,6 +38,9 @@ export class RpcError extends Error {
 }
 
 const maximumGrpcMessageBytes = 1024 * 1024 * 1024;
+export const maxTemporalPayloadBytes = envBytes(
+  'TEMPORAL_MAX_PAYLOAD_BYTES', 2 * 1024 * 1024, { min: 1, max: maximumGrpcMessageBytes },
+);
 export const matchingMaxPendingDispatchBytes = envBytes(
   'TEMPORAL_MATCHING_MAX_PENDING_DISPATCH_BYTES', 128 * 1024 * 1024,
   { min: 1, max: maximumGrpcMessageBytes },

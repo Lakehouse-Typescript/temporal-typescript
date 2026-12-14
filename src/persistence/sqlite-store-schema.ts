@@ -205,8 +205,7 @@ export class SQLiteStoreSchema {
       );
       CREATE INDEX IF NOT EXISTS workflow_visibility_projection_outbox_due
         ON workflow_visibility_projection_outbox(sent_revision, available_at, lease_until);
-      -- Outbox rows stay after delivery, and the due index cannot narrow sent_revision < revision (two columns),
-      -- so without a pending-only index every claim scanned every row ever written.
+      -- A projection row is deleted after its latest revision is acknowledged. Keep claims limited to pending rows.
       CREATE INDEX IF NOT EXISTS workflow_visibility_projection_outbox_pending
         ON workflow_visibility_projection_outbox(available_at, namespace_id, workflow_id, run_id)
         WHERE sent_revision < revision;
@@ -1653,7 +1652,7 @@ export class SQLiteStoreSchema {
         END;
       CREATE TRIGGER IF NOT EXISTS matching_task_outbox_update
         AFTER UPDATE OF namespace_id, poll_namespace_id, workflow_id, run_id, task_kind, task_queue,
-          scheduled_event_id, available_at, state, task_token, lease_owner, attempt,
+          scheduled_event_id, available_at, state, task_token, lease_owner, lease_until, attempt,
           started_event_id, priority_key, fairness_key, fairness_weight, created_at, timeout_type,
           trigger_event_id, query_id, callback_delivery_id, callback_delivery_attempt, history_shard_id,
           reset_attempt, versioning_revision_number, temporal_task_id ON tasks

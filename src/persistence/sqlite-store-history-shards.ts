@@ -16,6 +16,7 @@
  */
 import { HistoryShardOwnershipLostError } from '../domain.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
+import { HistoryShardLeaseRefreshLogger } from './history-shard-lease-logging.js';
 import type { SQLiteEventStoreHost } from './sqlite-store-host.js';
 
 /** Members of the owning store that this component reads; see SQLiteEventStoreHost. */
@@ -26,6 +27,7 @@ export type SQLiteHistoryShardLeasesHost = Pick<SQLiteEventStoreHost,
 
 export class SQLiteHistoryShardLeases {
   readonly historyShardLeases = new Map<number, number>();
+  private readonly refreshLogger = new HistoryShardLeaseRefreshLogger('history-shards');
   /**
    * Time until which `isHistoryShardOwner` may answer true without querying: every lease was verified as ours and
    * valid until at least then. No other host can claim a shard before its lease expires, and writes are fenced by
@@ -127,6 +129,7 @@ export class SQLiteHistoryShardLeases {
         this.historyShardLeases.size === this.host.historyShardCount) {
         this.host.runArchivedWorkflowBackfill();
       }
+      this.refreshLogger.recovered(this.host.historyShardOwnerId);
       if (this.host.debugHistoryShardLeases) {
         const acquired = [...this.historyShardLeases.keys()].filter(shardId => !previouslyOwned.has(shardId));
         const released = [...previouslyOwned].filter(shardId => !this.historyShardLeases.has(shardId));
@@ -137,9 +140,7 @@ export class SQLiteHistoryShardLeases {
     } catch (error) {
       this.historyShardLeases.clear();
       this.historyShardOwnerVerifiedUntil = 0;
-      if (this.host.debugHistoryShardLeases) {
-        console.error(`[history-shards] lease refresh failed for host=${this.host.historyShardOwnerId}`, error);
-      }
+      this.refreshLogger.failure(this.host.historyShardOwnerId, error);
     }
   }
 

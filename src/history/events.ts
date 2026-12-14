@@ -90,6 +90,47 @@ export function historyEventWithId(data: Uint8Array, eventId: number): Uint8Arra
   } as unknown as Parameters<typeof temporal.api.history.v1.HistoryEvent.encode>[0]).finish();
 }
 
+/** Assigns History IDs to a buffered batch and repairs activity outcomes that reference a start in that batch. */
+export function historyEventsWithIds(events: readonly Uint8Array[], firstEventId: number): Uint8Array[] {
+  const lastEventId = firstEventId + events.length - 1;
+  if (!Number.isSafeInteger(firstEventId) || firstEventId < 0 ||
+    events.length > 0 && !Number.isSafeInteger(lastEventId)) {
+    throw new RangeError('History event IDs must be non-negative safe integers');
+  }
+  const startedEventIds = new Map<number, number>();
+  return events.map((data, index) => {
+    const event = decodeHistoryEvent(data);
+    const eventId = firstEventId + index;
+    const eventFields = event as unknown as Record<string, unknown>;
+    if (Number(event.eventType) === EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED) {
+      const attributes = eventFields.activityTaskStartedEventAttributes as Record<string, unknown> | undefined;
+      const scheduledEventId = Number(attributes?.scheduledEventId ?? 0);
+      if (Number.isSafeInteger(scheduledEventId) && scheduledEventId > 0) {
+        startedEventIds.set(scheduledEventId, eventId);
+      }
+    } else {
+      const outcomeAttributeName = Number(event.eventType) === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
+        ? 'activityTaskCompletedEventAttributes'
+        : Number(event.eventType) === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED
+          ? 'activityTaskFailedEventAttributes'
+          : Number(event.eventType) === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT
+            ? 'activityTaskTimedOutEventAttributes'
+            : Number(event.eventType) === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED
+              ? 'activityTaskCanceledEventAttributes' : undefined;
+      const attributes = outcomeAttributeName
+        ? eventFields[outcomeAttributeName] as Record<string, unknown> | undefined
+        : undefined;
+      const scheduledEventId = Number(attributes?.scheduledEventId ?? 0);
+      const startedEventId = startedEventIds.get(scheduledEventId);
+      if (attributes && startedEventId !== undefined) attributes.startedEventId = startedEventId;
+    }
+    event.eventId = eventId;
+    return temporal.api.history.v1.HistoryEvent.encode(
+      event as unknown as Parameters<typeof temporal.api.history.v1.HistoryEvent.encode>[0],
+    ).finish();
+  });
+}
+
 export type WorkflowTaskHistoryState = 'none' | 'scheduled' | 'started';
 
 export interface WorkflowTaskHistorySummary {

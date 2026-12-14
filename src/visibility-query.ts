@@ -15,8 +15,8 @@ const textType = indexedValueType.INDEXED_VALUE_TYPE_TEXT;
 const keywordListType = indexedValueType.INDEXED_VALUE_TYPE_KEYWORD_LIST;
 const boolType = indexedValueType.INDEXED_VALUE_TYPE_BOOL;
 const datetimeType = indexedValueType.INDEXED_VALUE_TYPE_DATETIME;
-const maxVisibilityQueryLength = 1_048_576;
-const maxVisibilityQueryTokens = 32_768;
+const maxVisibilityQueryLength = 16_384;
+const maxVisibilityQueryTokens = 4_096;
 const maxVisibilityQueryNesting = 128;
 
 type Token =

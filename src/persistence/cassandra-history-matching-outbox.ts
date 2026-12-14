@@ -210,6 +210,24 @@ export class CassandraHistoryMatchingOutboxStore {
     return parsePayload(row, shardId).payload.snapshot.state === 'completed';
   }
 
+  async hasNewerSnapshot(
+    shardValue: number,
+    temporalTaskIdValue: bigint | string,
+    revision: number,
+  ): Promise<boolean> {
+    const shardId = positiveShardId(shardValue);
+    const taskId = cassandraInt64(temporalTaskIdValue, 'Temporal task ID');
+    if (taskId < 1n || !Number.isSafeInteger(revision) || revision < 1) {
+      throw new RangeError('Cassandra Temporal task snapshot revision is invalid');
+    }
+    const result = await this.connection.execute(`SELECT task_id, task_data, task_encoding FROM executions
+      WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+        AND visibility_ts = ? AND task_id = ?`, outboxRowKey(shardId, taskId));
+    const row = result.rows[0] as unknown as CassandraHistoryMatchingOutboxRow | undefined;
+    if (!row) return false;
+    return parsePayload(row, shardId).payload.snapshot.revision > revision;
+  }
+
   async processShard(
     shardIdValue: number,
     rangeId: bigint,

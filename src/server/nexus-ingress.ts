@@ -9,6 +9,7 @@ import type { TemporalHistoryClient } from '../history/history-client.js';
 import { temporalClientCompatibilityError } from '../temporal-client-compatibility.js';
 import {
   authenticateRequest,
+  authenticationFailureRateLimitKey,
   type AuthorizationContext,
   type AuthorizationProvider,
   type AuthorizationTarget,
@@ -410,7 +411,8 @@ export function createNexusIngress(deps: NexusIngressDependencies): NexusIngress
           signal: nexusAbortController.signal,
         };
         const claims = await authenticateRequest(
-          authorizationProvider, context, undefined, (peer.clientAddress ?? peerAddress ?? 'unknown').toLowerCase(),
+          authorizationProvider, context, undefined,
+          authenticationFailureRateLimitKey(context, (peer.clientAddress ?? peerAddress ?? 'unknown').toLowerCase()),
         );
         if (stopIfDisconnected()) return;
         const decision = await authorizationProvider.authorize(claims, target, context);

@@ -205,21 +205,33 @@ export class CassandraPrimaryWorkflowQueries {
     if (!taskToken) return false;
     const reader = this.host.matchingTaskStartReader?.getLeasedTaskSnapshotForStartByToken;
     if (!reader) throw new Error('Cassandra Workflow Query requeue requires a Matching task-token reader');
-    const initial = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now());
+    const initial = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now(), true);
     if (!initial || initial.task.kind !== 'workflow-query' || !initial.task.queryId ||
       initial.task.taskToken !== taskToken) return false;
     const key = { namespaceId: initial.task.namespaceId, workflowId: initial.task.workflowId, runId: initial.task.runId };
     return this.host.withWorkflowWriteLock(key, async () => {
       await this.host.namespaces.assertNamespaceCanProgress(key.namespaceId);
-      const leased = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now());
+      const leased = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now(), true);
       if (!leased || leased.task.kind !== 'workflow-query' || !leased.task.queryId ||
-        leased.task.taskToken !== taskToken || !leased.snapshot.temporalTaskId) return false;
+        leased.task.taskToken !== taskToken || !leased.snapshot.temporalTaskId ||
+        leased.task.namespaceId !== key.namespaceId || leased.task.workflowId !== key.workflowId ||
+        leased.task.runId !== key.runId || leased.snapshot.namespaceId !== key.namespaceId ||
+        leased.snapshot.workflowId !== key.workflowId || leased.snapshot.runId !== key.runId) return false;
       const query = await this.host.workflowQueries.get(leased.task.queryId);
-      if (!query || query.state !== 'pending' || query.historyShardId !== leased.snapshot.historyShardId) return false;
+      if (!query || query.state !== 'pending' || query.expiresAt <= Date.now() ||
+        query.namespaceId !== leased.task.namespaceId || query.workflowId !== leased.task.workflowId ||
+        query.runId !== leased.task.runId ||
+        query.historyShardId !== leased.snapshot.historyShardId) return false;
       const rangeId = await this.host.requiredOwnedShardRangeId(query.historyShardId);
       if (!await this.host.workflowQueries.ensurePendingState(query, rangeId)) return false;
-      if ((await this.host.workflowQueries.get(query.queryId))?.state !== 'pending' ||
-        await this.host.matchingOutbox.hasCompletedSnapshot(query.historyShardId, leased.snapshot.temporalTaskId)) {
+      const currentQuery = await this.host.workflowQueries.get(query.queryId);
+      if (!currentQuery || currentQuery.state !== 'pending' || currentQuery.expiresAt <= Date.now() ||
+        currentQuery.namespaceId !== leased.task.namespaceId ||
+        currentQuery.workflowId !== leased.task.workflowId || currentQuery.runId !== leased.task.runId ||
+        await this.host.matchingOutbox.hasCompletedSnapshot(query.historyShardId, leased.snapshot.temporalTaskId) ||
+        await this.host.matchingOutbox.hasNewerSnapshot(
+          query.historyShardId, leased.snapshot.temporalTaskId, leased.snapshot.revision,
+        )) {
         return false;
       }
       if (!Number.isSafeInteger(leased.snapshot.revision) || leased.snapshot.revision >= Number.MAX_SAFE_INTEGER) {
@@ -272,14 +284,14 @@ export class CassandraPrimaryWorkflowQueries {
     const statements: CassandraStatement[] = [];
     for (const completion of completions) {
       const query = await this.host.workflowQueries.get(completion.queryId);
-      if (!query || query.state !== 'pending') continue;
+      if (!query || query.state !== 'pending' || query.expiresAt <= Date.now()) continue;
       if (query.namespaceId !== key.namespaceId || query.workflowId !== key.workflowId || query.runId !== key.runId) {
         throw new TypeError(`Workflow Query ${completion.queryId} belongs to another workflow execution`);
       }
       const rangeId = await this.host.requiredOwnedShardRangeId(query.historyShardId);
       if (!await this.host.workflowQueries.ensurePendingState(query, rangeId)) continue;
       const current = await this.host.workflowQueries.get(completion.queryId);
-      if (!current || current.state !== 'pending') continue;
+      if (!current || current.state !== 'pending' || current.expiresAt <= Date.now()) continue;
       statements.push(...this.host.workflowQueries.terminalStatements(current, 'completed', completion.resultData));
     }
     return statements;

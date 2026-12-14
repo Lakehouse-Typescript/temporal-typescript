@@ -1,5 +1,26 @@
 import { loadStsSdk } from './cloud-sdks.js';
 
+/**
+ * Uses the server-assigned namespace ID as the AWS ExternalId. The optional config value is retained
+ * for upgrades from older deployments and must match the server-assigned value when present.
+ */
+export function roleExternalIdForNamespace(namespaceId: string, configuredExternalId: unknown): string {
+  if (!namespaceId || namespaceId.trim() !== namespaceId) {
+    throw new Error('AWS role assumption requires a valid server-assigned namespace ID');
+  }
+  if (configuredExternalId === undefined || configuredExternalId === null) {
+    return namespaceId;
+  }
+  if (typeof configuredExternalId !== 'string') {
+    throw new Error('AWS "role_external_id" must match the server-assigned namespace ID');
+  }
+  const configuredValue = configuredExternalId.trim();
+  if (configuredValue && configuredValue !== namespaceId) {
+    throw new Error('AWS "role_external_id" must match the server-assigned namespace ID');
+  }
+  return namespaceId;
+}
+
 function isAccessDenied(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const value = error as { name?: unknown; Code?: unknown; code?: unknown };

@@ -30,7 +30,7 @@ import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-his
 /** Members of the owning store that this component reads; see CassandraPrimaryHistoryRuntimeHost. */
 export type CassandraPrimaryActivityStateHost = Pick<CassandraPrimaryHistoryRuntimeHost,
   'executions' | 'namespaces' | 'activityMetadata' | 'taskIds' | 'historyTasks' | 'matchingTaskStartReader'
-  | 'connection' | 'historyShardCount' | 'getWorkflowRecord' | 'workflowReplicationMarkerStatements'
+  | 'matchingOutbox' | 'connection' | 'historyShardCount' | 'getWorkflowRecord' | 'workflowReplicationMarkerStatements'
   | 'withWorkflowWriteLock' | 'requiredRangeId' | 'requiredOwnedShardRangeId' | 'workflowStateChanges'
 >;
 
@@ -144,15 +144,36 @@ export class CassandraPrimaryActivityState {
       throw new TypeError('Cassandra Activity heartbeat request is invalid');
     }
     const renewActivityTaskLease = this.host.matchingTaskStartReader?.renewActivityTaskLease;
-    if (!renewActivityTaskLease) {
-      throw new Error('Cassandra Activity heartbeat requires a Matching task lease renewer');
+    const getLeasedTaskSnapshot = this.host.matchingTaskStartReader?.getLeasedTaskSnapshotForStartByToken;
+    if (!renewActivityTaskLease || !getLeasedTaskSnapshot) {
+      throw new Error('Cassandra Activity heartbeat requires Matching task lease validation and renewal');
     }
     return this.host.withWorkflowWriteLock(key, async () => {
       await this.host.namespaces.assertNamespaceCanProgress(key.namespaceId);
       const shardId = workflowHistoryShardId(key.namespaceId, key.workflowId, this.host.historyShardCount);
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
+      const lookupNow = Date.now();
+      const leased = await getLeasedTaskSnapshot.call(
+        this.host.matchingTaskStartReader, taskToken, lookupNow, false, true,
+      );
+      if (!leased || leased.task.taskToken !== taskToken || leased.task.kind !== 'activity' ||
+        leased.task.namespaceId !== key.namespaceId || leased.task.workflowId !== key.workflowId ||
+        leased.task.runId !== key.runId || leased.task.scheduledEventId !== scheduledEventId ||
+        leased.snapshot.kind !== 'activity' || leased.snapshot.namespaceId !== key.namespaceId ||
+        leased.snapshot.workflowId !== key.workflowId || leased.snapshot.runId !== key.runId ||
+        leased.snapshot.scheduledEventId !== scheduledEventId) return false;
+      const temporalTaskId = leased.snapshot.temporalTaskId ?? leased.task.temporalTaskId;
+      if (!temporalTaskId || await this.host.matchingOutbox.hasCompletedSnapshot(shardId, temporalTaskId)) return false;
+      let allowExpiredLeasedActivity = false;
+      if (leased.task.leaseUntil <= Date.now()) {
+        const executionState = await this.getActivityExecutionState(key, scheduledEventId);
+        if (!executionState || executionState.state !== 'started' || executionState.attempt !== leased.task.attempt ||
+          (executionState.workerTaskToken !== undefined && executionState.workerTaskToken !== taskToken)) return false;
+        allowExpiredLeasedActivity = true;
+      }
       const accepted = await renewActivityTaskLease.call(
-        this.host.matchingTaskStartReader, taskToken, key, scheduledEventId, leaseMs,
+        this.host.matchingTaskStartReader, taskToken, key, scheduledEventId, leaseMs, Date.now(),
+        allowExpiredLeasedActivity,
       );
       if (!accepted) return false;
       const previous = await this.host.activityMetadata.getActivityHeartbeat(key, scheduledEventId);

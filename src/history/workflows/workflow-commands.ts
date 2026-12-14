@@ -28,7 +28,6 @@ import { workflowProtocolMessageTypeUrl } from '../workflow-update-protocol.js';
 import { normalizeScheduleSpec } from '../schedule-engine.js';
 import {
   decodeMessage,
-  durationSeconds,
   historyEventType,
   required,
   validateNonNegativeProtobufDuration,
@@ -42,13 +41,11 @@ import {
 } from '../nexus/nexus-history.js';
 import {
   CommandType,
-  type ProtoDurationValue,
   type WorkflowProtocolCommandContext,
   WorkflowTaskCommandFailureError,
   WorkflowTaskFailedCause,
   activityNotStartedCancellationDetails,
   effectiveWorkflowRunTimeout,
-  isPositiveProtoDuration,
   mergeTaskPriority,
   normalizeActivityTimeouts,
   normalizeProtoDuration,
@@ -56,6 +53,7 @@ import {
   pendingTimerStartedEventId,
   validateTaskPriority,
   workflowPriorityFromHistory,
+  workflowTaskTimeoutForRun,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 
@@ -354,13 +352,7 @@ export class WorkflowCommands {
           workflowExecutionTimeout,
         );
         const requestedWorkflowTaskTimeout = normalizeProtoDuration(attrs.workflowTaskTimeout, 'WorkflowTaskTimeout');
-        let workflowTaskTimeout = requestedWorkflowTaskTimeout && isPositiveProtoDuration(requestedWorkflowTaskTimeout)
-          ? requestedWorkflowTaskTimeout
-          : durationSeconds(10_000);
-        if (workflowRunTimeout && durationMilliseconds(workflowRunTimeout) > 0 &&
-          durationMilliseconds(workflowTaskTimeout) > durationMilliseconds(workflowRunTimeout)) {
-          workflowTaskTimeout = workflowRunTimeout as ProtoDurationValue;
-        }
+        const workflowTaskTimeout = workflowTaskTimeoutForRun(requestedWorkflowTaskTimeout, workflowRunTimeout);
         const cronSchedule = String(attrs.cronSchedule ?? '');
         if (cronSchedule) {
           try {

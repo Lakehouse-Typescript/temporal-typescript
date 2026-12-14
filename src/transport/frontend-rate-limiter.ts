@@ -8,7 +8,7 @@ import {
 import { temporal } from '../temporal-proto.js';
 import { WorkflowTaskCompletionPaginationConfigProvider } from '../history/workflow-task-completion-pagination.js';
 import { MAX_NODE_TIMER_DELAY_MS } from '../timers.js';
-import { asServiceError, RpcError, validateIdentifierLength } from './grpc.js';
+import { asServiceError, maxTemporalPayloadBytes, RpcError, validateIdentifierLength } from './grpc.js';
 import { authenticatedClaimsFromMetadata, isOperatorPrincipal } from './authorization.js';
 
 interface TokenBucket {
@@ -64,6 +64,28 @@ const namespaceReplicationInducingRateLimitedMethods = new Set([
   'deleteWorkerDeploymentVersion',
   'updateTaskQueueConfig',
 ]);
+
+function validateTemporalPayloadSizes(value: unknown, seen = new WeakSet<object>()): void {
+  if (value === null || typeof value !== 'object' || value instanceof Uint8Array || seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) validateTemporalPayloadSizes(item, seen);
+    return;
+  }
+  const fields = value as Record<string, unknown>;
+  const payloadFields = Object.keys(fields);
+  const isPayload = payloadFields.length > 0 && payloadFields.every(field => field === 'data' || field === 'metadata');
+  if (isPayload && fields.data instanceof Uint8Array &&
+    (fields.metadata === undefined || fields.metadata !== null && typeof fields.metadata === 'object')) {
+    if (fields.data.byteLength > maxTemporalPayloadBytes) {
+      throw new RpcError(status.RESOURCE_EXHAUSTED,
+        `Temporal Payload.data exceeds TEMPORAL_MAX_PAYLOAD_BYTES (${maxTemporalPayloadBytes} bytes)`);
+    }
+    return;
+  }
+  for (const field of Object.values(fields)) validateTemporalPayloadSizes(field, seen);
+}
+
 const workerDeploymentReadRateLimitedMethods = new Set([
   'describeWorkerDeployment',
   'describeWorkerDeploymentVersion',
@@ -186,6 +208,7 @@ export class FrontendRateLimiter {
         let callerType: string;
         let isWorkflowApi: boolean;
         try {
+          validateTemporalPayloadSizes(call.request);
           if (rawNamespaceName) validateIdentifierLength(rawNamespaceName, 'namespace');
           const namespaceName = rawNamespaceName.trim();
           const authenticatedClaims = authenticatedClaimsFromMetadata(call.metadata);

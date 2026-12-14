@@ -433,6 +433,8 @@ export interface ClusterServiceMember {
  * field is optional: undefined leaves that part of the workflow as it is, and null, where allowed, clears it.
  */
 export interface CompleteTaskOptions {
+  /** Execution that owns the completing task when it differs from the workflow receiving appended history. */
+  taskKey?: WorkflowKey | undefined;
   /** Tasks to create. */
   newTasks?: NewTask[] | undefined;
   /** The workflow's new status, for a completion that closes or pauses it. */

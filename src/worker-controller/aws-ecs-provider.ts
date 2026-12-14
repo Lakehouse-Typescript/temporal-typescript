@@ -1,5 +1,6 @@
 import type { ECSClient } from '@aws-sdk/client-ecs';
 import { awsClientOptions, loadEcsSdk, loadStsSdk } from './cloud-sdks.js';
+import { roleExternalIdForNamespace } from './aws-role-trust.js';
 import type { WorkerComputeConfig, WorkerComputeProvider, WorkerControllerRequestContext } from './providers.js';
 import { WorkerComputeClientCache, type WorkerComputeClientLease } from './worker-compute-client-cache.js';
 
@@ -15,20 +16,24 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function ecsConfiguration(config: WorkerComputeConfig, requireRoleAndExternalId: boolean): EcsConfiguration {
+function ecsConfiguration(
+  config: WorkerComputeConfig,
+  requireRoleAndExternalId: boolean,
+  namespaceId: string,
+): EcsConfiguration {
   const cluster = stringValue(config.cluster);
   const service = stringValue(config.service);
   const regionConfig = stringValue(config.region);
   const role = stringValue(config.role);
-  const roleExternalId = stringValue(config.role_external_id);
+  const configuredExternalId = stringValue(config.role_external_id);
   if (!cluster) throw new Error('AWS ECS compute provider requires "cluster"');
   if (!service) throw new Error('AWS ECS compute provider requires "service"');
   if (requireRoleAndExternalId && !role) throw new Error('AWS ECS compute provider requires "role"');
-  if (requireRoleAndExternalId && !roleExternalId) throw new Error('AWS ECS compute provider requires "role_external_id"');
   if (role && !/^arn:[^:]+:iam::\d{12}:role\/.+$/.test(role)) {
     throw new Error('AWS ECS compute provider requires a valid IAM role ARN');
   }
-  if (roleExternalId && !role) throw new Error('AWS ECS "role_external_id" requires "role"');
+  if (configuredExternalId && !role) throw new Error('AWS ECS "role_external_id" requires "role"');
+  const roleExternalId = role ? roleExternalIdForNamespace(namespaceId, config.role_external_id) : undefined;
 
   const clusterArn = /^arn:[^:]+:ecs:([a-z0-9-]+):\d{12}:cluster\/.+$/.exec(cluster);
   if (cluster.startsWith('arn:') && !clusterArn) throw new Error('AWS ECS "cluster" must be a valid cluster ARN');
@@ -65,14 +70,14 @@ export class AwsEcsWorkerComputeProvider implements WorkerComputeProvider {
     return this.clients.close();
   }
 
-  async validateConfig(config: WorkerComputeConfig): Promise<void> {
-    const settings = ecsConfiguration(config, this.requireRoleAndExternalId());
+  async validateConfig(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<void> {
+    const settings = ecsConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     await this.describeService(settings);
     if (settings.role && settings.roleExternalId) await this.validateExternalIdEnforcement(settings);
   }
 
-  async getWorkerSetSize(config: WorkerComputeConfig): Promise<number> {
-    const settings = ecsConfiguration(config, this.requireRoleAndExternalId());
+  async getWorkerSetSize(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<number> {
+    const settings = ecsConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     const service = await this.describeService(settings);
     if (service.desiredCount === undefined || !Number.isSafeInteger(service.desiredCount) || service.desiredCount < 0 ||
       service.desiredCount > 2_147_483_647) {
@@ -81,8 +86,8 @@ export class AwsEcsWorkerComputeProvider implements WorkerComputeProvider {
     return service.desiredCount;
   }
 
-  async updateWorkerSetSize(config: WorkerComputeConfig, _context: WorkerControllerRequestContext, size: number): Promise<void> {
-    const settings = ecsConfiguration(config, this.requireRoleAndExternalId());
+  async updateWorkerSetSize(config: WorkerComputeConfig, context: WorkerControllerRequestContext, size: number): Promise<void> {
+    const settings = ecsConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     if (!Number.isSafeInteger(size) || size < 0 || size > 2_147_483_647) {
       throw new Error('AWS ECS worker set size must be a non-negative 32-bit integer');
     }

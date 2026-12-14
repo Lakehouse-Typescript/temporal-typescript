@@ -472,7 +472,8 @@ export class PostgresTaskQueueStore {
       }>(`SELECT priority_key, COUNT(*) AS backlog_count, MIN(created_at) AS oldest_backlog_at
         FROM tasks WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = ANY($3::text[])
           AND ((state = 'queued' AND available_at <= $4) OR
-            (state = 'leased' AND lease_until <= $4 AND available_at <= $4))
+            (state = 'leased' AND lease_until <= $4 AND available_at <= $4
+              AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
         GROUP BY priority_key`,
       [namespaceId, taskQueue, kinds, now]);
       for (const row of backlog.rows) {
@@ -489,7 +490,8 @@ export class PostgresTaskQueueStore {
       this.host.pool.query<{ id: string; history_shard_id: string | number }>(`SELECT id, history_shard_id FROM tasks
         WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = ANY($3::text[])
           AND ((state = 'queued' AND available_at <= $4) OR
-            (state = 'leased' AND lease_until <= $4 AND available_at <= $4))`,
+            (state = 'leased' AND lease_until <= $4 AND available_at <= $4
+              AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))`,
       [namespaceId, taskQueue, kinds, now]),
       queueTypes.length === 0
         ? Promise.resolve({ rows: [] as Array<{ id: string; history_shard_id: string | number }> })
@@ -538,7 +540,8 @@ export class PostgresTaskQueueStore {
         if (row.poll_namespace_id !== namespaceId || row.task_queue !== taskQueue ||
           !kinds.includes(row.task_kind) || Number(row.available_at) > now ||
           !(row.state === 'queued' || row.state === 'leased' && row.lease_until !== null &&
-            Number(row.lease_until) <= now)) continue;
+            Number(row.lease_until) <= now &&
+            !((row.task_kind === 'workflow' || row.task_kind === 'activity') && row.started_event_id !== null))) continue;
         if (!await isEligible(row)) continue;
         const current = ensureStats(Number(row.priority_key));
         current.approximateBacklogCount++;

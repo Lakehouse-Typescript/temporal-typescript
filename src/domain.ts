@@ -446,6 +446,7 @@ export interface LeasedTask extends NewTask {
   attempt: number;
   startedEventId?: number;
   matchingTaskRevision?: number;
+  temporalTaskId?: string;
   priorityKey?: number;
   versioningRevisionNumber?: number;
   speculative?: boolean;

@@ -151,7 +151,8 @@ export class PostgresTaskLifecycleStore {
             FROM tasks AS task
             JOIN history_shards AS shard ON shard.shard_id = task.history_shard_id
             WHERE task.poll_namespace_id = $1 AND task.task_kind = 'workflow-query' AND task.state = 'queued'
-              AND task.query_id IN (SELECT query_id FROM workflow_queries WHERE namespace_id = $1 AND state <> 'pending')
+              AND task.query_id IN (SELECT query_id FROM workflow_queries WHERE namespace_id = $1
+                AND workflow_id = task.workflow_id AND run_id = task.run_id AND state <> 'pending')
               AND shard.owner_id = $2 AND shard.lease_until > $3
             ORDER BY task.history_shard_id`, [namespaceId, this.host.coordinator.hostId, Date.now()]);
           const ownedExpiredQueryShardIds: number[] = [];
@@ -169,7 +170,8 @@ export class PostgresTaskLifecycleStore {
                 SELECT task.id, task.query_id FROM tasks AS task
                 CROSS JOIN LATERAL (
                   SELECT query.query_id FROM workflow_queries AS query
-                  WHERE query.query_id = task.query_id AND query.namespace_id = $1 AND query.state <> 'pending'
+                  WHERE query.query_id = task.query_id AND query.namespace_id = task.namespace_id
+                    AND query.workflow_id = task.workflow_id AND query.run_id = task.run_id AND query.state <> 'pending'
                   LIMIT 1
                 ) AS non_pending_query
                 WHERE task.poll_namespace_id = $1 AND task.task_kind = 'workflow-query' AND task.state = 'queued'
@@ -211,7 +213,9 @@ export class PostgresTaskLifecycleStore {
             ? ['activity'] : ['nexus', 'nexus-cancel', 'nexus-handler-callback', 'nexus-external'];
         const active = await client.query<{ count: string | number }>(`SELECT COUNT(*) AS count FROM tasks
           WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = ANY($3::text[])
-            AND state = 'leased' AND lease_until > $4`, [namespaceId, taskQueue, countKinds, now]);
+            AND state = 'leased' AND (lease_until > $4 OR
+              (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`,
+        [namespaceId, taskQueue, countKinds, now]);
         if (Number(active.rows[0]?.count ?? 0) >= Math.max(0, configuredConcurrency)) return undefined;
       }
       const queueRate = queueConfig.queueRateLimit?.rateLimit?.requestsPerSecond;
@@ -228,7 +232,9 @@ export class PostgresTaskLifecycleStore {
         const result = await client.query<TaskRow>(`WITH next_priority AS (
             SELECT MIN(priority_key) AS priority_key FROM tasks
             WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
-              AND ((state = 'queued' AND available_at <= $4) OR (state = 'leased' AND lease_until <= $4))
+              AND ((state = 'queued' AND available_at <= $4) OR
+                (state = 'leased' AND lease_until <= $4
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
               AND EXISTS (SELECT 1 FROM history_shards AS shard
                 WHERE shard.shard_id = tasks.history_shard_id AND shard.owner_id = $6 AND shard.lease_until > $4)
               AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
@@ -238,7 +244,9 @@ export class PostgresTaskLifecycleStore {
           SELECT * FROM tasks
           WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
             AND priority_key = (SELECT priority_key FROM next_priority)
-            AND ((state = 'queued' AND available_at <= $4) OR (state = 'leased' AND lease_until <= $4))
+            AND ((state = 'queued' AND available_at <= $4) OR
+              (state = 'leased' AND lease_until <= $4
+                AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
             AND EXISTS (SELECT 1 FROM history_shards AS shard
               WHERE shard.shard_id = tasks.history_shard_id AND shard.owner_id = $6 AND shard.lease_until > $4)
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
@@ -251,7 +259,9 @@ export class PostgresTaskLifecycleStore {
       if (fairnessEnabled) {
         const result = await client.query<{ priority_key: string | number; fairness_key: string }>(`SELECT DISTINCT priority_key, fairness_key
           FROM tasks WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
-            AND ((state = 'queued' AND available_at <= $4) OR (state = 'leased' AND lease_until <= $4))
+            AND ((state = 'queued' AND available_at <= $4) OR
+              (state = 'leased' AND lease_until <= $4
+                AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
             AND EXISTS (SELECT 1 FROM history_shards AS shard
               WHERE shard.shard_id = tasks.history_shard_id AND shard.owner_id = $6 AND shard.lease_until > $4)
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
@@ -272,7 +282,8 @@ export class PostgresTaskLifecycleStore {
         const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', task_token = NULL,
             lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
           WHERE id = $1 AND history_shard_id = $2
-            AND (state = 'queued' OR (state = 'leased' AND lease_until <= $3))
+            AND (state = 'queued' OR (state = 'leased' AND lease_until <= $3
+              AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
           RETURNING *`, [candidate.id, candidate.history_shard_id, now]);
         for (const row of completed.rows) {
           if (matchingKinds.has(row.task_kind as MatchingTaskKind)) {
@@ -290,7 +301,9 @@ export class PostgresTaskLifecycleStore {
           const rows = firstPage ? { rows: firstPage } : await client.query<TaskRow>(`SELECT * FROM tasks
             WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
               AND priority_key = $4 AND (NOT $11::boolean OR fairness_key = $5)
-              AND ((state = 'queued' AND available_at <= $6) OR (state = 'leased' AND lease_until <= $6))
+              AND ((state = 'queued' AND available_at <= $6) OR
+                (state = 'leased' AND lease_until <= $6
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
               AND EXISTS (SELECT 1 FROM history_shards AS shard
                 WHERE shard.shard_id = tasks.history_shard_id AND shard.owner_id = $10 AND shard.lease_until > $6)
               AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
@@ -323,12 +336,14 @@ export class PostgresTaskLifecycleStore {
             }
             if (kind === 'workflow-query') {
               const query = row.query_id ? await client.query<{ state: string; expires_at: string | number }>(`SELECT state, expires_at
-                FROM workflow_queries WHERE query_id = $1`, [row.query_id]) : undefined;
+                FROM workflow_queries WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4`,
+              [row.query_id, row.namespace_id, row.workflow_id, row.run_id]) : undefined;
               const queryRow = query?.rows[0];
               if (!queryRow || queryRow.state !== 'pending' || Number(queryRow.expires_at) <= now) {
                 if (queryRow?.state === 'pending') {
                   await client.query(`UPDATE workflow_queries SET state = 'expired'
-                    WHERE query_id = $1 AND state = 'pending'`, [row.query_id]);
+                    WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+                      AND state = 'pending'`, [row.query_id, row.namespace_id, row.workflow_id, row.run_id]);
                 }
                 await completeStaleTask(row);
                 continue;
@@ -446,30 +461,37 @@ export class PostgresTaskLifecycleStore {
         await completeStaleTask(selected.row);
         return undefined;
       }
+      let queryExpiresAt: number | undefined;
       if (kind === 'workflow-query') {
         const query = selected.row.query_id ? await client.query<{ state: string; expires_at: string | number }>(`SELECT state, expires_at
-          FROM workflow_queries WHERE query_id = $1 FOR UPDATE`, [selected.row.query_id]) : undefined;
+          FROM workflow_queries WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4 FOR UPDATE`,
+        [selected.row.query_id, selected.row.namespace_id, selected.row.workflow_id, selected.row.run_id]) : undefined;
         const queryRow = query?.rows[0];
         if (!queryRow || queryRow.state !== 'pending' || Number(queryRow.expires_at) <= Date.now()) {
           if (queryRow?.state === 'pending') {
             await client.query(`UPDATE workflow_queries SET state = 'expired'
-              WHERE query_id = $1 AND state = 'pending'`, [selected.row.query_id]);
+              WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+                AND state = 'pending'`, [selected.row.query_id, selected.row.namespace_id,
+              selected.row.workflow_id, selected.row.run_id]);
           }
           await completeStaleTask(selected.row);
           return undefined;
         }
+        queryExpiresAt = Number(queryRow.expires_at);
       }
       const selectedTask = await client.query<TaskRow>(`SELECT * FROM tasks WHERE id = $1 FOR UPDATE`, [selected.row.id]);
       let row = selectedTask.rows[0];
       if (row?.state === 'leased' && row.lease_until !== null && Number(row.lease_until) <= now) {
         const requeued = await client.query<TaskRow>(`UPDATE tasks SET state = 'queued', task_token = NULL,
             lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
-          WHERE id = $1 AND state = 'leased' AND lease_until <= $2 RETURNING *`, [row.id, now]);
+          WHERE id = $1 AND state = 'leased' AND lease_until <= $2
+            AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL) RETURNING *`, [row.id, now]);
         row = requeued.rows[0];
       }
       if (!row || row.state !== 'queued' || Number(row.available_at) > now ||
         row.poll_namespace_id !== namespaceId || row.task_queue !== taskQueue || row.task_kind !== kind ||
-        row.namespace_id !== key.namespaceId || row.workflow_id !== key.workflowId || row.run_id !== key.runId) return undefined;
+        row.namespace_id !== key.namespaceId || row.workflow_id !== key.workflowId || row.run_id !== key.runId ||
+        row.query_id !== selected.row.query_id) return undefined;
       const provisional = leasedTask({
         ...row,
         state: 'leased',
@@ -482,7 +504,19 @@ export class PostgresTaskLifecycleStore {
       const requestedLease = typeof leaseMs === 'function'
         ? await leaseMs(provisional, workflow, transaction) : leaseMs;
       if (!Number.isFinite(requestedLease)) throw new Error(`Invalid task lease duration ${requestedLease}`);
-      const leaseUntil = Date.now() + Math.max(1_000, requestedLease);
+      const leaseUntil = Math.min(
+        Date.now() + Math.max(1_000, requestedLease), queryExpiresAt ?? Number.POSITIVE_INFINITY,
+      );
+      if (queryExpiresAt !== undefined && leaseUntil <= Date.now()) {
+        if (queryExpiresAt <= Date.now()) {
+          await client.query(`UPDATE workflow_queries SET state = 'expired'
+            WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+              AND state = 'pending'`, [selected.row.query_id, selected.row.namespace_id,
+            selected.row.workflow_id, selected.row.run_id]);
+          await completeStaleTask(selected.row);
+        }
+        return undefined;
+      }
       const token = randomUUID();
       const update = await client.query<TaskRow>(`UPDATE tasks SET state = 'leased', task_token = $1,
           lease_owner = $2, lease_until = $3, attempt = attempt + 1,
@@ -534,7 +568,9 @@ export class PostgresTaskLifecycleStore {
         AND task_kind = $3
         AND EXISTS (SELECT 1 FROM history_shards AS shard
           WHERE shard.shard_id = tasks.history_shard_id AND shard.owner_id = $6 AND shard.lease_until > $4)
-        AND ((state = 'queued' AND available_at <= $4) OR (state = 'leased' AND lease_until <= $4))
+        AND ((state = 'queued' AND available_at <= $4) OR
+          (state = 'leased' AND lease_until <= $4
+            AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
         AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
           AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = $5)
       ORDER BY created_at, id LIMIT 250`,
@@ -554,7 +590,8 @@ export class PostgresTaskLifecycleStore {
         if (row.state === 'leased' && row.lease_until !== null && Number(row.lease_until) <= leaseNow) {
           const requeued = await client.query<TaskRow>(`UPDATE tasks SET state = 'queued', task_token = NULL,
               lease_owner = NULL, lease_until = NULL
-            WHERE id = $1 AND state = 'leased' AND lease_until <= $2 RETURNING *`, [row.id, leaseNow]);
+            WHERE id = $1 AND state = 'leased' AND lease_until <= $2
+              AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL) RETURNING *`, [row.id, leaseNow]);
           row = requeued.rows[0];
         }
         if (!row || row.state !== 'queued' || Number(row.available_at) > leaseNow ||
@@ -596,14 +633,16 @@ export class PostgresTaskLifecycleStore {
   async requeueExpiredTasks(now: number): Promise<number> {
     this.host.assertStarted();
     const candidates = await this.host.pool.query<{ id: string; history_shard_id: string | number }>(`SELECT id, history_shard_id
-      FROM tasks WHERE state = 'leased' AND lease_until <= $1 ORDER BY history_shard_id, id`, [now]);
+      FROM tasks WHERE state = 'leased' AND lease_until <= $1
+        AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL) ORDER BY history_shard_id, id`, [now]);
     const shardIds = [...new Set(candidates.rows.map(row => Number(row.history_shard_id)))];
     if (shardIds.length === 0) return 0;
     const taskIds = candidates.rows.map(row => row.id);
     return this.host.coordinator.withOwnedShardsTransaction(shardIds, async client => {
       const requeued = await client.query<TaskRow>(`UPDATE tasks SET state = 'queued', task_token = NULL,
           lease_owner = NULL, lease_until = NULL
-        WHERE id = ANY($1::text[]) AND state = 'leased' AND lease_until <= $2 RETURNING *`,
+        WHERE id = ANY($1::text[]) AND state = 'leased' AND lease_until <= $2
+          AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL) RETURNING *`,
       [taskIds, now]);
       for (const row of requeued.rows) {
         if (matchingKinds.has(row.task_kind as MatchingTaskKind)) {
@@ -662,14 +701,17 @@ export class PostgresTaskLifecycleStore {
   async completeTask(taskToken: string): Promise<void> {
     this.host.assertStarted();
     const candidate = await this.host.pool.query<{ history_shard_id: string | number }>(
-      `SELECT history_shard_id FROM tasks WHERE task_token = $1 AND state = 'leased' AND lease_until > $2`,
+      `SELECT history_shard_id FROM tasks WHERE task_token = $1 AND state = 'leased'
+        AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`,
       [taskToken, Date.now()]);
     const shardId = candidate.rows[0] ? Number(candidate.rows[0].history_shard_id) : undefined;
     if (shardId === undefined) return;
     await this.host.coordinator.withOwnedShardTransaction(shardId, async client => {
       const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed',
           lease_owner = NULL, lease_until = NULL
-        WHERE task_token = $1 AND state = 'leased' AND lease_until > $2 RETURNING *`, [taskToken, Date.now()]);
+        WHERE task_token = $1 AND state = 'leased'
+          AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL)) RETURNING *`,
+      [taskToken, Date.now()]);
       const row = completed.rows[0];
       if (row && matchingKinds.has(row.task_kind as MatchingTaskKind)) {
         await this.host.writeMatchingTaskSnapshot(client, row, 'completed');
@@ -689,15 +731,26 @@ export class PostgresTaskLifecycleStore {
       activityExecutionStateUpdate, reportedProblemsUpdate, workflowTaskAttemptsSinceLastSuccessUpdate,
       mutation, workflowTaskHeartbeatStartedAtUpdate, clearBufferedWorkflowEvents, expectedBufferedWorkflowEvents,
     } = options;
+    const taskKey = options.taskKey ?? key;
+    const taskKeyDiffers = taskKey.namespaceId !== key.namespaceId || taskKey.workflowId !== key.workflowId ||
+      taskKey.runId !== key.runId;
     this.host.assertStarted();
     const candidate = await this.host.pool.query<{
       namespace_id: string; workflow_id: string; run_id: string; history_shard_id: string | number;
       task_kind: TaskRow['task_kind']; query_id: string | null;
     }>(`SELECT namespace_id, workflow_id, run_id, history_shard_id, task_kind, query_id FROM tasks
-      WHERE task_token = $1 AND state = 'leased' AND lease_until > $2`, [taskToken, Date.now()]);
+      WHERE task_token = $1 AND state = 'leased'
+        AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL) OR
+          (task_kind = 'workflow-query' AND EXISTS (
+            SELECT 1 FROM workflow_queries AS query
+            WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+              AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+              AND query.state = 'pending' AND query.expires_at > $2
+          )))`,
+    [taskToken, Date.now()]);
     const taskInfo = candidate.rows[0];
-    if (!taskInfo || taskInfo.namespace_id !== key.namespaceId ||
-      taskInfo.workflow_id !== key.workflowId || taskInfo.run_id !== key.runId) return false;
+    if (!taskInfo || taskInfo.namespace_id !== taskKey.namespaceId || taskInfo.workflow_id !== taskKey.workflowId ||
+      taskInfo.run_id !== taskKey.runId || (taskKeyDiffers && taskInfo.task_kind !== 'child-close')) return false;
     const successorTasks = successorWorkflow ? this.host.workflowStartTasks(successorWorkflow) : [];
     const shardIds = [
       Number(taskInfo.history_shard_id),
@@ -713,27 +766,50 @@ export class PostgresTaskLifecycleStore {
       [key.namespaceId, key.workflowId, key.runId]);
       const workflow = workflowResult.rows[0];
       if (!workflow) return false;
-      if ((taskInfo.task_kind === 'workflow-query' || queryCompletions.length > 0) &&
-        workflow.status === 'terminated') return false;
+      if (taskInfo.task_kind === 'workflow-query' && !taskInfo.query_id) return false;
       const queryIds = [...new Set([
         ...(taskInfo.task_kind === 'workflow-query' && taskInfo.query_id ? [taskInfo.query_id] : []),
         ...queryCompletions.map(query => query.queryId),
       ])].sort();
+      let lockedQueryRows: Array<{
+        query_id: string; namespace_id: string; workflow_id: string; run_id: string;
+        state: string; expires_at: string | number;
+      }> = [];
       if (queryIds.length > 0) {
-        const lockedQueries = await client.query<{ query_id: string; state: string }>(`SELECT query_id, state
+        const lockedQueries = await client.query<{
+          query_id: string; namespace_id: string; workflow_id: string; run_id: string;
+          state: string; expires_at: string | number;
+        }>(`SELECT query_id, namespace_id, workflow_id, run_id, state, expires_at
           FROM workflow_queries WHERE query_id = ANY($1::text[]) ORDER BY query_id FOR UPDATE`, [queryIds]);
+        lockedQueryRows = lockedQueries.rows;
+        if (lockedQueries.rows.some(query => query.namespace_id !== key.namespaceId ||
+          query.workflow_id !== key.workflowId || query.run_id !== key.runId)) return false;
         if (taskInfo.task_kind === 'workflow-query' && (!taskInfo.query_id ||
-          !lockedQueries.rows.some(query => query.query_id === taskInfo.query_id && query.state === 'pending'))) {
+          !lockedQueries.rows.some(query => query.query_id === taskInfo.query_id && query.state === 'pending' &&
+            Number(query.expires_at) > Date.now()))) {
           return false;
         }
       } else if (taskInfo.task_kind === 'workflow-query') {
         return false;
       }
+      const activeQueryCompletions = queryCompletions.filter(completion => lockedQueryRows.some(query =>
+        query.query_id === completion.queryId && query.state === 'pending' && Number(query.expires_at) > Date.now()));
+      if ((taskInfo.task_kind === 'workflow-query' || activeQueryCompletions.length > 0) &&
+        workflow.status === 'terminated') return false;
+      const lockedNow = Date.now();
       const locked = await client.query<TaskRow>(`SELECT * FROM tasks
-        WHERE task_token = $1 AND state = 'leased' AND lease_until > $2 FOR UPDATE`, [taskToken, Date.now()]);
+        WHERE task_token = $1 AND state = 'leased'
+          AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL) OR
+            (task_kind = 'workflow-query' AND EXISTS (
+              SELECT 1 FROM workflow_queries AS query
+              WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+                AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+                AND query.state = 'pending' AND query.expires_at > $2
+            ))) FOR UPDATE`,
+      [taskToken, lockedNow]);
       const task = locked.rows[0];
-      if (!task || task.namespace_id !== key.namespaceId ||
-        task.workflow_id !== key.workflowId || task.run_id !== key.runId ||
+      if (!task || task.namespace_id !== taskKey.namespaceId ||
+        task.workflow_id !== taskKey.workflowId || task.run_id !== taskKey.runId ||
         task.task_kind !== taskInfo.task_kind || task.query_id !== taskInfo.query_id) return false;
       if (expectedBufferedWorkflowEvents !== undefined) {
         await client.query(`SELECT 1 FROM workflow_executions
@@ -860,12 +936,15 @@ export class PostgresTaskLifecycleStore {
         workflowId: successorWorkflow.workflowId,
         runId: successorWorkflow.runId,
       });
-      for (const query of queryCompletions) {
+      for (const query of activeQueryCompletions) {
         await client.query(`UPDATE workflow_queries SET state = 'completed', result_data = $1
-          WHERE query_id = $2 AND state = 'pending'`, [Buffer.from(query.resultData), query.queryId]);
+          WHERE query_id = $2 AND namespace_id = $3 AND workflow_id = $4 AND run_id = $5 AND state = 'pending'`,
+        [Buffer.from(query.resultData), query.queryId, key.namespaceId, key.workflowId, key.runId]);
         const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed',
             lease_owner = NULL, lease_until = NULL
-          WHERE query_id = $1 AND state IN ('queued', 'leased') RETURNING *`, [query.queryId]);
+          WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+            AND task_kind = 'workflow-query' AND state IN ('queued', 'leased') RETURNING *`,
+        [query.queryId, key.namespaceId, key.workflowId, key.runId]);
         for (const row of completed.rows) {
           if (matchingKinds.has(row.task_kind as MatchingTaskKind)) await this.host.writeMatchingTaskSnapshot(client, row, 'completed');
         }
@@ -959,8 +1038,16 @@ export class PostgresTaskLifecycleStore {
 
   async getTaskByToken(taskToken: string): Promise<LeasedTask | undefined> {
     this.host.assertStarted();
+    const now = Date.now();
     const result = await this.host.pool.query<TaskRow>(
-      `SELECT * FROM tasks WHERE task_token = $1 AND state = 'leased' AND lease_until > $2`, [taskToken, Date.now()]);
+      `SELECT * FROM tasks WHERE task_token = $1 AND state = 'leased'
+        AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL) OR
+          (task_kind = 'workflow-query' AND EXISTS (
+            SELECT 1 FROM workflow_queries AS query
+            WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+              AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+              AND query.state = 'pending' AND query.expires_at > $2
+          )))`, [taskToken, now]);
     return result.rows[0] ? leasedTask(result.rows[0]) : undefined;
   }
 
@@ -980,14 +1067,16 @@ export class PostgresTaskLifecycleStore {
     this.host.assertStarted();
     if (!taskToken || !requestId) return undefined;
     const candidate = await this.host.pool.query<{ history_shard_id: string | number }>(
-      `SELECT history_shard_id FROM tasks WHERE task_token = $1 AND state = 'leased' AND lease_until > $2`,
+      `SELECT history_shard_id FROM tasks WHERE task_token = $1 AND state = 'leased'
+        AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`,
       [taskToken, Date.now()]);
     const shardId = candidate.rows[0] ? Number(candidate.rows[0].history_shard_id) : undefined;
     if (shardId === undefined) return undefined;
     const historyLimit: { exceeded?: WorkflowHistoryLimitExceededError } = {};
     const result = await this.host.coordinator.withOwnedShardTransaction(shardId, async client => {
       const candidate = await client.query<TaskRow>(
-        `SELECT * FROM tasks WHERE task_token = $1 AND state = 'leased' AND lease_until > $2`,
+        `SELECT * FROM tasks WHERE task_token = $1 AND state = 'leased'
+          AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`,
         [taskToken, Date.now()]);
       const candidateRow = candidate.rows[0];
       if (!candidateRow) return undefined;
@@ -998,7 +1087,9 @@ export class PostgresTaskLifecycleStore {
       const workflowRow = workflowResult.rows[0];
       if (!workflowRow) return undefined;
       const result = await client.query<TaskRow>(`SELECT * FROM tasks
-        WHERE task_token = $1 AND state = 'leased' AND lease_until > $2 FOR UPDATE`, [taskToken, Date.now()]);
+        WHERE task_token = $1 AND state = 'leased'
+          AND (lease_until > $2 OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL)) FOR UPDATE`,
+      [taskToken, Date.now()]);
       const row = result.rows[0];
       if (!row || row.namespace_id !== candidateRow.namespace_id ||
         row.workflow_id !== candidateRow.workflow_id || row.run_id !== candidateRow.run_id) return undefined;
@@ -1255,7 +1346,8 @@ export class PostgresTaskLifecycleStore {
         (row.task_kind !== 'workflow' && row.task_kind !== 'activity')) return undefined;
       if (row.state === 'leased' && row.task_token === taskToken) {
         if (row.start_request_id && row.start_request_id !== requestId) return undefined;
-        if (row.lease_until === null || Number(row.lease_until) <= Date.now()) return undefined;
+        if (row.lease_until === null || (Number(row.lease_until) <= Date.now() &&
+          !((row.task_kind === 'workflow' || row.task_kind === 'activity') && row.started_event_id !== null))) return undefined;
         return this.startLeasedTaskInsideTransaction(client, row, requestId, buildStartedEvent, historyLimit, { workflowRow });
       }
       const matching = await client.query<{ revision: string | number }>(
@@ -1315,17 +1407,21 @@ export class PostgresTaskLifecycleStore {
       const candidateRow = candidate.rows[0];
       if (!candidateRow) return undefined;
       await this.host.assertNamespaceCanProgress(client, candidateRow.namespace_id);
+      let queryExpiresAt: number | undefined;
       if (expectedKind === 'workflow-query') {
         const workflow = await client.query<{ status: string }>(`SELECT status FROM workflow_executions
           WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
         [candidateRow.namespace_id, candidateRow.workflow_id, candidateRow.run_id]);
         if (!workflow.rows[0] || workflow.rows[0].status === 'terminated') return undefined;
         const query = candidateRow.query_id ? await client.query<{ state: string; expires_at: string | number }>(`SELECT state, expires_at
-          FROM workflow_queries WHERE query_id = $1 FOR UPDATE`, [candidateRow.query_id]) : undefined;
+          FROM workflow_queries WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4 FOR UPDATE`,
+        [candidateRow.query_id, candidateRow.namespace_id, candidateRow.workflow_id, candidateRow.run_id]) : undefined;
         const queryRow = query?.rows[0];
         if (!queryRow || queryRow.state !== 'pending' || Number(queryRow.expires_at) <= Date.now()) {
           if (queryRow?.state === 'pending') await client.query(`UPDATE workflow_queries SET state = 'expired'
-            WHERE query_id = $1 AND state = 'pending'`, [candidateRow.query_id]);
+            WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+              AND state = 'pending'`, [candidateRow.query_id, candidateRow.namespace_id,
+            candidateRow.workflow_id, candidateRow.run_id]);
           const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', task_token = NULL,
               lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
             WHERE id = $1 AND state IN ('queued', 'leased') RETURNING *`, [taskId]);
@@ -1334,14 +1430,47 @@ export class PostgresTaskLifecycleStore {
           }
           return undefined;
         }
+        queryExpiresAt = Number(queryRow.expires_at);
       }
       const result = await client.query<TaskRow>(`SELECT * FROM tasks WHERE id = $1 AND task_kind = $2 FOR UPDATE`,
       [taskId, expectedKind]);
       const row = result.rows[0];
       if (!row || row.namespace_id !== candidateRow.namespace_id ||
-        row.workflow_id !== candidateRow.workflow_id || row.run_id !== candidateRow.run_id) return undefined;
+        row.workflow_id !== candidateRow.workflow_id || row.run_id !== candidateRow.run_id ||
+        row.query_id !== candidateRow.query_id) return undefined;
+      const effectiveLeaseUntil = Math.min(leaseUntil, queryExpiresAt ?? Number.POSITIVE_INFINITY);
+      if (expectedKind === 'workflow-query' && effectiveLeaseUntil <= Date.now()) {
+        if (queryExpiresAt !== undefined && queryExpiresAt <= Date.now()) {
+          await client.query(`UPDATE workflow_queries SET state = 'expired'
+            WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+              AND state = 'pending'`, [row.query_id, row.namespace_id, row.workflow_id, row.run_id]);
+          const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', task_token = NULL,
+              lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
+            WHERE id = $1 AND state IN ('queued', 'leased') RETURNING *`, [taskId]);
+          for (const completedRow of completed.rows) {
+            await this.host.writeMatchingTaskSnapshot(client, completedRow, 'completed');
+          }
+        }
+        return undefined;
+      }
       if (row.state === 'leased' && row.task_token === taskToken && row.start_request_id === requestId) {
-        if (row.lease_until === null || Number(row.lease_until) <= Date.now()) return undefined;
+        if (row.lease_until === null || (Number(row.lease_until) <= Date.now() &&
+          !((row.task_kind === 'workflow' || row.task_kind === 'activity') && row.started_event_id !== null))) return undefined;
+        const idempotentLeaseUntil = Math.min(
+          queryExpiresAt ?? Number.POSITIVE_INFINITY, Math.max(Number(row.lease_until), leaseUntil),
+        );
+        if (idempotentLeaseUntil !== Number(row.lease_until)) {
+          const refreshed = await client.query<TaskRow>(`UPDATE tasks SET lease_until = $1
+            WHERE id = $2 AND state = 'leased' AND task_token = $3 AND start_request_id = $4
+              AND lease_until = $5 RETURNING *`, [idempotentLeaseUntil, taskId, taskToken, requestId, row.lease_until]);
+          const refreshedRow = refreshed.rows[0];
+          if (!refreshedRow) return undefined;
+          const refreshedTask = leasedTask(refreshedRow);
+          if (refreshedTask && matchingKinds.has(refreshedRow.task_kind as MatchingTaskKind)) {
+            await this.host.writeMatchingTaskSnapshot(client, refreshedRow);
+          }
+          return refreshedTask;
+        }
         return leasedTask(row);
       }
       if (row.state === 'leased' && (row.lease_until === null || Number(row.lease_until) > now)) return undefined;
@@ -1350,13 +1479,13 @@ export class PostgresTaskLifecycleStore {
         `SELECT revision FROM matching_task_outbox WHERE task_id = $1`, [taskId]);
       if (Number(matching.rows[0]?.revision) !== expectedMatchingRevision) return undefined;
       const updateNow = Date.now();
-      if (leaseUntil <= updateNow) return undefined;
+      if (effectiveLeaseUntil <= updateNow) return undefined;
       const leased = await client.query<TaskRow>(`UPDATE tasks SET state = 'leased', task_token = $1,
           lease_owner = 'matching-service', lease_until = $2, attempt = $3,
           started_event_id = NULL, start_request_id = $4
         WHERE id = $5 AND (state = 'queued' OR (state = 'leased' AND lease_until <= $6)) AND $2 > $6
         RETURNING *`,
-      [taskToken, leaseUntil, Math.max(Number(row.attempt) + 1, attempt), requestId, taskId, updateNow]);
+      [taskToken, effectiveLeaseUntil, Math.max(Number(row.attempt) + 1, attempt), requestId, taskId, updateNow]);
       const leasedRow = leased.rows[0];
       if (!leasedRow) return undefined;
       const task = leasedTask(leasedRow);
@@ -1510,10 +1639,17 @@ export class PostgresTaskLifecycleStore {
         } : undefined;
       },
       expireWorkflowQuery: async queryId => {
+        const query = await client.query<{ namespace_id: string; workflow_id: string; run_id: string }>(
+          `SELECT namespace_id, workflow_id, run_id FROM workflow_queries WHERE query_id = $1`, [queryId]);
+        const owner = query.rows[0];
+        if (!owner) return;
         await client.query(`UPDATE workflow_queries SET state = 'expired'
-          WHERE query_id = $1 AND state = 'pending'`, [queryId]);
+          WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND state = 'pending'`,
+        [queryId, owner.namespace_id, owner.workflow_id, owner.run_id]);
         const completed = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
-          WHERE query_id = $1 AND state IN ('queued', 'leased') RETURNING *`, [queryId]);
+          WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+            AND task_kind = 'workflow-query' AND state IN ('queued', 'leased') RETURNING *`,
+        [queryId, owner.namespace_id, owner.workflow_id, owner.run_id]);
         for (const row of completed.rows) {
           if (matchingKinds.has(row.task_kind as MatchingTaskKind)) {
             await this.host.writeMatchingTaskSnapshot(client, row, 'completed');

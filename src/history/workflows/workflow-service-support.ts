@@ -675,6 +675,21 @@ export function effectiveWorkflowRunTimeout<Run extends DurationMessage, Executi
   return runTimeout;
 }
 
+const maximumWorkflowTaskTimeoutMs = 120_000;
+
+export function workflowTaskTimeoutForRun(
+  requested: Parameters<typeof durationMilliseconds>[0],
+  runTimeout: Parameters<typeof durationMilliseconds>[0],
+) {
+  const requestedMs = durationMilliseconds(requested);
+  const runTimeoutMs = durationMilliseconds(runTimeout);
+  return durationSeconds(Math.min(
+    requestedMs > 0 ? requestedMs : 10_000,
+    maximumWorkflowTaskTimeoutMs,
+    runTimeoutMs > 0 ? runTimeoutMs : Number.POSITIVE_INFINITY,
+  ));
+}
+
 export function workflowRunTimeoutDeadline(
   startTime: number,
   runTimeout: DurationMessage | null | undefined,

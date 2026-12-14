@@ -7,9 +7,11 @@
  */
 import { cassandraInt64 } from './cassandra.js';
 import {
+  CassandraHistoryTaskDueIndexRebuildError,
   cassandraHistoryTaskDeletionStatements,
   type CassandraHistoryTaskDueIndexSource,
   type CassandraHistoryTask,
+  type CassandraHistoryTaskPage,
   type CassandraHistoryTaskQuery,
 } from './cassandra-history-tasks.js';
 import type { CassandraHistoryTaskLease } from './cassandra-history-task-leases.js';
@@ -31,6 +33,10 @@ import {
   maximumHistoryTaskTime,
   isMatchingTaskKind,
 } from './cassandra-primary-history-helpers.js';
+import {
+  logCassandraHistoryTaskFailure,
+  type CassandraHistoryTaskFailureQueue,
+} from './cassandra-history-task-logging.js';
 import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-history-runtime-host.js';
 
 interface CassandraHistoryTaskLeaseCandidate extends HistoryTaskRecord {
@@ -50,6 +56,23 @@ interface CassandraHistoryTaskLeaseDueCursor {
 function dueIndexSourceForTaskKind(kind: NewTask['kind']): CassandraHistoryTaskDueIndexSource {
   return kind === 'nexus-external' || kind === 'nexus-external-cancel' ||
     kind === 'nexus-http-callback' || kind === 'worker-command' ? 'outbound' : 'transfer';
+}
+
+function isMalformedHistoryTaskLookupError(error: unknown): boolean {
+  return error instanceof TypeError || error instanceof RangeError;
+}
+
+function logHistoryTaskLookupFailure(task: CassandraHistoryTask, error: unknown): void {
+  const queue = task.kind === 'history' ? 'outbound' : task.kind === 'timer' ? 'timer' : 'transfer';
+  logCassandraHistoryTaskFailure(queue, 'decode', task.shardId, task.taskId, error);
+}
+
+function historyTaskFailureQueue(task: CassandraHistoryTask): CassandraHistoryTaskFailureQueue {
+  if (task.kind === 'transfer') return 'transfer';
+  if (task.kind === 'timer') return 'timer';
+  if (task.kind === 'replication') return 'replication';
+  if (task.kind === 'visibility') return 'visibility';
+  return task.historyTaskType === 7 ? 'outbound' : 'history';
 }
 
 function historyTaskCandidateRecord(candidate: CassandraHistoryTaskLeaseCandidate): HistoryTaskRecord {
@@ -138,32 +161,37 @@ export function historyTaskRecordFromDecodedTask(
 }
 
 export function historyTaskRecordFromCassandraTask(task: CassandraHistoryTask): HistoryTaskRecord | undefined {
-  if (task.encoding !== 'proto3') throw new TypeError(`Cassandra ${task.kind} task encoding is unsupported`);
+  try {
+    if (task.encoding !== 'proto3') throw new TypeError(`Cassandra ${task.kind} task encoding is unsupported`);
 
-  if (task.kind === 'transfer') {
-    const decoded = decodeCassandraHistoryTransferTask(task.payload);
-    if (!decoded) return undefined;
-    return historyTaskRecordFromDecodedTask(task, decoded);
-  }
+    if (task.kind === 'transfer') {
+      const decoded = decodeCassandraHistoryTransferTask(task.payload);
+      if (!decoded) return undefined;
+      return historyTaskRecordFromDecodedTask(task, decoded);
+    }
 
-  if (task.kind === 'timer') {
-    const decoded = decodeCassandraHistoryTimerTask(task.payload, task.lookup);
-    if (!decoded) return undefined;
-    return historyTaskRecordFromDecodedTask(task, decoded, true);
-  }
+    if (task.kind === 'timer') {
+      const decoded = decodeCassandraHistoryTimerTask(task.payload, task.lookup);
+      if (!decoded) return undefined;
+      return historyTaskRecordFromDecodedTask(task, decoded, true);
+    }
 
-  if (task.kind === 'replication') {
-    return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryReplicationTask(task.payload));
-  }
-  if (task.kind === 'visibility') {
-    return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryVisibilityTask(task.payload));
-  }
-  if (task.kind === 'history' && task.historyTaskType === 5) {
-    return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryArchivalTask(task.payload), true);
-  }
-  if (task.kind === 'history' && task.historyTaskType === 7) {
-    const decoded = decodeCassandraHistoryOutboundTask(task.payload);
-    return decoded ? historyTaskRecordFromDecodedTask(task, decoded) : undefined;
+    if (task.kind === 'replication') {
+      return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryReplicationTask(task.payload));
+    }
+    if (task.kind === 'visibility') {
+      return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryVisibilityTask(task.payload));
+    }
+    if (task.kind === 'history' && task.historyTaskType === 5) {
+      return historyTaskRecordFromDecodedTask(task, decodeCassandraHistoryArchivalTask(task.payload), true);
+    }
+    if (task.kind === 'history' && task.historyTaskType === 7) {
+      const decoded = decodeCassandraHistoryOutboundTask(task.payload);
+      return decoded ? historyTaskRecordFromDecodedTask(task, decoded) : undefined;
+    }
+  } catch (error) {
+    // Keep malformed rows stored while queue scans continue and report them once.
+    logCassandraHistoryTaskFailure(historyTaskFailureQueue(task), 'decode', task.shardId, task.taskId, error);
   }
   return undefined;
 }
@@ -334,7 +362,14 @@ export class CassandraPrimaryHistoryTaskQueue {
             storedTask.kind === 'transfer' && [3, 5, 27].includes(task?.temporalTaskType ?? 0) ||
             storedTask.kind === 'timer' && query.taskKinds.includes('timeout') && task?.kind === 'timer';
           if (task && needsSemanticLookup) {
-            const lookup = await this.host.historyTasks.getTaskLookup(storedTask, task);
+            let lookup: CassandraHistoryTask['lookup'];
+            try {
+              lookup = await this.host.historyTasks.getTaskLookup(storedTask, task);
+            } catch (error) {
+              if (!isMalformedHistoryTaskLookupError(error)) throw error;
+              logHistoryTaskLookupFailure(storedTask, error);
+              continue;
+            }
             semanticLookupLoaded = true;
             if (lookup) storageTask = { ...storedTask, lookup };
             if (lookup?.timeoutType === 'session-worker-loss') {
@@ -446,7 +481,7 @@ export class CassandraPrimaryHistoryTaskQueue {
       const shardId = ownedShards[(firstShard + offset) % ownedShards.length]!;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       const cursorKey = JSON.stringify([shardId, kind, namespaceId, taskQueue]);
-      const after = this.historyTaskLeaseCursors.get(cursorKey);
+      let after = this.historyTaskLeaseCursors.get(cursorKey);
       if (after) {
         this.historyTaskLeaseCursors.delete(cursorKey);
         this.historyTaskLeaseCursors.set(cursorKey, after);
@@ -455,11 +490,19 @@ export class CassandraPrimaryHistoryTaskQueue {
         this.historyTaskLeaseDueIndexFallbackCursors.add(cursorKey);
       }
       const dueSource = dueIndexSourceForTaskKind(kind);
-      const dueIndexComplete = !useFireTime && await this.host.historyTasks.backfillDueIndex(
-        shardId, rangeId, dueSource,
-      );
-      const useDueIndexCursor = dueIndexComplete && !this.historyTaskLeaseDueIndexFallbackCursors.has(cursorKey);
-      let candidates: CassandraHistoryTaskLeaseCandidate[];
+      let dueIndexComplete = false;
+      if (!useFireTime) {
+        try {
+          dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, dueSource);
+        } catch (error) {
+          if (!(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+          this.markHistoryTaskLeaseDueIndexFallback(cursorKey);
+          this.saveHistoryTaskLeaseDueCursor(cursorKey, undefined);
+          after = undefined;
+        }
+      }
+      let useDueIndexCursor = dueIndexComplete && !this.historyTaskLeaseDueIndexFallbackCursors.has(cursorKey);
+      let candidates: CassandraHistoryTaskLeaseCandidate[] = [];
       if (useDueIndexCursor) {
         let dueCursor = this.historyTaskLeaseDueCursors.get(cursorKey);
         if (dueCursor && dueCursor.maximumAvailableAt > now) {
@@ -470,34 +513,53 @@ export class CassandraPrimaryHistoryTaskQueue {
         if (dueCursor?.pendingCandidates.length) {
           candidates = dueCursor.pendingCandidates;
         } else {
-          const page = await this.host.historyTasks.getDueIndexedTasks(
-            shardId, rangeId, dueSource, maximumAvailableAt, pageSize, dueCursor?.pageToken,
-          );
-          candidates = [];
-          for (const storedTask of page.tasks) {
-            let record = historyTaskRecordFromCassandraTask(storedTask);
-            if (!record) continue;
-            const needsSemanticLookup = storedTask.kind === 'history' && storedTask.historyTaskType === 7 ||
-              storedTask.kind === 'transfer' && record.temporalTaskType !== undefined &&
-                [3, 5, 27].includes(record.temporalTaskType);
-            let storageTask = storedTask;
-            let semanticLookupLoaded = false;
-            if (needsSemanticLookup) {
-              const lookup = await this.host.historyTasks.getTaskLookup(storedTask, record);
-              semanticLookupLoaded = true;
-              if (lookup) storageTask = { ...storedTask, lookup };
-              if (lookup?.taskKind) record = { ...record, kind: lookup.taskKind };
-            }
-            candidates.push({ ...record, storageTask, semanticLookupLoaded });
+          let page: CassandraHistoryTaskPage | undefined;
+          try {
+            page = await this.host.historyTasks.getDueIndexedTasks(
+              shardId, rangeId, dueSource, maximumAvailableAt, pageSize, dueCursor?.pageToken,
+            );
+          } catch (error) {
+            if (!(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+            this.markHistoryTaskLeaseDueIndexFallback(cursorKey);
+            this.saveHistoryTaskLeaseDueCursor(cursorKey, undefined);
+            after = undefined;
+            useDueIndexCursor = false;
           }
-          dueCursor = {
-            maximumAvailableAt,
-            pendingCandidates: candidates,
-            ...(page.nextPageToken ? { pageToken: page.nextPageToken } : {}),
-          };
-          this.saveHistoryTaskLeaseDueCursor(cursorKey, dueCursor);
+          if (page) {
+            candidates = [];
+            for (const storedTask of page.tasks) {
+              let record = historyTaskRecordFromCassandraTask(storedTask);
+              if (!record) continue;
+              const needsSemanticLookup = storedTask.kind === 'history' && storedTask.historyTaskType === 7 ||
+                storedTask.kind === 'transfer' && record.temporalTaskType !== undefined &&
+                  [3, 5, 27].includes(record.temporalTaskType);
+              let storageTask = storedTask;
+              let semanticLookupLoaded = false;
+              if (needsSemanticLookup) {
+                let lookup: CassandraHistoryTask['lookup'];
+                try {
+                  lookup = await this.host.historyTasks.getTaskLookup(storedTask, record);
+                } catch (error) {
+                  if (!isMalformedHistoryTaskLookupError(error)) throw error;
+                  logHistoryTaskLookupFailure(storedTask, error);
+                  continue;
+                }
+                semanticLookupLoaded = true;
+                if (lookup) storageTask = { ...storedTask, lookup };
+                if (lookup?.taskKind) record = { ...record, kind: lookup.taskKind };
+              }
+              candidates.push({ ...record, storageTask, semanticLookupLoaded });
+            }
+            dueCursor = {
+              maximumAvailableAt,
+              pendingCandidates: candidates,
+              ...(page.nextPageToken ? { pageToken: page.nextPageToken } : {}),
+            };
+            this.saveHistoryTaskLeaseDueCursor(cursorKey, dueCursor);
+          }
         }
-      } else {
+      }
+      if (!useDueIndexCursor) {
         candidates = await this.listHistoryTaskCandidates({
           shardId,
           taskKinds: [kind],

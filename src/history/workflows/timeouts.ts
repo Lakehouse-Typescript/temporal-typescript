@@ -33,7 +33,7 @@ import {
   EventType,
   historyEvent,
   historyEventId,
-  historyEventWithId,
+  historyEventsWithIds,
   workflowTaskHistorySnapshot,
 } from '../events.js';
 import { historyEventType, isOpenWorkflow, timestampMilliseconds } from '../workflow-service-helpers.js';
@@ -254,7 +254,10 @@ export class TimeoutProcessor {
       const successorWorkflow = retryPlan?.successor ?? (task.timeoutType === 'workflow-run'
         ? await this.host.workflowCronSuccessor(record, history)
         : undefined);
-      const event = historyEvent(record.nextEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, 'workflowExecutionTimedOutEventAttributes', {
+      const bufferedWorkflowEvents = await this.host.asyncStore.listBufferedWorkflowEvents(key);
+      const timeoutEventId = record.nextEventId + bufferedWorkflowEvents.length;
+      const bufferedEvents = historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId);
+      const event = historyEvent(timeoutEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, 'workflowExecutionTimedOutEventAttributes', {
         retryState: retryPlan?.retryState ?? RetryState.RETRY_STATE_TIMEOUT,
         newExecutionRunId: successorWorkflow?.runId ?? '',
       });
@@ -269,10 +272,13 @@ export class TimeoutProcessor {
         ? await this.host.reserveWorkflowBusinessIdReuse(record.namespaceId, record.workflowId)
         : undefined;
       try {
-        const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, key, [event], {
+        const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, key,
+          [...bufferedEvents, event], {
           newTasks: closeTasks,
           status: 'timed-out',
           successorWorkflow,
+          expectedBufferedWorkflowEvents: bufferedWorkflowEvents,
+          clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0,
         });
         if (saved) businessIdReuseReservation?.commit();
       } finally {
@@ -313,9 +319,7 @@ export class TimeoutProcessor {
           startedEventId: task.triggerEventId ?? 0,
           timeoutType: TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE,
         })];
-      for (const event of bufferedWorkflowEvents) {
-        events.push(historyEventWithId(event, record.nextEventId + events.length));
-      }
+      events.push(...historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId + events.length));
       let scheduledEventId = transientUnmaterialized ? task.scheduledEventId : record.nextEventId + 1;
       const scheduleNewAttempt = record.status === 'running' && bufferedWorkflowEvents.length > 0;
       const tasks: NewTask[] = [];

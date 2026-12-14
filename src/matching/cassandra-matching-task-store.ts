@@ -282,8 +282,8 @@ function toLeasedTask(row: CassandraMatchingTaskRow, token: string, owner: strin
     kind: row.task_kind,
     taskQueue: row.task_queue,
     scheduledEventId: safeNumber(row.scheduled_event_id, 'scheduled event ID'),
-    availableAt: Number(row.available_at),
-    ...(row.trigger_event_id === null ? {} : { triggerEventId: Number(row.trigger_event_id) }),
+    availableAt: safeNumber(row.available_at, 'task availability time'),
+    ...(row.trigger_event_id === null ? {} : { triggerEventId: safeNumber(row.trigger_event_id, 'trigger event ID') }),
     ...(row.timeout_type === null ? {} : { timeoutType: row.timeout_type as NonNullable<LeasedTask['timeoutType']> }),
     ...(row.query_id === null ? {} : { queryId: row.query_id }),
     ...(row.callback_delivery_id === null ? {} : { callbackDeliveryId: row.callback_delivery_id }),
@@ -295,9 +295,10 @@ function toLeasedTask(row: CassandraMatchingTaskRow, token: string, owner: strin
     leaseUntil,
     attempt,
     ...(row.priority_key === null ? {} : { priorityKey: row.priority_key }),
-    matchingTaskRevision: Number(row.history_revision ?? row.revision),
-    ...(row.started_event_id === null ? {} : { startedEventId: Number(row.started_event_id) }),
-    versioningRevisionNumber: Number(row.versioning_revision_number ?? 0n),
+    matchingTaskRevision: safeNumber(row.history_revision ?? row.revision, 'History task revision'),
+    ...(row.temporal_task_id === null ? {} : { temporalTaskId: row.temporal_task_id.toString() }),
+    ...(row.started_event_id === null ? {} : { startedEventId: safeNumber(row.started_event_id, 'started event ID') }),
+    versioningRevisionNumber: safeNumber(row.versioning_revision_number ?? 0n, 'versioning revision'),
   };
 }
 
@@ -1281,7 +1282,10 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
 
     for (let attempt = 0; attempt < 12; attempt += 1) {
       const existing = await this.getTaskById(snapshot.id);
-      if (existing && existing.revision >= BigInt(snapshot.revision)) {
+      const snapshotRevision = BigInt(snapshot.revision);
+      // A terminal projection at the same revision can race an earlier start projection.
+      if (existing && (existing.revision > snapshotRevision ||
+        existing.revision === snapshotRevision && (!removesTask || existing.deleted))) {
         if (!existing.deleted) {
           await this.writeTaskIndexes(existing);
           await this.clearPendingTaskPassWritesForTask(existing);
@@ -1295,7 +1299,10 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       const hasActiveLease = existing && !existing.deleted &&
         (existing.state === 'leased' || existing.state === 'started') && existing.task_token !== null &&
         existing.lease_until !== null && existing.lease_until > BigInt(Date.now());
-      if (snapshot.state === 'queued' && hasActiveLease) {
+      // History's newer query revision fences the old attempt, so the queued snapshot can take over now.
+      const replacesWorkflowQueryLease = snapshot.state === 'queued' && snapshot.kind === 'workflow-query' &&
+        existing?.task_kind === 'workflow-query' && existing.query_id === snapshot.queryId;
+      if (snapshot.state === 'queued' && hasActiveLease && !replacesWorkflowQueryLease) {
         // Keep the active token valid and let the outbox retry this projection after the lease ends.
         if (existing.available_at !== null &&
           BigInt(snapshot.availableAt!) < existing.available_at) {
@@ -1983,7 +1990,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           workflowId: row.workflow_id,
           runId: row.run_id,
           scheduledEventId: safeNumber(row.scheduled_event_id, 'scheduled event ID'),
-          createdAt: Number(row.created_at),
+          createdAt: safeNumber(row.created_at, 'task creation time'),
           priorityKey: row.priority_key,
           fairnessKey: row.fairness_key,
           fairnessWeight: row.fairness_weight,
@@ -2135,11 +2142,13 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       }
       // Ties break on the effective fairness key: with fairness disabled every task shares the key '', so equal
       // priorities lease oldest first whatever fairness key the task carries.
-      eligible.sort((left, right) =>
-        (left.row.priority_key ?? 0) - (right.row.priority_key ?? 0) || left.finish - right.finish ||
-        compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
-        Number(left.row.created_at ?? 0n) - Number(right.row.created_at ?? 0n) ||
-        compareStringsOrdinal(left.row.task_id, right.row.task_id));
+      eligible.sort((left, right) => {
+        const createdAtOrder = (left.row.created_at ?? 0n) - (right.row.created_at ?? 0n);
+        return (left.row.priority_key ?? 0) - (right.row.priority_key ?? 0) || left.finish - right.finish ||
+          compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
+          (createdAtOrder < 0n ? -1 : createdAtOrder > 0n ? 1 : 0) ||
+          compareStringsOrdinal(left.row.task_id, right.row.task_id);
+      });
 
       const fairnessRate = options.queueConfig.fairnessEnabled === true
         ? options.queueConfig.fairnessKeysRateLimitDefault?.rateLimit?.requestsPerSecond : undefined;
@@ -2284,7 +2293,10 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       await this.deleteTaskTokenIndex(taskToken, taskId);
       return false;
     }
-    if (row.task_token !== taskToken || (row.state !== 'leased' && row.state !== 'started')) {
+    const startedWorkerTask = row.state === 'started' &&
+      (row.task_kind === 'workflow' || row.task_kind === 'activity');
+    if (row.task_token !== taskToken || (row.state !== 'leased' && row.state !== 'started') ||
+      row.lease_until === null || (row.lease_until <= BigInt(Date.now()) && !startedWorkerTask)) {
       await this.deleteTaskTokenIndex(taskToken, taskId);
       return false;
     }
@@ -2326,6 +2338,8 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
   async getLeasedTaskSnapshotForStartByToken(
     taskToken: string,
     now = Date.now(),
+    allowExpiredWorkflowQuery = false,
+    allowExpiredActivity = false,
   ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined> {
     this.assertOpen();
     if (!taskToken || !Number.isSafeInteger(now) || now < 0) return undefined;
@@ -2340,7 +2354,9 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       return undefined;
     }
     const revision = safeNumber(row.history_revision ?? row.revision, 'History task revision');
-    return this.getLeasedTaskSnapshotForStart(taskId, taskToken, revision, now);
+    return this.getLeasedTaskSnapshotForStart(
+      taskId, taskToken, revision, now, allowExpiredWorkflowQuery, allowExpiredActivity,
+    );
   }
 
   async listWorkflowTaskSnapshots(key: WorkflowKey): Promise<MatchingTaskSnapshot[]> {
@@ -2369,6 +2385,8 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     taskToken: string,
     expectedHistoryRevision: number,
     now = Date.now(),
+    allowExpiredWorkflowQuery = false,
+    allowExpiredActivity = false,
   ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined> {
     this.assertOpen();
     if (!taskId || !taskToken || !Number.isSafeInteger(expectedHistoryRevision) || expectedHistoryRevision < 1 ||
@@ -2382,8 +2400,15 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       }
     }
     const leaseCheckNow = Math.max(now, Date.now());
+    const startedWorkerTask = row?.state === 'started' &&
+      (row.task_kind === 'workflow' || row.task_kind === 'activity');
+    const validExpiredWorkflowQuery = allowExpiredWorkflowQuery && row?.state === 'leased' &&
+      row.task_kind === 'workflow-query';
+    const validExpiredActivity = allowExpiredActivity && row?.state === 'leased' && row.task_kind === 'activity';
     if (!row || row.deleted || (row.state !== 'leased' && row.state !== 'started') || row.task_token !== taskToken ||
-      !row.lease_owner || row.lease_until === null || row.lease_until <= BigInt(leaseCheckNow) ||
+      !row.lease_owner || row.lease_until === null ||
+      (row.lease_until <= BigInt(leaseCheckNow) && !startedWorkerTask &&
+        !validExpiredWorkflowQuery && !validExpiredActivity) ||
       row.history_revision !== BigInt(expectedHistoryRevision) || row.revision !== BigInt(expectedHistoryRevision)) {
       return undefined;
     }
@@ -2447,6 +2472,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     scheduledEventId: number,
     leaseMs: number,
     now = Date.now(),
+    allowExpiredLeasedActivity = false,
   ): Promise<boolean> {
     this.assertOpen();
     if (!taskToken || !Number.isSafeInteger(scheduledEventId) || scheduledEventId < 1 ||
@@ -2475,7 +2501,11 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       }
       const currentLeaseUntil = cassandraInt64(row.lease_until, 'task lease expiration');
       const renewalNow = Math.max(now, Date.now());
-      if (currentLeaseUntil <= BigInt(renewalNow)) return false;
+      const startedActivityAttempt = row.state === 'started' && row.task_kind === 'activity';
+      // History uses this override only after validating the active Activity attempt under its workflow lock.
+      const validatedExpiredActivity = allowExpiredLeasedActivity && row.state === 'leased' &&
+        row.task_kind === 'activity';
+      if (currentLeaseUntil <= BigInt(renewalNow) && !startedActivityAttempt && !validatedExpiredActivity) return false;
       if (leaseMs > 0 && !Number.isSafeInteger(renewalNow + leaseMs)) {
         throw new RangeError('Cassandra Matching activity task lease expiration is outside the safe integer range');
       }
@@ -2485,6 +2515,49 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         WHERE task_id = ? IF revision = ? AND task_token = ? AND state = ? AND lease_until = ? AND deleted = false`,
       [nextLeaseUntil, row.task_id, row.revision, taskToken, row.state, currentLeaseUntil],
       this.connection.conditionalOptions());
+      if (!changed.wasApplied()) continue;
+      const renewedRow = { ...row, lease_until: nextLeaseUntil };
+      await this.writeTaskExpiryIndexes(renewedRow);
+      await this.deleteTaskExpiryIndexes(row);
+      return true;
+    }
+    return false;
+  }
+
+  async setWorkflowQueryTaskLeaseUntil(
+    taskToken: string,
+    queryId: string,
+    leaseUntil: number,
+    now = Date.now(),
+  ): Promise<boolean> {
+    this.assertOpen();
+    if (!taskToken || !queryId || !Number.isSafeInteger(leaseUntil) || !Number.isSafeInteger(now) || now < 0) {
+      throw new TypeError('Cassandra Matching Workflow Query lease request is invalid');
+    }
+    const indexed = await this.connection.execute(
+      'SELECT task_id FROM ts_matching_tasks_by_token WHERE task_token = ?', [taskToken],
+    );
+    const taskId = indexed.rows[0]?.task_id;
+    if (typeof taskId !== 'string' || !taskId) return false;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const row = await this.getTaskById(taskId);
+      if (row) {
+        const deletedNamespaces = await this.deletedTaskNamespaces(row);
+        if (deletedNamespaces.length > 0) {
+          await this.tombstoneTaskForDeletedNamespace(taskId, deletedNamespaces);
+          return false;
+        }
+      }
+      if (!row || row.deleted || row.state !== 'leased' || row.task_kind !== 'workflow-query' ||
+        row.query_id !== queryId || row.task_token !== taskToken || row.lease_until === null) return false;
+      const currentLeaseUntil = cassandraInt64(row.lease_until, 'task lease expiration');
+      const renewalNow = Math.max(now, Date.now());
+      if (currentLeaseUntil <= BigInt(renewalNow) || leaseUntil <= renewalNow) return false;
+      const nextLeaseUntil = BigInt(leaseUntil);
+      if (nextLeaseUntil === currentLeaseUntil) return true;
+      const changed = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET lease_until = ?
+        WHERE task_id = ? IF revision = ? AND task_token = ? AND state = 'leased' AND lease_until = ? AND deleted = false`,
+      [nextLeaseUntil, row.task_id, row.revision, taskToken, currentLeaseUntil], this.connection.conditionalOptions());
       if (!changed.wasApplied()) continue;
       const renewedRow = { ...row, lease_until: nextLeaseUntil };
       await this.writeTaskExpiryIndexes(renewedRow);

@@ -2,7 +2,7 @@
 
 A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
 
-> **v1.0.0.** Production-ready support covers SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
+> **v1.0.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
@@ -53,10 +53,12 @@ Batch activity operations preserve their per-target idempotency keys across Hist
 
 The end-to-end suite (`test/e2e.test.ts`) starts the real server process and drives it over gRPC. For each backend it covers activities and event references, list pagination, durable timers, signals, parent-close policy, and restart with graceful shutdown.
 
-## Compatibility notes
+## Known differences from Temporal
 
 - Archival uses operator-approved locations by default to keep stored data within configured boundaries (see [security.md](docs/security.md#archival-destinations)).
 - Nexus HTTP forwarding sends only approved headers to handlers and external endpoints, keeping caller authorization, cookies, and proxy identity under the caller's control.
+- Visibility queries support up to 16,384 characters and 4,096 tokens, keeping query planning bounded across storage backends.
+- Workflow-issued child starts, external signals, and cancellation requests stay within the source workflow's namespace.
 
 ## Documentation
 

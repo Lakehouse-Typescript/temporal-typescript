@@ -113,13 +113,15 @@ export class SQLiteTaskLifecycleStore {
           SELECT task.id FROM tasks AS task
           WHERE task.poll_namespace_id = ? AND ${queuePredicate}
             AND ((task.state = 'queued' AND task.available_at <= ?) OR
-              (task.state = 'leased' AND task.lease_until <= ? AND task.available_at <= ?))
+              (task.state = 'leased' AND task.lease_until <= ? AND task.available_at <= ?
+                AND (task.task_kind NOT IN ('workflow', 'activity') OR task.started_event_id IS NULL)))
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = task.namespace_id
               AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
             ${pausedWorkflowPredicate}
           ORDER BY task.created_at ASC
           LIMIT 1
-        ) AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))
+        ) AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?
+          AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
         RETURNING *
       `).get(token, owner, leaseUntil, ...queueValues, now) as TaskRow | undefined;
       if (!leased) return undefined;
@@ -210,7 +212,8 @@ export class SQLiteTaskLifecycleStore {
         WHERE id IN (
           SELECT task.id FROM tasks AS task INDEXED BY tasks_query_cleanup_by_namespace
           JOIN workflow_queries AS query ON query.query_id = task.query_id
-          WHERE task.namespace_id = ? AND query.state <> 'pending'
+          WHERE task.namespace_id = ? AND query.namespace_id = task.namespace_id
+            AND query.workflow_id = task.workflow_id AND query.run_id = task.run_id AND query.state <> 'pending'
             AND task.task_kind = 'workflow-query' AND task.state = 'queued'
         )
       `).run(namespaceId);
@@ -230,7 +233,8 @@ export class SQLiteTaskLifecycleStore {
           : taskQueueType === 2 ? ['activity'] : ['nexus', 'nexus-cancel', 'nexus-handler-callback', 'nexus-external'];
         const active = this.host.statement(`SELECT COUNT(*) AS count FROM tasks
           WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind IN (${countKinds.map(() => '?').join(', ')})
-            AND state = 'leased' AND lease_until > ?`)
+            AND state = 'leased' AND (lease_until > ? OR
+              (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`)
           .get(namespaceId, taskQueue, ...countKinds, now) as { count: number };
         if (active.count >= Math.max(0, configuredConcurrency)) return undefined;
       }
@@ -255,7 +259,8 @@ export class SQLiteTaskLifecycleStore {
             SELECT MIN(priority_key) AS priority_key FROM tasks
             WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
               AND ((state = 'queued' AND available_at <= ?) OR
-                (state = 'leased' AND lease_until <= ? AND available_at <= ?))
+                (state = 'leased' AND lease_until <= ? AND available_at <= ?
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
               AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
                 AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
               ${priorityFilter}
@@ -264,7 +269,8 @@ export class SQLiteTaskLifecycleStore {
           WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
             AND priority_key = (SELECT priority_key FROM next_priority)
             AND ((state = 'queued' AND available_at <= ?) OR
-              (state = 'leased' AND lease_until <= ? AND available_at <= ?))
+              (state = 'leased' AND lease_until <= ? AND available_at <= ?
+                AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
               AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
           ORDER BY created_at ASC, id ASC LIMIT ${pageSize}`).all(namespaceId, taskQueue, kind, now,
@@ -276,7 +282,8 @@ export class SQLiteTaskLifecycleStore {
         fairnessGroups = this.host.statement(`SELECT DISTINCT priority_key, fairness_key FROM tasks
           WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
             AND ((state = 'queued' AND available_at <= ?) OR
-              (state = 'leased' AND lease_until <= ? AND available_at <= ?))
+              (state = 'leased' AND lease_until <= ? AND available_at <= ?
+                AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
               AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
           ORDER BY priority_key, fairness_key`).all(namespaceId, taskQueue, kind, now,
@@ -301,7 +308,8 @@ export class SQLiteTaskLifecycleStore {
             WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
               AND priority_key = ? AND (? = 0 OR fairness_key = ?)
               AND ((state = 'queued' AND available_at <= ?) OR
-                (state = 'leased' AND lease_until <= ? AND available_at <= ?))
+                (state = 'leased' AND lease_until <= ? AND available_at <= ?
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
               AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
                 AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
               AND (created_at > ? OR (created_at = ? AND id > ?))
@@ -325,7 +333,8 @@ export class SQLiteTaskLifecycleStore {
             if (!candidateWorkflow) {
               this.host.statement(`UPDATE tasks SET state = 'completed', task_token = NULL,
                 lease_owner = NULL, lease_until = NULL
-                WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))`)
+                WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))`)
                 .run(row.id, now);
               continue;
             }
@@ -336,7 +345,8 @@ export class SQLiteTaskLifecycleStore {
               candidateWorkflow.status !== 'running' && candidateWorkflow.status !== 'paused') {
               this.host.statement(`UPDATE tasks SET state = 'completed', task_token = NULL,
                 lease_owner = NULL, lease_until = NULL
-                WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))`)
+                WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?
+                  AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))`)
                 .run(row.id, now);
               continue;
             }
@@ -456,12 +466,45 @@ export class SQLiteTaskLifecycleStore {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged from sqlite-store.ts (on the explicit-any allowlist)
         ? yield (leaseMs as (...args: any[]) => unknown)(provisional, workflow, transactionContext)
         : leaseMs) as number;
-      const leaseUntil = Date.now() + Math.max(1_000, requestedLease);
+      const leaseNow = Date.now();
+      let leaseUntil = leaseNow + Math.max(1_000, requestedLease);
+      if (kind === 'workflow-query') {
+        const query = candidate.query_id ? this.host.statement(`SELECT state, expires_at FROM workflow_queries
+          WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?`)
+          .get(candidate.query_id, candidate.namespace_id, candidate.workflow_id, candidate.run_id) as
+            { state: string; expires_at: number } | undefined : undefined;
+        if (!query || query.state !== 'pending' || query.expires_at <= leaseNow) {
+          if (query?.state === 'pending') {
+            this.host.statement(`UPDATE workflow_queries SET state = 'expired'
+              WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending'`)
+              .run(candidate.query_id, candidate.namespace_id, candidate.workflow_id, candidate.run_id);
+          }
+          this.host.statement(`UPDATE tasks SET state = 'completed', task_token = NULL,
+            lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
+            WHERE id = ? AND state IN ('queued', 'leased')`)
+            .run(candidate.id);
+          return undefined;
+        }
+        leaseUntil = Math.min(leaseUntil, query.expires_at);
+        if (leaseUntil <= Date.now()) {
+          if (query.expires_at <= Date.now()) {
+            this.host.statement(`UPDATE workflow_queries SET state = 'expired'
+              WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending'`)
+              .run(candidate.query_id, candidate.namespace_id, candidate.workflow_id, candidate.run_id);
+            this.host.statement(`UPDATE tasks SET state = 'completed', task_token = NULL,
+              lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
+              WHERE id = ? AND state IN ('queued', 'leased')`)
+              .run(candidate.id);
+          }
+          return undefined;
+        }
+      }
       const leasedUpdate = this.host.statement(`
         UPDATE tasks
         SET state = 'leased', task_token = ?, lease_owner = ?, lease_until = ?, attempt = attempt + 1,
           started_event_id = NULL, start_request_id = ''
-        WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))
+        WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?
+          AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
         RETURNING *
       `).get(token, owner, leaseUntil, candidate.id, now) as TaskRow | undefined;
       if (leasedUpdate) this.host.recordTaskQueueMetricEvent(namespaceId, taskQueue, kind, 'dispatch', now, candidate.priority_key, candidate.id);
@@ -597,7 +640,8 @@ export class SQLiteTaskLifecycleStore {
     const postCommitHistoryLimit = historyLimit ?? {};
     const transaction = this.host.db.transaction(() => {
       const row = this.host.db.prepare(`SELECT * FROM tasks
-        WHERE task_token = ? AND state = 'leased' AND lease_until > ?`)
+        WHERE task_token = ? AND state = 'leased'
+          AND (lease_until > ? OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`)
         .get(taskToken, now) as TaskRow | undefined;
       if (!row) return undefined;
       const task = leasedTask(row);
@@ -816,7 +860,8 @@ export class SQLiteTaskLifecycleStore {
   ): Promise<LeasedTaskStartResult | undefined> {
     const now = Date.now();
     const row = this.host.db.prepare(`SELECT * FROM tasks
-      WHERE task_token = ? AND state = 'leased' AND lease_until > ?`)
+      WHERE task_token = ? AND state = 'leased'
+          AND (lease_until > ? OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))`)
       .get(taskToken, now) as TaskRow | undefined;
     if (!row) return undefined;
     const task = leasedTask(row);
@@ -917,7 +962,8 @@ export class SQLiteTaskLifecycleStore {
   ): Promise<LeasedTaskStartResult | undefined> {
     if (!this.host.isHistoryShardOwner()) return undefined;
     if (!taskId || !taskToken || !requestId || !Number.isSafeInteger(attempt) || attempt < 1 ||
-      !Number.isSafeInteger(leaseUntil) || !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
+      !Number.isSafeInteger(leaseUntil) || leaseUntil <= Date.now() ||
+      !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
 
     const historyLimit: { exceeded?: WorkflowHistoryLimitExceededError } = {};
     const result = await this.withAsyncSqliteTransaction(async () => {
@@ -926,7 +972,8 @@ export class SQLiteTaskLifecycleStore {
       if (row.state === 'leased') {
         if (row.task_token === taskToken) {
           if (row.start_request_id && row.start_request_id !== requestId) return undefined;
-          if (row.lease_until === null || row.lease_until <= Date.now()) return undefined;
+          if (row.lease_until === null || (row.lease_until <= Date.now() &&
+            !((row.task_kind === 'workflow' || row.task_kind === 'activity') && row.started_event_id !== null))) return undefined;
           return this.startLeasedTaskAndAppendHistoryInTransactionAsync(
             taskToken, requestId, buildStartedEvent, asyncTaskStartTransactionContext(this.host.eventStore), historyLimit,
           );
@@ -1022,7 +1069,8 @@ export class SQLiteTaskLifecycleStore {
   ): LeasedTaskStartResult | undefined {
     if (!this.host.isHistoryShardOwner()) return undefined;
     if (!taskId || !taskToken || !requestId || !Number.isSafeInteger(attempt) || attempt < 1 ||
-      !Number.isSafeInteger(leaseUntil) || !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
+      !Number.isSafeInteger(leaseUntil) || leaseUntil <= Date.now() ||
+      !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
     const historyLimit: { exceeded?: WorkflowHistoryLimitExceededError } = {};
     const transaction = this.host.db.transaction(() => {
       const row = this.host.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow | undefined;
@@ -1030,7 +1078,8 @@ export class SQLiteTaskLifecycleStore {
       if (row.state === 'leased') {
         if (row.task_token === taskToken) {
           if (row.start_request_id && row.start_request_id !== requestId) return undefined;
-          if (row.lease_until === null || row.lease_until <= Date.now()) return undefined;
+          if (row.lease_until === null || (row.lease_until <= Date.now() &&
+            !((row.task_kind === 'workflow' || row.task_kind === 'activity') && row.started_event_id !== null))) return undefined;
           return this.startLeasedTaskAndAppendHistory(taskToken, requestId, buildStartedEvent, historyLimit);
         }
         if (!this.matchingTaskRevisionMatches(taskId, expectedMatchingRevision)) return undefined;
@@ -1073,12 +1122,14 @@ export class SQLiteTaskLifecycleStore {
   ): LeasedTask | undefined {
     if (!this.host.isHistoryShardOwner()) return undefined;
     if (!taskId || !taskToken || !requestId || !Number.isSafeInteger(attempt) || attempt < 1 ||
-      !Number.isSafeInteger(leaseUntil) || !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
+      !Number.isSafeInteger(leaseUntil) || leaseUntil <= Date.now() ||
+      !Number.isSafeInteger(expectedMatchingRevision) || expectedMatchingRevision < 1) return undefined;
     const transaction = this.host.db.transaction(() => {
       const row = this.host.db.prepare('SELECT * FROM tasks WHERE id = ? AND task_kind = ?')
         .get(taskId, expectedKind) as TaskRow | undefined;
       if (!row) return undefined;
       this.host.assertNamespaceCanProgress(row.namespace_id);
+      let queryExpiresAt: number | undefined;
       if (expectedKind === 'workflow-query') {
         const workflow = this.host.getWorkflow({
           namespaceId: row.namespace_id,
@@ -1086,10 +1137,49 @@ export class SQLiteTaskLifecycleStore {
           runId: row.run_id,
         });
         if (!workflow || workflow.status === 'terminated') return undefined;
+        const query = row.query_id ? this.host.db.prepare(`SELECT state, expires_at FROM workflow_queries
+          WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?`)
+          .get(row.query_id, row.namespace_id, row.workflow_id, row.run_id) as
+            { state: string; expires_at: number } | undefined : undefined;
+        if (!query || query.state !== 'pending' || query.expires_at <= Date.now()) {
+          if (query?.state === 'pending') {
+            this.host.db.prepare(`UPDATE workflow_queries SET state = 'expired'
+              WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending'`)
+              .run(row.query_id, row.namespace_id, row.workflow_id, row.run_id);
+          }
+          this.host.db.prepare(`UPDATE tasks SET state = 'completed', task_token = NULL,
+            lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
+            WHERE id = ? AND state IN ('queued', 'leased')`).run(taskId);
+          return undefined;
+        }
+        queryExpiresAt = query.expires_at;
+      }
+      const effectiveLeaseUntil = Math.min(leaseUntil, queryExpiresAt ?? Number.POSITIVE_INFINITY);
+      if (effectiveLeaseUntil <= Date.now()) {
+        if (queryExpiresAt !== undefined && queryExpiresAt <= Date.now() && row.query_id) {
+          this.host.db.prepare(`UPDATE workflow_queries SET state = 'expired'
+            WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending'`)
+            .run(row.query_id, row.namespace_id, row.workflow_id, row.run_id);
+          this.host.db.prepare(`UPDATE tasks SET state = 'completed', task_token = NULL,
+            lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
+            WHERE id = ? AND state IN ('queued', 'leased')`).run(taskId);
+        }
+        return undefined;
       }
       if (row.state === 'leased') {
         if (row.task_token === taskToken && row.start_request_id === requestId) {
           if (row.lease_until === null || row.lease_until <= Date.now()) return undefined;
+          const idempotentLeaseUntil = Math.min(
+            queryExpiresAt ?? Number.POSITIVE_INFINITY, Math.max(row.lease_until, leaseUntil),
+          );
+          if (idempotentLeaseUntil !== row.lease_until) {
+            const update = this.host.db.prepare(`UPDATE tasks SET lease_until = ?
+              WHERE id = ? AND state = 'leased' AND task_token = ? AND start_request_id = ? AND lease_until = ?`)
+              .run(idempotentLeaseUntil, taskId, taskToken, requestId, row.lease_until);
+            if (update.changes !== 1) return undefined;
+            const refreshed = this.host.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow;
+            return leasedTask(refreshed);
+          }
           return leasedTask(row);
         }
         if (row.lease_until === null || row.lease_until > Date.now()) return undefined;
@@ -1097,11 +1187,11 @@ export class SQLiteTaskLifecycleStore {
         return undefined;
       }
       if (!this.matchingTaskRevisionMatches(taskId, expectedMatchingRevision)) return undefined;
-      if (leaseUntil <= Date.now()) return undefined;
+      if (effectiveLeaseUntil <= Date.now()) return undefined;
       const update = this.host.db.prepare(`UPDATE tasks SET state = 'leased', task_token = ?, lease_owner = ?,
         lease_until = ?, attempt = ?, started_event_id = NULL, start_request_id = ?
         WHERE id = ? AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))`)
-        .run(taskToken, 'matching-service', leaseUntil, Math.max(row.attempt + 1, attempt), requestId, taskId, Date.now());
+        .run(taskToken, 'matching-service', effectiveLeaseUntil, Math.max(row.attempt + 1, attempt), requestId, taskId, Date.now());
       if (update.changes !== 1) return undefined;
       const leased = this.host.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow;
       const task = leasedTask(leased);
@@ -1113,9 +1203,17 @@ export class SQLiteTaskLifecycleStore {
   }
 
   getTaskByToken(taskToken: string): LeasedTask | undefined {
+    const now = Date.now();
     const row = this.host.db.prepare(`
-      SELECT * FROM tasks WHERE task_token = ? AND state = 'leased' AND lease_until > ?
-    `).get(taskToken, Date.now()) as TaskRow | undefined;
+      SELECT * FROM tasks WHERE task_token = ? AND state = 'leased'
+        AND (lease_until > ? OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL) OR
+          (task_kind = 'workflow-query' AND EXISTS (
+            SELECT 1 FROM workflow_queries AS query
+            WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+              AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+              AND query.state = 'pending' AND query.expires_at > ?
+          )))
+    `).get(taskToken, now, now) as TaskRow | undefined;
     return row ? leasedTask(row) : undefined;
   }
 
@@ -1181,7 +1279,8 @@ export class SQLiteTaskLifecycleStore {
   completeTask(taskToken: string): void {
     this.host.db.prepare(`
       UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
-      WHERE task_token = ? AND state = 'leased' AND lease_until > ?
+      WHERE task_token = ? AND state = 'leased'
+        AND (lease_until > ? OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL))
     `).run(taskToken, Date.now());
   }
 
@@ -1197,6 +1296,9 @@ export class SQLiteTaskLifecycleStore {
       activityExecutionStateUpdate, reportedProblemsUpdate, workflowTaskAttemptsSinceLastSuccessUpdate,
       mutation, workflowTaskHeartbeatStartedAtUpdate, clearBufferedWorkflowEvents, expectedBufferedWorkflowEvents,
     } = options;
+    const taskKey = options.taskKey ?? key;
+    const taskKeyDiffers = taskKey.namespaceId !== key.namespaceId || taskKey.workflowId !== key.workflowId ||
+      taskKey.runId !== key.runId;
     const timeoutInvalidation = invalidateTasks === undefined ? undefined
       : Array.isArray(invalidateTasks)
         ? invalidateTasks.length === 1 ? invalidateTasks[0] : undefined
@@ -1206,11 +1308,44 @@ export class SQLiteTaskLifecycleStore {
       timeoutInvalidation.startedEventId === undefined && timeoutInvalidation.attempt === undefined;
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const transaction = this.host.db.transaction(() => {
+      const taskLookupNow = Date.now();
       const task = this.host.statement(`
-        SELECT * FROM tasks WHERE task_token = ? AND state = 'leased' AND lease_until > ?
-      `).get(taskToken, Date.now()) as TaskRow | undefined;
-      if (!task) return false;
-      if (task.task_kind === 'workflow-query' || queryCompletions.length > 0) {
+        SELECT * FROM tasks WHERE task_token = ? AND state = 'leased'
+          AND (lease_until > ? OR (task_kind IN ('workflow', 'activity') AND started_event_id IS NOT NULL) OR
+            (task_kind = 'workflow-query' AND EXISTS (
+              SELECT 1 FROM workflow_queries AS query
+              WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+                AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+                AND query.state = 'pending' AND query.expires_at > ?
+            )))
+      `).get(taskToken, taskLookupNow, taskLookupNow) as TaskRow | undefined;
+      if (!task || task.namespace_id !== taskKey.namespaceId || task.workflow_id !== taskKey.workflowId ||
+        task.run_id !== taskKey.runId || (taskKeyDiffers && task.task_kind !== 'child-close')) return false;
+      const queryIdsToComplete = new Set(queryCompletions.map(query => query.queryId));
+      if (task.task_kind === 'workflow-query') {
+        if (!task.query_id) return false;
+        queryIdsToComplete.add(task.query_id);
+      }
+      const activeQueryIds = new Set<string>();
+      for (const queryId of queryIdsToComplete) {
+        const query = this.host.statement(`SELECT namespace_id, workflow_id, run_id, state, expires_at
+          FROM workflow_queries WHERE query_id = ?`)
+          .get(queryId) as {
+            namespace_id: string; workflow_id: string; run_id: string; state: string; expires_at: number;
+          } | undefined;
+        const isTaskQuery = task.task_kind === 'workflow-query' && queryId === task.query_id;
+        if (!query) {
+          if (isTaskQuery) return false;
+          continue;
+        }
+        if (query.namespace_id !== key.namespaceId || query.workflow_id !== key.workflowId || query.run_id !== key.runId) {
+          return false;
+        }
+        if (query.state === 'pending' && query.expires_at > Date.now()) activeQueryIds.add(queryId);
+      }
+      if (task.task_kind === 'workflow-query' && !activeQueryIds.has(task.query_id!)) return false;
+      const activeQueryCompletions = queryCompletions.filter(query => activeQueryIds.has(query.queryId));
+      if (task.task_kind === 'workflow-query' || activeQueryCompletions.length > 0) {
         const workflow = this.host.getWorkflow(key);
         if (!workflow || workflow.status === 'terminated') return false;
       }
@@ -1323,18 +1458,20 @@ export class SQLiteTaskLifecycleStore {
         throw new Error(`Workflow ${successorWorkflow.workflowId} already has a running execution`);
       }
       if (!historyLimitExceeded && successorWorkflow) this.host.carryWorkflowCallbacksInsideTransaction(key, successorWorkflow);
-      if (queryCompletions.length > 0) {
+      if (activeQueryCompletions.length > 0) {
         const completeQuery = this.host.statement(`
           UPDATE workflow_queries SET state = 'completed', result_data = ?
-          WHERE query_id = ? AND state = 'pending'
+          WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? AND state = 'pending'
         `);
         const completeQueryTask = this.host.statement(`
           UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
-          WHERE query_id = ? AND state IN ('queued', 'leased')
+          WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+            AND task_kind = 'workflow-query' AND state IN ('queued', 'leased')
         `);
-        for (const query of queryCompletions) {
-          completeQuery.run(Buffer.from(query.resultData), query.queryId);
-          completeQueryTask.run(query.queryId);
+        for (const query of activeQueryCompletions) {
+          completeQuery.run(Buffer.from(query.resultData), query.queryId,
+            key.namespaceId, key.workflowId, key.runId);
+          completeQueryTask.run(query.queryId, key.namespaceId, key.workflowId, key.runId);
         }
       }
       if (combineTimeoutInvalidation && timeoutInvalidation) {
@@ -1417,6 +1554,7 @@ export class SQLiteTaskLifecycleStore {
       UPDATE tasks
       SET state = 'queued', task_token = NULL, lease_owner = NULL, lease_until = NULL
       WHERE state = 'leased' AND lease_until <= ?
+        AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)
     `).run(now);
     return result.changes;
   }

@@ -63,6 +63,7 @@ import {
   historyEventVersion,
   historyEventVersionNumber,
   historyEventWithId,
+  historyEventsWithIds,
   historyEventWithVersion,
   historyVersionHistoryItems,
   isWorkflowTaskBufferableHistoryBatch,
@@ -3235,14 +3236,9 @@ export class SQLiteEventStore implements EventStore {
           .all(key.namespaceId, key.workflowId, key.runId) as Array<{ event_data: Buffer }>;
         if (bufferedRows.length > 0) {
           const eventIdOffset = bufferedRows.length;
-          const bufferedEvents = bufferedRows.map((row, index) =>
-            historyEventWithId(row.event_data, record.nextEventId + index));
-          eventsToAppend = [
-            ...bufferedEvents,
-            ...eventsToAppend.map(eventData => historyEventWithId(
-              eventData, historyEventId(eventData) + eventIdOffset,
-            )),
-          ];
+          eventsToAppend = historyEventsWithIds(
+            [...bufferedRows.map(row => new Uint8Array(row.event_data)), ...eventsToAppend], record.nextEventId,
+          );
           effectiveNewTasks = effectiveNewTasks.map(task =>
             task.kind === 'workflow' && task.namespaceId === key.namespaceId &&
               task.workflowId === key.workflowId && task.runId === key.runId &&

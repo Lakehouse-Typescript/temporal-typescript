@@ -11,6 +11,11 @@
 import { randomUUID } from 'node:crypto';
 import type { CassandraHistoryMatchingOutboxDispatcher } from './cassandra-history-matching-outbox.js';
 import type { CassandraHistoryTaskLease } from './cassandra-history-task-leases.js';
+import {
+  CassandraHistoryTaskDueIndexRebuildError,
+  type CassandraHistoryTaskPage,
+} from './cassandra-history-tasks.js';
+import { logCassandraHistoryTaskFailure } from './cassandra-history-task-logging.js';
 import { parseMatchingTaskSnapshotCursor, type MatchingTaskSnapshot, type TaskKind, type NewTask } from '../domain.js';
 import {
   decodeCassandraHistoryOutboundTask,
@@ -93,40 +98,7 @@ export function isCassandraInternalTransferTaskKind(kind: TaskKind | undefined):
     kind === 'external-signal' || kind === 'external-cancel';
 }
 
-const decodeFailureLogLimit = 20_000;
-const loggedDecodeFailureKeys = new Set<string>();
-
-/** Structured log for a History task that failed inside a processing loop; the loop continues. */
-export function logCassandraHistoryTaskFailure(
-  queue: 'transfer' | 'internal-transfer' | 'outbound' | 'timer',
-  phase: 'decode' | 'dispatch',
-  shardId: number,
-  taskId: bigint,
-  error: unknown,
-): void {
-  if (phase === 'decode') {
-    const key = `${queue}:${shardId}:${taskId}`;
-    if (loggedDecodeFailureKeys.has(key)) return;
-    loggedDecodeFailureKeys.add(key);
-    if (loggedDecodeFailureKeys.size > decodeFailureLogLimit) {
-      const oldestKey = loggedDecodeFailureKeys.values().next().value;
-      if (oldestKey !== undefined) loggedDecodeFailureKeys.delete(oldestKey);
-    }
-  }
-  const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
-  console.error(JSON.stringify({
-    level: 'error',
-    component: 'cassandra-history-task-processor',
-    message: 'History task processing failed',
-    queue,
-    phase,
-    shardId,
-    taskId: taskId.toString(),
-    error: error instanceof Error
-      ? { name: error.name, message: error.message, ...(typeof code === 'number' || typeof code === 'string' ? { code } : {}) }
-      : { message: String(error), ...(typeof code === 'number' || typeof code === 'string' ? { code } : {}) },
-  }));
-}
+export { logCassandraHistoryTaskFailure } from './cassandra-history-task-logging.js';
 
 /** Members of the owning store that this component reads; see CassandraPrimaryHistoryRuntimeHost. */
 export type CassandraPrimaryTaskProcessingHost = Pick<CassandraPrimaryHistoryRuntimeHost,
@@ -331,7 +303,16 @@ export class CassandraPrimaryTaskProcessing {
       pagesRead < maxHistoryTaskPagesPerPass; shardOffset += 1) {
       const shardId = ownedShards[(firstShard + shardOffset) % ownedShards.length]!;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
-      const dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'transfer');
+      let dueIndexComplete: boolean;
+      try {
+        dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'transfer');
+      } catch (error) {
+        if (!(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+        this.transferTaskCursors.set(shardId, 0n);
+        this.transferTaskPageCursors.delete(shardId);
+        this.transferTaskDuePageCursors.delete(shardId);
+        continue;
+      }
       let cursor = this.transferTaskCursors.get(shardId) ?? 0n;
       if (cursor >= maximumExclusiveHistoryTaskId - 1n) cursor = 0n;
       const pendingPage = this.transferTaskPageCursors.get(shardId);
@@ -348,18 +329,30 @@ export class CassandraPrimaryTaskProcessing {
       do {
         const pageLimit = Math.min(batchSize, limit - result.scanned);
         const previousPageToken = nextPageToken;
-        const page = dueIndexComplete
-          ? await this.host.historyTasks.getDueIndexedTasks(
-            shardId, rangeId, 'transfer', maximumAvailableAt, pageLimit, nextPageToken,
-          )
-          : await this.host.historyTasks.getTasks({
-            shardId,
-            kind: 'transfer',
-            minimumTaskId: queryMinimumTaskId,
-            maximumTaskId: maximumExclusiveHistoryTaskId,
-            pageSize: pageLimit,
-            ...(nextPageToken ? { nextPageToken } : {}),
-          });
+        let page: CassandraHistoryTaskPage;
+        try {
+          page = dueIndexComplete
+            ? await this.host.historyTasks.getDueIndexedTasks(
+              shardId, rangeId, 'transfer', maximumAvailableAt, pageLimit, nextPageToken,
+            )
+            : await this.host.historyTasks.getTasks({
+              shardId,
+              kind: 'transfer',
+              minimumTaskId: queryMinimumTaskId,
+              maximumTaskId: maximumExclusiveHistoryTaskId,
+              pageSize: pageLimit,
+              ...(nextPageToken ? { nextPageToken } : {}),
+            });
+        } catch (error) {
+          if (!dueIndexComplete || !(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+          this.transferTaskCursors.set(shardId, 0n);
+          this.transferTaskPageCursors.delete(shardId);
+          this.transferTaskDuePageCursors.delete(shardId);
+          cursor = 0n;
+          nextPageToken = undefined;
+          reachedEnd = true;
+          break;
+        }
         pagesRead += 1;
         if (page.tasks.length === 0) {
           nextPageToken = page.nextPageToken;
@@ -541,7 +534,16 @@ export class CassandraPrimaryTaskProcessing {
       const shardId = ownedShards[shardIndex]!;
       this.internalTransferTaskShardCursor = (shardIndex + 1) % ownedShards.length;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
-      const dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'transfer');
+      let dueIndexComplete: boolean;
+      try {
+        dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'transfer');
+      } catch (error) {
+        if (!(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+        this.internalTransferTaskCursors.set(shardId, 0n);
+        this.internalTransferTaskPageCursors.delete(shardId);
+        this.internalTransferTaskDuePageCursors.delete(shardId);
+        continue;
+      }
       let cursor = this.internalTransferTaskCursors.get(shardId) ?? 0n;
       if (cursor >= maximumExclusiveHistoryTaskId - 1n) cursor = 0n;
       const pendingPage = this.internalTransferTaskPageCursors.get(shardId);
@@ -558,18 +560,30 @@ export class CassandraPrimaryTaskProcessing {
       do {
         const previousPageToken = nextPageToken;
         const pageLimit = Math.min(batchSize, limit - result.scanned);
-        const page = dueIndexComplete
-          ? await this.host.historyTasks.getDueIndexedTasks(
-            shardId, rangeId, 'transfer', maximumAvailableAt, pageLimit, nextPageToken,
-          )
-          : await this.host.historyTasks.getTasks({
-            shardId,
-            kind: 'transfer',
-            minimumTaskId: queryMinimumTaskId,
-            maximumTaskId: maximumExclusiveHistoryTaskId,
-            pageSize: pageLimit,
-            ...(nextPageToken ? { nextPageToken } : {}),
-          });
+        let page: CassandraHistoryTaskPage;
+        try {
+          page = dueIndexComplete
+            ? await this.host.historyTasks.getDueIndexedTasks(
+              shardId, rangeId, 'transfer', maximumAvailableAt, pageLimit, nextPageToken,
+            )
+            : await this.host.historyTasks.getTasks({
+              shardId,
+              kind: 'transfer',
+              minimumTaskId: queryMinimumTaskId,
+              maximumTaskId: maximumExclusiveHistoryTaskId,
+              pageSize: pageLimit,
+              ...(nextPageToken ? { nextPageToken } : {}),
+            });
+        } catch (error) {
+          if (!dueIndexComplete || !(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+          this.internalTransferTaskCursors.set(shardId, 0n);
+          this.internalTransferTaskPageCursors.delete(shardId);
+          this.internalTransferTaskDuePageCursors.delete(shardId);
+          cursor = 0n;
+          nextPageToken = undefined;
+          reachedEnd = true;
+          break;
+        }
         pagesRead += 1;
         if (page.tasks.length === 0) {
           nextPageToken = page.nextPageToken;
@@ -738,7 +752,16 @@ export class CassandraPrimaryTaskProcessing {
       pagesRead < maxHistoryTaskPagesPerPass; shardOffset += 1) {
       const shardId = ownedShards[(firstShard + shardOffset) % ownedShards.length]!;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
-      const dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'outbound');
+      let dueIndexComplete: boolean;
+      try {
+        dueIndexComplete = await this.host.historyTasks.backfillDueIndex(shardId, rangeId, 'outbound');
+      } catch (error) {
+        if (!(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+        this.outboundTaskCursors.set(shardId, 0n);
+        this.outboundTaskPageCursors.delete(shardId);
+        this.outboundTaskDuePageCursors.delete(shardId);
+        continue;
+      }
       let cursor = this.outboundTaskCursors.get(shardId) ?? 0n;
       if (cursor >= maximumExclusiveHistoryTaskId - 1n) cursor = 0n;
       const pendingPage = this.outboundTaskPageCursors.get(shardId);
@@ -755,19 +778,31 @@ export class CassandraPrimaryTaskProcessing {
       do {
         const previousPageToken = nextPageToken;
         const pageLimit = Math.min(batchSize, limit - result.scanned);
-        const page = dueIndexComplete
-          ? await this.host.historyTasks.getDueIndexedTasks(
-            shardId, rangeId, 'outbound', maximumAvailableAt, pageLimit, nextPageToken,
-          )
-          : await this.host.historyTasks.getTasks({
-            shardId,
-            kind: 'history',
-            historyTaskType: 7,
-            minimumTaskId: queryMinimumTaskId,
-            maximumTaskId: maximumExclusiveHistoryTaskId,
-            pageSize: pageLimit,
-            ...(nextPageToken ? { nextPageToken } : {}),
-          });
+        let page: CassandraHistoryTaskPage;
+        try {
+          page = dueIndexComplete
+            ? await this.host.historyTasks.getDueIndexedTasks(
+              shardId, rangeId, 'outbound', maximumAvailableAt, pageLimit, nextPageToken,
+            )
+            : await this.host.historyTasks.getTasks({
+              shardId,
+              kind: 'history',
+              historyTaskType: 7,
+              minimumTaskId: queryMinimumTaskId,
+              maximumTaskId: maximumExclusiveHistoryTaskId,
+              pageSize: pageLimit,
+              ...(nextPageToken ? { nextPageToken } : {}),
+            });
+        } catch (error) {
+          if (!dueIndexComplete || !(error instanceof CassandraHistoryTaskDueIndexRebuildError)) throw error;
+          this.outboundTaskCursors.set(shardId, 0n);
+          this.outboundTaskPageCursors.delete(shardId);
+          this.outboundTaskDuePageCursors.delete(shardId);
+          cursor = 0n;
+          nextPageToken = undefined;
+          reachedEnd = true;
+          break;
+        }
         pagesRead += 1;
         if (page.tasks.length === 0) {
           nextPageToken = page.nextPageToken;

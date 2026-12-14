@@ -155,9 +155,11 @@ export class SQLiteTaskQueueStore {
     const kindPlaceholders = kinds.map(() => '?').join(', ');
     const backlog = this.host.db.prepare(`SELECT priority_key,
         SUM(CASE WHEN (state = 'queued' AND available_at <= ?) OR
-          (state = 'leased' AND lease_until <= ? AND available_at <= ?) THEN 1 ELSE 0 END) AS backlog_count,
+          (state = 'leased' AND lease_until <= ? AND available_at <= ?
+            AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)) THEN 1 ELSE 0 END) AS backlog_count,
         MIN(CASE WHEN (state = 'queued' AND available_at <= ?) OR
-          (state = 'leased' AND lease_until <= ? AND available_at <= ?) THEN created_at END) AS oldest_backlog_at
+          (state = 'leased' AND lease_until <= ? AND available_at <= ?
+            AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)) THEN created_at END) AS oldest_backlog_at
       FROM tasks
       WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind IN (${kindPlaceholders})
       GROUP BY priority_key`)
@@ -262,7 +264,8 @@ export class SQLiteTaskQueueStore {
       const queueTasks = this.host.db.prepare(`SELECT * FROM tasks
         WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind IN (${kindPlaceholders})
           AND ((state = 'queued' AND available_at <= ?) OR
-            (state = 'leased' AND lease_until <= ? AND available_at <= ?))`);
+            (state = 'leased' AND lease_until <= ? AND available_at <= ?
+              AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))`);
       for (const row of queueTasks.iterate(namespaceId, taskQueue, ...kinds, now, now, now) as IterableIterator<TaskRow>) {
         if (!await isEligible(row)) continue;
         const stats = getStats(row.priority_key);
@@ -332,7 +335,8 @@ export class SQLiteTaskQueueStore {
     const queueTasks = this.host.db.prepare(`SELECT * FROM tasks
       WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind IN (${kindPlaceholders})
         AND ((state = 'queued' AND available_at <= ?) OR
-          (state = 'leased' AND lease_until <= ? AND available_at <= ?))`);
+          (state = 'leased' AND lease_until <= ? AND available_at <= ?
+            AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))`);
     for (const row of queueTasks.iterate(namespaceId, taskQueue, ...kinds, now, now, now) as IterableIterator<TaskRow>) {
       if (!isEligible(row)) continue;
       const stats = getStats(row.priority_key);

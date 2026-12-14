@@ -79,6 +79,18 @@ export type CassandraPrimaryTaskLifecycleHost = Pick<CassandraPrimaryHistoryRunt
 export class CassandraPrimaryTaskLifecycle {
   constructor(private readonly host: CassandraPrimaryTaskLifecycleHost) {}
 
+  private async isCurrentStartedActivityAttempt(task: LeasedTask, taskToken: string): Promise<boolean> {
+    const scheduledEventId = task.scheduledEventId;
+    if (task.kind !== 'activity' || typeof scheduledEventId !== 'number' ||
+      !Number.isSafeInteger(scheduledEventId) || scheduledEventId < 1) {
+      return false;
+    }
+    const executionState = await this.host.getActivityExecutionState(task, scheduledEventId);
+    return Boolean(executionState && executionState.state === 'started' &&
+      executionState.attempt === task.attempt &&
+      (executionState.workerTaskToken === undefined || executionState.workerTaskToken === taskToken));
+  }
+
   private activityResetStateStatements(
     key: WorkflowKey,
     mutation: CompleteTaskOptions['mutation'],
@@ -230,7 +242,20 @@ export class CassandraPrimaryTaskLifecycle {
     }
     const reader = this.host.matchingTaskStartReader?.getLeasedTaskSnapshotForStartByToken;
     if (!reader) return undefined;
-    return (await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now()))?.task;
+    const leased = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now(), true, true);
+    if (!leased) return undefined;
+    if (leased.task.kind === 'activity' && leased.task.leaseUntil <= Date.now() &&
+      !(await this.isCurrentStartedActivityAttempt(leased.task, taskToken))) return undefined;
+    if (leased.task.kind !== 'workflow-query') return leased.task;
+    const query = leased.task.queryId ? await this.host.getWorkflowQuery(leased.task.queryId) : undefined;
+    if (!query || query.state !== 'pending' || query.expiresAt <= Date.now() ||
+      query.namespaceId !== leased.task.namespaceId || query.workflowId !== leased.task.workflowId ||
+      query.runId !== leased.task.runId ||
+      query.historyShardId !== leased.snapshot.historyShardId || !leased.snapshot.temporalTaskId ||
+      await this.host.matchingOutbox.hasNewerSnapshot(
+        query.historyShardId, leased.snapshot.temporalTaskId, leased.snapshot.revision,
+      )) return undefined;
+    return leased.task;
   }
 
   async getNexusTaskByToken(taskToken: string): Promise<LeasedTask | undefined> {
@@ -313,20 +338,25 @@ export class CassandraPrimaryTaskLifecycle {
       activityExecutionStateUpdate, reportedProblemsUpdate, workflowTaskAttemptsSinceLastSuccessUpdate,
       mutation, workflowTaskHeartbeatStartedAtUpdate, clearBufferedWorkflowEvents, expectedBufferedWorkflowEvents,
     } = options;
+    const taskKey = options.taskKey ?? key;
+    const taskKeyDiffers = taskKey.namespaceId !== key.namespaceId || taskKey.workflowId !== key.workflowId ||
+      taskKey.runId !== key.runId;
     if (!taskToken) return false;
     if (taskToken.startsWith(CASSANDRA_HISTORY_TASK_TOKEN_PREFIX)) {
       const locator = parseCassandraHistoryTaskLeaseToken(taskToken);
       if (!locator) return false;
       const lease = await this.host.historyTaskLeases.getByToken(taskToken);
       if (!lease || lease.historyShardId !== locator.historyShardId ||
-        lease.namespaceId !== key.namespaceId || lease.workflowId !== key.workflowId || lease.runId !== key.runId) {
+        lease.namespaceId !== taskKey.namespaceId || lease.workflowId !== taskKey.workflowId || lease.runId !== taskKey.runId ||
+        (taskKeyDiffers && lease.kind !== 'child-close')) {
         return false;
       }
       return this.completeHistoryTaskAndAppendHistory(lease, key, events, options);
     }
+    if (taskKeyDiffers) return false;
     const reader = this.host.matchingTaskStartReader?.getLeasedTaskSnapshotForStartByToken;
     if (!reader) throw new Error('Cassandra Matching task completion snapshot reader is not configured');
-    const leased = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now());
+    const leased = await reader.call(this.host.matchingTaskStartReader, taskToken, Date.now(), true, true);
     if (!leased || leased.task.taskToken !== taskToken || leased.snapshot.state !== 'leased' ||
       leased.task.namespaceId !== key.namespaceId || leased.task.workflowId !== key.workflowId ||
       leased.task.runId !== key.runId) return false;
@@ -339,7 +369,21 @@ export class CassandraPrimaryTaskLifecycle {
     if (temporalTaskId < 1n) return false;
 
     return this.host.withWorkflowWriteLock(key, async () => {
+      const currentLease = await reader.call(
+        this.host.matchingTaskStartReader, taskToken, Date.now(),
+        leased.task.kind === 'workflow-query', leased.task.kind === 'activity',
+      );
+      if (!currentLease || currentLease.task.taskToken !== taskToken || currentLease.task.kind !== leased.task.kind) {
+        return false;
+      }
+      if (currentLease.task.namespaceId !== key.namespaceId || currentLease.task.workflowId !== key.workflowId ||
+        currentLease.task.runId !== key.runId || currentLease.task.queryId !== leased.task.queryId) return false;
+      if (currentLease.task.kind === 'activity' && currentLease.task.leaseUntil <= Date.now() &&
+        !(await this.isCurrentStartedActivityAttempt(currentLease.task, taskToken))) return false;
       if (await this.host.matchingOutbox.hasCompletedSnapshot(shardId, temporalTaskId)) return false;
+      if (leased.task.kind === 'workflow-query' && await this.host.matchingOutbox.hasNewerSnapshot(
+        shardId, temporalTaskId, currentLease.snapshot.revision,
+      )) return false;
       const workflow = await this.host.getWorkflow(key);
       if (!workflow || ((leased.task.kind === 'workflow-query' || queryCompletions.length > 0) &&
         workflow.status === 'terminated')) return false;
@@ -347,7 +391,9 @@ export class CassandraPrimaryTaskLifecycle {
         const queryId = leased.task.queryId;
         if (!queryId || queryCompletions.length !== 1 || queryCompletions[0]?.queryId !== queryId) return false;
         const query = await this.host.workflowQueries.get(queryId);
-        if (!query || query.state !== 'pending' || query.historyShardId !== shardId) return false;
+        if (!query || query.state !== 'pending' || query.expiresAt <= Date.now() ||
+          query.namespaceId !== key.namespaceId || query.workflowId !== key.workflowId || query.runId !== key.runId ||
+          query.historyShardId !== shardId) return false;
       }
 
       const invalidations = invalidateTasks === undefined
@@ -362,7 +408,7 @@ export class CassandraPrimaryTaskLifecycle {
       const invalidationMutations = await this.host.prepareTaskInvalidationMutations(
         key,
         invalidations,
-        [completedMatchingTaskSnapshot(leased.snapshot)],
+        [completedMatchingTaskSnapshot(currentLease.snapshot)],
       );
       const activityPauseMutation = await this.host.prepareActivityPauseCompletionMutation(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
@@ -460,11 +506,18 @@ export class CassandraPrimaryTaskLifecycle {
       activityExecutionStateUpdate, reportedProblemsUpdate, workflowTaskAttemptsSinceLastSuccessUpdate,
       mutation, workflowTaskHeartbeatStartedAtUpdate, clearBufferedWorkflowEvents, expectedBufferedWorkflowEvents,
     } = options;
+    const taskKey = options.taskKey ?? key;
+    const taskKeyDiffers = taskKey.namespaceId !== key.namespaceId || taskKey.workflowId !== key.workflowId ||
+      taskKey.runId !== key.runId;
     return this.host.withWorkflowWriteLock(key, async () => {
       const currentLease = await this.host.historyTaskLeases.getByToken(lease.taskToken);
-      if (!currentLease) return false;
+      if (!currentLease || currentLease.namespaceId !== taskKey.namespaceId ||
+        currentLease.workflowId !== taskKey.workflowId || currentLease.runId !== taskKey.runId ||
+        (taskKeyDiffers && currentLease.kind !== 'child-close')) return false;
       const leasedTask = await this.host.getLeasedHistoryTask(currentLease);
-      if (!leasedTask || !await this.host.getWorkflow(key)) return false;
+      if (!leasedTask || (leasedTask.namespaceId !== taskKey.namespaceId || leasedTask.workflowId !== taskKey.workflowId ||
+        leasedTask.runId !== taskKey.runId) || (taskKeyDiffers && leasedTask.kind !== 'child-close') ||
+        !await this.host.getWorkflow(key)) return false;
       const invalidations = invalidateTasks === undefined
         ? [] : Array.isArray(invalidateTasks) ? [...invalidateTasks] : [invalidateTasks];
       if (replaceActivityTimeoutsForScheduledEventId !== undefined) {
@@ -501,7 +554,7 @@ export class CassandraPrimaryTaskLifecycle {
         ...(reportedProblemsUpdate === undefined ? {} : { reportedProblemsUpdate }),
         ...(expectedBufferedWorkflowEvents === undefined ? {} : { expectedBufferedWorkflowEvents }),
         ...(clearBufferedWorkflowEvents ? { clearBufferedWorkflowEvents: true } : {}),
-        taskLeaseCompletion: currentLease,
+        ...(taskKeyDiffers ? {} : { taskLeaseCompletion: currentLease }),
         additionalStatements: [
           ...queryStatements,
           ...activityExecutionRequestDataStatements,
@@ -522,12 +575,15 @@ export class CassandraPrimaryTaskLifecycle {
         newTasks,
         status,
         undefined,
-        [leasedTask, ...invalidationMutations.deleteTasks, ...(activityPauseMutation?.deleteTasks ?? [])],
+        [...(taskKeyDiffers ? [] : [leasedTask]), ...invalidationMutations.deleteTasks,
+          ...(activityPauseMutation?.deleteTasks ?? [])],
         invalidationMutations.matchingTaskSnapshots,
         activityExecutionStateUpdate,
         mutableStateUpdate,
       );
-      return result === 'appended';
+      if (result !== 'appended') return false;
+      if (taskKeyDiffers) await this.completeTask(currentLease.taskToken);
+      return true;
     });
   }
 
@@ -595,16 +651,32 @@ export class CassandraPrimaryTaskLifecycle {
     appendStartedEvent = true,
     queueConfigOverrides?: Record<string, unknown>,
   ): Promise<{ task: LeasedTask; workflow: WorkflowRecord; eventId: number; eventData: Uint8Array } | undefined> {
-    if (!isMatchingTaskKind(kind) || !this.host.matchingTaskStartReader?.leaseTask ||
-      !this.host.matchingTaskStartReader.getLeasedTaskSnapshotForStart) return undefined;
+    const matchingReader = this.host.matchingTaskStartReader;
+    if (!isMatchingTaskKind(kind) || !matchingReader?.leaseTask ||
+      !matchingReader.getLeasedTaskSnapshotForStart) return undefined;
     const taskLeaseMs = typeof leaseMs === 'number' ? leaseMs : 60_000;
-    const leaseTask = this.host.matchingTaskStartReader.leaseTask;
+    const leaseTask = matchingReader.leaseTask;
     const eligible = async (task: LeasedTask): Promise<{ eligible: boolean; leaseMs?: number }> => {
       if (task.historyShardId === undefined || !await this.host.ownsHistoryShard(task.historyShardId)) {
         return { eligible: false };
       }
       const workflow = await this.host.getWorkflow(task);
       if (!workflow) return { eligible: false };
+      let queryExpiresAt: number | undefined;
+      if (task.kind === 'workflow-query') {
+        const query = task.queryId ? await this.host.getWorkflowQuery(task.queryId) : undefined;
+        if (!query || query.state !== 'pending') return { eligible: false };
+        if (query.expiresAt <= Date.now()) {
+          await this.host.expireWorkflowQuery(query.queryId);
+          return { eligible: false };
+        }
+        if (query.namespaceId !== task.namespaceId || query.workflowId !== task.workflowId ||
+          query.runId !== task.runId || query.historyShardId !== task.historyShardId || !task.temporalTaskId ||
+          task.matchingTaskRevision === undefined || await this.host.matchingOutbox.hasNewerSnapshot(
+            query.historyShardId, task.temporalTaskId, task.matchingTaskRevision,
+          )) return { eligible: false };
+        queryExpiresAt = query.expiresAt;
+      }
       const transaction = this.taskStartTransactionContext();
       const accepted = canLease ? await canLease(task, workflow, transaction) : true;
       if (!accepted) return { eligible: false };
@@ -612,7 +684,8 @@ export class CassandraPrimaryTaskLifecycle {
       if (!Number.isFinite(duration) || duration <= 0) {
         throw new RangeError('Cassandra Matching task lease duration must be positive');
       }
-      return { eligible: true, leaseMs: duration };
+      return { eligible: true, leaseMs: queryExpiresAt === undefined
+        ? duration : Math.min(duration, Math.max(1, queryExpiresAt - Date.now())) };
     };
     const leasedTask = await leaseTask.call(this.host.matchingTaskStartReader, {
       namespaceId,
@@ -625,8 +698,61 @@ export class CassandraPrimaryTaskLifecycle {
       eligibleAsync: eligible,
     });
     if (!leasedTask || !leasedTask.taskToken || leasedTask.matchingTaskRevision === undefined) return undefined;
-    const leased = await this.host.matchingTaskStartReader.getLeasedTaskSnapshotForStart.call(
-      this.host.matchingTaskStartReader,
+    if (leasedTask.kind === 'workflow-query') {
+      if (!leasedTask.queryId || leasedTask.historyShardId === undefined || !leasedTask.temporalTaskId) return undefined;
+      const key = { namespaceId: leasedTask.namespaceId, workflowId: leasedTask.workflowId, runId: leasedTask.runId };
+      const getLeasedTask = matchingReader.getLeasedTaskForStart;
+      let expiredQueryId: string | undefined;
+      const queryLease = await this.host.withWorkflowWriteLock(key, async () => {
+        await this.host.namespaces.assertNamespaceCanProgress(key.namespaceId);
+        const current = await getLeasedTask.call(
+          matchingReader, leasedTask.id, leasedTask.taskToken, leasedTask.matchingTaskRevision!, Date.now(),
+        );
+        if (!current || current.kind !== 'workflow-query' || current.queryId !== leasedTask.queryId ||
+          current.taskToken !== leasedTask.taskToken || current.matchingTaskRevision !== leasedTask.matchingTaskRevision ||
+          current.temporalTaskId !== leasedTask.temporalTaskId || current.historyShardId !== leasedTask.historyShardId ||
+          current.namespaceId !== key.namespaceId || current.workflowId !== key.workflowId || current.runId !== key.runId) {
+          return undefined;
+        }
+        const query = await this.host.getWorkflowQuery(current.queryId!);
+        if (!query || query.state !== 'pending' || query.namespaceId !== current.namespaceId ||
+          query.workflowId !== current.workflowId || query.runId !== current.runId ||
+          query.historyShardId !== current.historyShardId) return undefined;
+        if (query.expiresAt <= Date.now()) {
+          expiredQueryId = query.queryId;
+          return undefined;
+        }
+        if (await this.host.matchingOutbox.hasNewerSnapshot(
+          query.historyShardId, current.temporalTaskId!, current.matchingTaskRevision!,
+        )) {
+          await matchingReader.completeTaskByToken?.call(matchingReader, current.taskToken);
+          return undefined;
+        }
+        const effectiveLeaseUntil = Math.min(current.leaseUntil, query.expiresAt);
+        if (effectiveLeaseUntil <= Date.now()) {
+          if (query.expiresAt <= Date.now()) expiredQueryId = query.queryId;
+          return undefined;
+        }
+        const setLeaseUntil = matchingReader.setWorkflowQueryTaskLeaseUntil;
+        if (effectiveLeaseUntil !== current.leaseUntil && (!setLeaseUntil || !await setLeaseUntil.call(
+          matchingReader, current.taskToken, query.queryId, effectiveLeaseUntil,
+        ))) {
+          if (query.expiresAt <= Date.now()) expiredQueryId = query.queryId;
+          return undefined;
+        }
+        const leased = await matchingReader.getLeasedTaskSnapshotForStart!.call(
+          matchingReader, current.id, current.taskToken, current.matchingTaskRevision!, Date.now(),
+        );
+        if (!leased) return undefined;
+        const workflow = await this.host.getWorkflow(leased.task);
+        if (!workflow) return undefined;
+        return { task: leased.task, workflow, eventId: 0, eventData: new Uint8Array() };
+      });
+      if (expiredQueryId) await this.host.expireWorkflowQuery(expiredQueryId);
+      return queryLease;
+    }
+    const leased = await matchingReader.getLeasedTaskSnapshotForStart.call(
+      matchingReader,
       leasedTask.id,
       leasedTask.taskToken,
       leasedTask.matchingTaskRevision,
@@ -666,7 +792,60 @@ export class CassandraPrimaryTaskLifecycle {
     if (!task || task.kind !== expectedKind || task.attempt < attempt ||
       task.historyShardId === undefined || !await this.host.ownsHistoryShard(task.historyShardId)) return undefined;
     await this.host.namespaces.assertNamespaceCanProgress(task.namespaceId);
-    return task;
+    if (expectedKind !== 'workflow-query') return task;
+    const initialQuery = task.queryId ? await this.host.getWorkflowQuery(task.queryId) : undefined;
+    if (!initialQuery || initialQuery.state !== 'pending' || initialQuery.namespaceId !== task.namespaceId ||
+      initialQuery.workflowId !== task.workflowId || initialQuery.runId !== task.runId ||
+      initialQuery.historyShardId !== task.historyShardId) return undefined;
+    if (initialQuery.expiresAt <= now) {
+      await this.host.expireWorkflowQuery(initialQuery.queryId);
+      return undefined;
+    }
+    const key = { namespaceId: task.namespaceId, workflowId: task.workflowId, runId: task.runId };
+    let expiredQueryId: string | undefined;
+    const queryLease = await this.host.withWorkflowWriteLock(key, async () => {
+      await this.host.namespaces.assertNamespaceCanProgress(key.namespaceId);
+      const current = await getLeasedTask.call(
+        this.host.matchingTaskStartReader, taskId, taskToken, expectedMatchingRevision, Date.now(),
+      );
+      if (!current || current.kind !== 'workflow-query' || current.queryId !== task.queryId ||
+        current.matchingTaskRevision !== expectedMatchingRevision || !current.temporalTaskId ||
+        current.historyShardId !== task.historyShardId || current.namespaceId !== key.namespaceId ||
+        current.workflowId !== key.workflowId || current.runId !== key.runId) return undefined;
+      const query = await this.host.getWorkflowQuery(current.queryId!);
+      if (!query || query.state !== 'pending' || query.namespaceId !== current.namespaceId ||
+        query.workflowId !== current.workflowId || query.runId !== current.runId ||
+        query.historyShardId !== current.historyShardId) return undefined;
+      if (query.expiresAt <= Date.now()) {
+        expiredQueryId = query.queryId;
+        return undefined;
+      }
+      if (await this.host.matchingOutbox.hasNewerSnapshot(
+        query.historyShardId, current.temporalTaskId, current.matchingTaskRevision!,
+      )) {
+        await this.host.matchingTaskStartReader?.completeTaskByToken?.call(
+          this.host.matchingTaskStartReader, taskToken,
+        );
+        return undefined;
+      }
+      const effectiveLeaseUntil = Math.min(leaseUntil, current.leaseUntil, query.expiresAt);
+      if (effectiveLeaseUntil <= Date.now()) {
+        if (query.expiresAt <= Date.now()) expiredQueryId = query.queryId;
+        return undefined;
+      }
+      if (effectiveLeaseUntil !== current.leaseUntil) {
+        const setLeaseUntil = this.host.matchingTaskStartReader?.setWorkflowQueryTaskLeaseUntil;
+        if (!setLeaseUntil || !await setLeaseUntil.call(
+          this.host.matchingTaskStartReader, taskToken, query.queryId, effectiveLeaseUntil, now,
+        )) {
+          if (query.expiresAt <= Date.now()) expiredQueryId = query.queryId;
+          return undefined;
+        }
+      }
+      return { ...current, leaseUntil: effectiveLeaseUntil };
+    });
+    if (expiredQueryId) await this.host.expireWorkflowQuery(expiredQueryId);
+    return queryLease;
   }
 
   async startQueuedTaskAndAppendHistory(

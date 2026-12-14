@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -668,10 +669,10 @@ export function authorizationConfigured(provider: AuthorizationProvider | undefi
   return provider !== undefined;
 }
 
-/** Records failed authentications per peer host and blocks a peer that keeps failing. */
+/** Records failed authentications under a bounded caller key and blocks a key that keeps failing. */
 export interface FailedAuthenticationLimiter {
-  isExhausted(peerKey: string): boolean;
-  record(peerKey: string): void;
+  isExhausted(key: string): boolean;
+  record(key: string): void;
 }
 
 export function failedAuthenticationLimiterFromEnvironment(): FailedAuthenticationLimiter | undefined {
@@ -695,33 +696,52 @@ export function defaultFailedAuthenticationLimiter(): FailedAuthenticationLimite
   return sharedFailedAuthenticationLimiter;
 }
 
+/** Keeps invalid credentials behind the same proxy from sharing one failure bucket. */
+export function authenticationFailureRateLimitKey(
+  context: AuthorizationContext,
+  fallbackPeerKey = peerHost(context.peer),
+): string {
+  const credentialHeaders = ['authorization', 'x-api-key', 'api-key', 'x-auth-token', 'x-access-token'];
+  const credentials = credentialHeaders.flatMap(name =>
+    context.metadata.get(name).map(value => [name, value] as const));
+  if (credentials.length === 0) return `peer:${fallbackPeerKey}`;
+  const digest = createHash('sha256');
+  for (const [name, value] of credentials) {
+    digest.update(name);
+    digest.update('\0');
+    digest.update(value);
+    digest.update('\0');
+  }
+  return `credential:${digest.digest('hex')}`;
+}
+
 function tooManyAuthenticationFailures(): RpcError {
   return new RpcError(status.RESOURCE_EXHAUSTED, 'Too many failed authentication attempts; retry later');
 }
 
 /**
- * Authenticates a request, rejecting peers that exceeded the failed-authentication budget before the provider
- * runs (so failing callers cannot hammer the provider or its key server) and charging each failure to the peer.
+ * Authenticates a request, rejecting callers that exceeded the failed-authentication budget before the provider
+ * runs (so failing callers cannot hammer the provider or its key server) and charging each failure to the key.
  */
 export async function authenticateRequest(
   provider: AuthorizationProvider,
   context: AuthorizationContext,
   limiter: FailedAuthenticationLimiter | undefined = defaultFailedAuthenticationLimiter(),
-  peerKey: string = peerHost(context.peer),
+  limiterKey: string = peerHost(context.peer),
 ): Promise<AuthorizationClaims> {
-  if (limiter?.isExhausted(peerKey)) throw tooManyAuthenticationFailures();
+  if (limiter?.isExhausted(limiterKey)) throw tooManyAuthenticationFailures();
   let claims: AuthorizationClaims | null;
   try {
     claims = await provider.authenticate(context);
   } catch (error) {
     if (error instanceof RpcError) {
-      if (error.code === status.UNAUTHENTICATED) limiter?.record(peerKey);
+      if (error.code === status.UNAUTHENTICATED) limiter?.record(limiterKey);
       throw error;
     }
     throw new RpcError(status.UNAVAILABLE, 'Authentication provider failed');
   }
   if (!claims) {
-    limiter?.record(peerKey);
+    limiter?.record(limiterKey);
     throw invalidToken();
   }
   return claims;
@@ -774,7 +794,9 @@ export function authorizeServiceHandlers(
       };
       void Promise.resolve().then(async () => {
         if (call.cancelled) throw new RpcError(status.CANCELLED, 'Request was cancelled');
-        const claims = await authenticateRequest(provider, context, failedAuthenticationLimiter);
+        const claims = await authenticateRequest(
+          provider, context, failedAuthenticationLimiter, authenticationFailureRateLimitKey(context),
+        );
         if (call.cancelled) throw new RpcError(status.CANCELLED, 'Request was cancelled');
         let decision: AuthorizationDecision;
         try {

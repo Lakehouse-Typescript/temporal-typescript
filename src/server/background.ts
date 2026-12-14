@@ -96,6 +96,12 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       const taskQueueUserDataReplicationDepth = matchingTaskQueue
         ? await matchingTaskQueue.getTaskQueueUserDataReplicationOutboxDepth(snapshotAt)
         : undefined;
+      const ownedHistoryShards = asyncStore
+        ? await asyncStore.listOwnedHistoryShardIds().catch(error => {
+          reportUnexpectedError(error, 'History shard ownership metrics snapshot');
+          return undefined;
+        })
+        : undefined;
       const depths: Record<string, number> = {};
       for (const [queue, depth] of Object.entries(historyDepths)) {
         if (typeof depth === 'number') depths[queue] = depth;
@@ -105,6 +111,7 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
         depths.task_queue_user_data_replication_outbox = taskQueueUserDataReplicationDepth;
       }
       prometheusMetrics.recordBackgroundQueueSnapshot(depths, snapshotAt);
+      if (ownedHistoryShards) prometheusMetrics.recordHistoryShardsOwned(ownedHistoryShards.length);
     }).catch(error => {
       prometheusMetrics.recordBackgroundQueueSnapshotFailure();
       reportUnexpectedError(error, 'background queue metrics snapshot');

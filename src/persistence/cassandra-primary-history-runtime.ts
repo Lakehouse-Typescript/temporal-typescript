@@ -367,6 +367,8 @@ export interface CassandraPrimaryHistoryRuntimeOptions {
     getLeasedTaskSnapshotForStartByToken?(
       taskToken: string,
       now?: number,
+      allowExpiredWorkflowQuery?: boolean,
+      allowExpiredActivity?: boolean,
     ): Promise<{ task: LeasedTask; snapshot: MatchingTaskSnapshot } | undefined>;
     reserveTaskStart?(
       taskId: string,
@@ -387,6 +389,14 @@ export interface CassandraPrimaryHistoryRuntimeOptions {
       key: WorkflowKey,
       scheduledEventId: number,
       leaseMs: number,
+      now?: number,
+      allowExpiredLeasedActivity?: boolean,
+    ): Promise<boolean>;
+    setWorkflowQueryTaskLeaseUntil?(
+      taskToken: string,
+      queryId: string,
+      leaseUntil: number,
+      now?: number,
     ): Promise<boolean>;
   };
 }

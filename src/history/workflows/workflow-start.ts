@@ -55,11 +55,11 @@ import {
   failureIsRetryable,
   isPositiveProtoDuration,
   normalizeProtoDuration,
-  validateAndCapRetryPolicy,
   validateTaskPriority,
   workflowPriorityFromHistory,
   workflowStartDelayTask,
   workflowRunTimeoutDeadline,
+  workflowTaskTimeoutForRun,
   workflowStatus,
   zeroProtoDuration,
 } from './workflow-service-support.js';
@@ -263,9 +263,7 @@ export class WorkflowStarts {
         reusePolicies.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING,
       ],
     );
-    const retryPolicy = parent
-      ? this.host.workflowRetryPolicyWithDefaults(request.retryPolicy ?? undefined)
-      : validateAndCapRetryPolicy(request.retryPolicy);
+    const retryPolicy = this.host.workflowRetryPolicyWithDefaults(request.retryPolicy ?? undefined);
     request.searchAttributes = await this.host.mapSearchAttributePayloads(
       namespace.id, request.searchAttributes, 'to-field', 'searchAttributes',
     );
@@ -344,13 +342,7 @@ export class WorkflowStarts {
       ? 0
       : Math.max(0, durationMilliseconds(workflowStartDelay));
     // As in Temporal (overrideWorkflowTaskTimeout): default 10s, capped at 120s and at the run timeout.
-    const workflowRunTimeoutMs = durationMilliseconds(workflowRunTimeout);
-    const requestedWorkflowTaskTimeoutMs = durationMilliseconds(workflowTaskTimeoutInput);
-    const workflowTaskTimeout = durationSeconds(Math.min(
-      requestedWorkflowTaskTimeoutMs > 0 ? requestedWorkflowTaskTimeoutMs : 10_000,
-      120_000,
-      workflowRunTimeoutMs > 0 ? workflowRunTimeoutMs : Number.POSITIVE_INFINITY,
-    ));
+    const workflowTaskTimeout = workflowTaskTimeoutForRun(workflowTaskTimeoutInput, workflowRunTimeout);
     const key = { namespaceId: namespace.id, workflowId, runId };
     const startedEvent = historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 'workflowExecutionStartedEventAttributes', {
       workflowType: { name: workflowType },
@@ -882,8 +874,7 @@ export class WorkflowStarts {
       namespaceRetentionMilliseconds,
     );
     // Decoded seconds are Long objects; normalize to plain numbers.
-    const workflowTaskTimeout = started?.workflowTaskTimeout
-      ? durationSeconds(durationMilliseconds(started.workflowTaskTimeout)) : durationSeconds(10_000);
+    const workflowTaskTimeout = workflowTaskTimeoutForRun(started?.workflowTaskTimeout, workflowRunTimeout);
     const versioningInheritance = this.host.workflowVersioningInheritance(record, history, taskQueue, 'cron');
     const { versioningRevisionNumber, ...versioningEventAttributes } = versioningInheritance;
     const key = { namespaceId: record.namespaceId, workflowId: record.workflowId, runId };
@@ -1033,9 +1024,8 @@ export class WorkflowStarts {
       namespaceRetentionMilliseconds,
     );
     // Decoded seconds are Long objects; normalize to plain numbers.
-    const workflowTaskTimeout = started?.workflowTaskTimeout
-      ? durationSeconds(durationMilliseconds(started.workflowTaskTimeout)) : durationSeconds(10_000);
     const workflowRunTimeout = effectiveWorkflowRunTimeout(started?.workflowRunTimeout, started?.workflowExecutionTimeout);
+    const workflowTaskTimeout = workflowTaskTimeoutForRun(started?.workflowTaskTimeout, workflowRunTimeout);
     const executionKey = { namespaceId: record.namespaceId, workflowId: record.workflowId, runId };
     const versioningInheritance = this.host.workflowVersioningInheritance(record, history, taskQueue, 'retry');
     const { versioningRevisionNumber, ...versioningEventAttributes } = versioningInheritance;
@@ -1190,10 +1180,7 @@ export class WorkflowStarts {
       ? requestedWorkflowTaskTimeout
       : inheritedWorkflowTaskTimeout && isPositiveProtoDuration(inheritedWorkflowTaskTimeout)
         ? inheritedWorkflowTaskTimeout : durationSeconds(10_000);
-    if (workflowRunTimeout && isPositiveProtoDuration(workflowRunTimeout) &&
-      durationMilliseconds(workflowTaskTimeout) > durationMilliseconds(workflowRunTimeout)) {
-      workflowTaskTimeout = workflowRunTimeout;
-    }
+    workflowTaskTimeout = workflowTaskTimeoutForRun(workflowTaskTimeout, workflowRunTimeout);
     const backoffStartInterval = normalizeProtoDuration(attrs.backoffStartInterval, 'BackoffStartInterval') ?? zeroProtoDuration();
     const delay = durationMilliseconds(backoffStartInterval);
     let expiration = 0;

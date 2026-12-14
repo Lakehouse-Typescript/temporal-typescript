@@ -385,11 +385,18 @@ export class SQLiteWorkflowVisibilityStore {
 
   completeWorkflowVisibilityProjectionOutbox(key: WorkflowKey, revision: number, leaseUntil: number): boolean {
     if (!this.host.workflowVisibilityOutboxEnabled) return false;
-    return this.host.db.prepare(`UPDATE workflow_visibility_projection_outbox
-      SET sent_revision = MAX(sent_revision, ?), lease_until = NULL, last_error = NULL
-      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND revision >= ? AND lease_until = ?
-        AND sent_revision < revision`)
-      .run(revision, key.namespaceId, key.workflowId, key.runId, revision, leaseUntil).changes > 0;
+    return this.host.db.transaction(() => {
+      const completed = this.host.db.prepare(`UPDATE workflow_visibility_projection_outbox
+        SET sent_revision = MAX(sent_revision, ?), lease_until = NULL, last_error = NULL
+        WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND revision >= ? AND lease_until = ?
+          AND sent_revision < revision`)
+        .run(revision, key.namespaceId, key.workflowId, key.runId, revision, leaseUntil).changes > 0;
+      if (!completed) return false;
+      this.host.db.prepare(`DELETE FROM workflow_visibility_projection_outbox
+        WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND revision = ? AND sent_revision >= revision`)
+        .run(key.namespaceId, key.workflowId, key.runId, revision);
+      return true;
+    })();
   }
 
   retryWorkflowVisibilityProjectionOutbox(

@@ -1,23 +1,26 @@
 import type { LambdaClient } from '@aws-sdk/client-lambda';
 import { awsClientOptions, loadLambdaSdk } from './cloud-sdks.js';
-import { verifyRoleRequiresExternalId } from './aws-role-trust.js';
+import { roleExternalIdForNamespace, verifyRoleRequiresExternalId } from './aws-role-trust.js';
 import type { WorkerComputeConfig, WorkerComputeProvider, WorkerControllerRequestContext } from './providers.js';
 import { WorkerComputeClientCache, type WorkerComputeClientLease } from './worker-compute-client-cache.js';
 
 interface LambdaConfiguration {
   arn: string;
   role?: string;
-  role_external_id?: string;
+  roleExternalId?: string;
   region: string;
 }
 
-function lambdaConfiguration(config: WorkerComputeConfig, requireRoleAndExternalId: boolean): LambdaConfiguration {
+function lambdaConfiguration(
+  config: WorkerComputeConfig,
+  requireRoleAndExternalId: boolean,
+  namespaceId: string,
+): LambdaConfiguration {
   const arn = stringValue(config.arn);
   const role = stringValue(config.role);
-  const roleExternalId = stringValue(config.role_external_id);
+  const configuredExternalId = stringValue(config.role_external_id);
   if (!arn) throw new Error('AWS Lambda compute provider requires "arn"');
   if (requireRoleAndExternalId && !role) throw new Error('AWS Lambda compute provider requires "role"');
-  if (requireRoleAndExternalId && !roleExternalId) throw new Error('AWS Lambda compute provider requires "role_external_id"');
 
   const arnParts = arn.split(':');
   if (arnParts.length < 7 || arnParts[0] !== 'arn' || arnParts[2] !== 'lambda' ||
@@ -28,11 +31,12 @@ function lambdaConfiguration(config: WorkerComputeConfig, requireRoleAndExternal
   if (role && !/^arn:[^:]+:iam::\d{12}:role\/.+$/.test(role)) {
     throw new Error('AWS Lambda compute provider requires a valid IAM role ARN');
   }
-  if (roleExternalId && !role) throw new Error('AWS Lambda "role_external_id" requires "role"');
+  if (configuredExternalId && !role) throw new Error('AWS Lambda "role_external_id" requires "role"');
+  const roleExternalId = role ? roleExternalIdForNamespace(namespaceId, config.role_external_id) : undefined;
   return {
     arn,
     ...(role ? { role } : {}),
-    ...(roleExternalId ? { role_external_id: roleExternalId } : {}),
+    ...(roleExternalId ? { roleExternalId } : {}),
     region: arnParts[3]!,
   };
 }
@@ -52,8 +56,8 @@ export class AwsLambdaWorkerComputeProvider implements WorkerComputeProvider {
     return this.clients.close();
   }
 
-  async validateConfig(config: WorkerComputeConfig): Promise<void> {
-    const settings = lambdaConfiguration(config, this.requireRoleAndExternalId());
+  async validateConfig(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<void> {
+    const settings = lambdaConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     const { GetFunctionCommand } = await loadLambdaSdk();
     const lease = await this.client(settings);
     try {
@@ -62,11 +66,11 @@ export class AwsLambdaWorkerComputeProvider implements WorkerComputeProvider {
       lease.release();
     }
     // Like ECS and AgentCore: an external ID only prevents confused-deputy access if the role demands it.
-    if (settings.role && settings.role_external_id) await verifyRoleRequiresExternalId(settings.region, settings.role);
+    if (settings.role && settings.roleExternalId) await verifyRoleRequiresExternalId(settings.region, settings.role);
   }
 
-  async invokeWorker(config: WorkerComputeConfig, _context: WorkerControllerRequestContext): Promise<void> {
-    const settings = lambdaConfiguration(config, this.requireRoleAndExternalId());
+  async invokeWorker(config: WorkerComputeConfig, context: WorkerControllerRequestContext): Promise<void> {
+    const settings = lambdaConfiguration(config, this.requireRoleAndExternalId(), context.namespaceId);
     const { InvokeCommand } = await loadLambdaSdk();
     const lease = await this.client(settings);
     try {
@@ -80,12 +84,12 @@ export class AwsLambdaWorkerComputeProvider implements WorkerComputeProvider {
   }
 
   private client(settings: LambdaConfiguration): Promise<WorkerComputeClientLease<LambdaClient>> {
-    const key = JSON.stringify([settings.region, settings.role ?? '', settings.role_external_id ?? '']);
+    const key = JSON.stringify([settings.region, settings.role ?? '', settings.roleExternalId ?? '']);
     return this.clients.acquire(key, async () => {
       const [{ LambdaClient }, options] = await Promise.all([loadLambdaSdk(), awsClientOptions({
         region: settings.region,
         ...(settings.role ? { role: settings.role } : {}),
-        ...(settings.role_external_id ? { roleExternalId: settings.role_external_id } : {}),
+        ...(settings.roleExternalId ? { roleExternalId: settings.roleExternalId } : {}),
       })]);
       return new LambdaClient(options);
     });

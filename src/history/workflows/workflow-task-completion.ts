@@ -35,7 +35,7 @@ import {
   EventType,
   historyEvent,
   historyEventId,
-  historyEventWithId,
+  historyEventsWithIds,
 } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import {
@@ -520,9 +520,22 @@ export class WorkflowTaskCompletion {
       // As in Temporal, the worker is told to replay with the new events.
       throw await this.failTaskWithUnhandledCommand(ctx, rollback);
     }
+    const cancelledTimerIds = new Set(ctx.commands.flatMap(command =>
+      command.commandType === CommandType.COMMAND_TYPE_CANCEL_TIMER &&
+        command.cancelTimerCommandAttributes?.timerId
+        ? [String(command.cancelTimerCommandAttributes.timerId)]
+        : []));
+    const bufferedEventsToAppend: Uint8Array[] = [];
     for (const event of ctx.bufferedWorkflowEvents) {
-      draft.events.push(historyEventWithId(event, ctx.completionEventIdBase + draft.events.length));
+      if (historyEventType(event) === EventType.EVENT_TYPE_TIMER_FIRED) {
+        const timerId = String(decodeHistoryEvent(event).timerFiredEventAttributes?.timerId ?? '');
+        if (cancelledTimerIds.has(timerId)) continue;
+      }
+      bufferedEventsToAppend.push(event);
     }
+    draft.events.push(...historyEventsWithIds(
+      bufferedEventsToAppend, ctx.completionEventIdBase + draft.events.length,
+    ));
     const followUp = await this.scheduleFollowUpTasks(ctx, draft, applied);
     const stickyTaskQueueUpdate = this.completionStickyTaskQueueUpdate(ctx, draft, applied.finalStatus);
     if (speculativeTask && this.isNoOpSpeculativeCompletion(ctx, draft, applied, followUp, noCommands)) {
@@ -588,8 +601,7 @@ export class WorkflowTaskCompletion {
         startedEventId,
         timeoutType: TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE,
       }, now);
-    const bufferedEvents = speculativeTask ? [] : ctx.bufferedWorkflowEvents.map((event, index) =>
-      historyEventWithId(event, timeoutEventId + index + 1));
+    const bufferedEvents = speculativeTask ? [] : historyEventsWithIds(ctx.bufferedWorkflowEvents, timeoutEventId + 1);
     const nextScheduledEventId = timeoutEventId + bufferedEvents.length + 1;
     const timeoutEvents = [
       ...unpersistedWorkflowTaskEvents(ctx, events),
@@ -947,7 +959,9 @@ export class WorkflowTaskCompletion {
       await this.scheduleNextWorkflowTask(ctx, draft, completionStickyRecord);
     }
 
-    if (finalStatus && finalStatus !== 'continued-as-new' && !applied.successorWorkflow) {
+    if (finalStatus === 'continued-as-new') {
+      draft.newTasks.push(...this.host.parentCloseTasks(record, currentHistory));
+    } else if (finalStatus && !applied.successorWorkflow) {
       draft.newTasks.push(...this.host.childCloseTasks(record, currentHistory), ...this.host.parentCloseTasks(record, currentHistory));
     }
     if (finalStatus) {
@@ -1239,6 +1253,9 @@ export class WorkflowTaskCompletion {
       serverFailureInfo: { nonRetryable: false },
       failureInfo: 'serverFailureInfo',
     };
+    const bufferedWorkflowEvents = speculativeTask
+      ? [] : await this.host.asyncStore.listBufferedWorkflowEvents(key);
+    const bufferedEvents = historyEventsWithIds(bufferedWorkflowEvents, failedEventId + 1);
     const events = [
       ...transientHistory,
       historyEvent(failedEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED, 'workflowTaskFailedEventAttributes', {
@@ -1250,7 +1267,8 @@ export class WorkflowTaskCompletion {
         binaryChecksum: request.binaryChecksum ?? '',
         workerVersion: request.workerVersionStamp,
       }),
-      historyEvent(failedEventId + 1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+      ...bufferedEvents,
+      historyEvent(failedEventId + 1 + bufferedWorkflowEvents.length, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
         'workflowExecutionTerminatedEventAttributes', {
           reason: failureMessage,
           identity: 'history-service',
@@ -1296,6 +1314,8 @@ export class WorkflowTaskCompletion {
         invalidateTasks: { kind: 'timeout', scheduledEventId: task.scheduledEventId, includeQueued: true },
         reportedProblemsUpdate,
         workflowTaskAttemptsSinceLastSuccessUpdate: attemptsSinceLastSuccess,
+        expectedBufferedWorkflowEvents: bufferedWorkflowEvents,
+        clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0,
       });
       if (!saved) throw new RpcError(status.NOT_FOUND, 'Workflow task token was completed by another worker');
     }
@@ -1389,9 +1409,7 @@ export class WorkflowTaskCompletion {
         workerVersion: request.workerVersion,
       })];
     if (!transientUnmaterialized) {
-      for (const event of bufferedWorkflowEvents) {
-        events.push(historyEventWithId(event, record.nextEventId + events.length));
-      }
+      events.push(...historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId + events.length));
     }
     const tasks: NewTask[] = [];
     // As in Temporal, input that arrived while the task ran (buffered events there) makes the next

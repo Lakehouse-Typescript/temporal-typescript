@@ -120,6 +120,13 @@ const taskPayloadLookupConcurrency = 8;
 
 export type CassandraHistoryTaskDueIndexSource = 'transfer' | 'outbound';
 
+export class CassandraHistoryTaskDueIndexRebuildError extends Error {
+  constructor() {
+    super('Cassandra History task due index was repaired and is rebuilding');
+    this.name = 'CassandraHistoryTaskDueIndexRebuildError';
+  }
+}
+
 interface CassandraHistoryTaskDueIndexPayload {
   formatVersion: 1;
   source: CassandraHistoryTaskDueIndexSource;
@@ -133,6 +140,14 @@ interface CassandraHistoryTaskDueIndexPayload {
   availableAt: number;
   taskKind?: TaskKind;
   unsupportedTransferTask?: true;
+  invalidPayload?: true;
+}
+
+interface CassandraHistoryTaskDueIndexMarker {
+  taskId: bigint;
+  availableAt: number;
+  storageVisibilityTimeMs: number;
+  data: Uint8Array;
 }
 
 interface CassandraHistoryTaskDueIndexBackfillState {
@@ -160,14 +175,23 @@ function dueIndexSource(task: CassandraHistoryTaskInput): CassandraHistoryTaskDu
 function dueIndexPayload(task: CassandraHistoryTaskInput): CassandraHistoryTaskDueIndexPayload | undefined {
   const source = dueIndexSource(task);
   if (!source) return undefined;
-  const decoded = source === 'transfer'
-    ? decodeCassandraHistoryTransferTask(task.payload)
-    : decodeCassandraHistoryOutboundTask(task.payload);
-  const unsupportedTransferTask = source === 'transfer' && !decoded;
-  if (!decoded && !unsupportedTransferTask) return undefined;
+  let decoded: ReturnType<typeof decodeCassandraHistoryTransferTask> |
+    ReturnType<typeof decodeCassandraHistoryOutboundTask>;
+  let invalidPayload = task.encoding !== 'proto3';
+  try {
+    decoded = source === 'transfer'
+      ? decodeCassandraHistoryTransferTask(task.payload)
+      : decodeCassandraHistoryOutboundTask(task.payload);
+  } catch {
+    decoded = undefined;
+    invalidPayload = true;
+  }
+  if (decoded && decoded.taskId !== task.taskId) invalidPayload = true;
+  const unsupportedTransferTask = source === 'transfer' && !decoded && !invalidPayload;
+  if (!decoded && !unsupportedTransferTask && !invalidPayload) return undefined;
   const storageRowType = task.kind === 'history' ? task.historyTaskType ?? 7 : CassandraRowType.transferTask;
   const storageVisibilityTimeMs = visibilityDate(task.visibilityTimeMs, false).getTime();
-  const availableAt = decoded?.availableAt ?? storageVisibilityTimeMs;
+  const availableAt = invalidPayload ? storageVisibilityTimeMs : (decoded?.availableAt ?? storageVisibilityTimeMs);
   if (!Number.isSafeInteger(availableAt) || !Number.isFinite(new Date(availableAt).getTime())) {
     throw new RangeError('Cassandra History task availability time is invalid');
   }
@@ -178,12 +202,13 @@ function dueIndexPayload(task: CassandraHistoryTaskInput): CassandraHistoryTaskD
     storageRowType,
     storageVisibilityTimeMs,
     taskId: task.taskId.toString(),
-    namespaceId: decoded?.namespaceId ?? '',
-    workflowId: decoded?.workflowId ?? '',
-    runId: decoded?.runId ?? '',
+    namespaceId: invalidPayload ? '' : (decoded?.namespaceId ?? ''),
+    workflowId: invalidPayload ? '' : (decoded?.workflowId ?? ''),
+    runId: invalidPayload ? '' : (decoded?.runId ?? ''),
     availableAt,
-    ...(!unsupportedTransferTask && task.lookup?.taskKind ? { taskKind: task.lookup.taskKind } : {}),
+    ...(!unsupportedTransferTask && !invalidPayload && task.lookup?.taskKind ? { taskKind: task.lookup.taskKind } : {}),
     ...(unsupportedTransferTask ? { unsupportedTransferTask: true } : {}),
+    ...(invalidPayload ? { invalidPayload: true } : {}),
   };
 }
 
@@ -206,20 +231,62 @@ function dueIndexStatement(shard: number, payload: CassandraHistoryTaskDueIndexP
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     parameters: [
       ...dueIndexKey(shard, payload.source, payload.availableAt, cassandraInt64(payload.taskId, 'History task ID')),
-      Buffer.from(JSON.stringify(payload), 'utf8'),
+      dueIndexPayloadData(payload),
       dueIndexEncoding,
     ],
   };
 }
 
-function dueIndexDeletionStatement(
+function dueIndexUpdateStatement(
   shard: number,
   payload: CassandraHistoryTaskDueIndexPayload,
+  expectedTaskData?: Uint8Array,
+  expectedEncoding?: string,
 ): CassandraStatement {
+  const condition = expectedTaskData !== undefined && expectedEncoding !== undefined
+    ? ' IF task_data = ? AND task_encoding = ?'
+    : expectedTaskData !== undefined ? ' IF task_data = ?'
+      : expectedEncoding !== undefined ? ' IF task_encoding = ?' : ' IF EXISTS';
+  return {
+    query: `UPDATE executions SET task_data = ?, task_encoding = ?
+      WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+        AND visibility_ts = ? AND task_id = ?${condition}`,
+    parameters: [
+      dueIndexPayloadData(payload),
+      dueIndexEncoding,
+      ...dueIndexKey(shard, payload.source, payload.availableAt, cassandraInt64(payload.taskId, 'History task ID')),
+      ...(expectedTaskData === undefined ? [] : [Buffer.from(expectedTaskData)]),
+      ...(expectedEncoding === undefined ? [] : [expectedEncoding]),
+    ],
+  };
+}
+
+function dueIndexPayloadData(payload: CassandraHistoryTaskDueIndexPayload): Buffer {
+  return Buffer.from(JSON.stringify(payload), 'utf8');
+}
+
+function dueIndexDeletionStatement(
+  shard: number,
+  source: CassandraHistoryTaskDueIndexSource,
+  availableAt: number,
+  taskId: bigint,
+  expectedTaskData?: Uint8Array,
+  expectedEncoding?: string,
+  compareExistingRow = false,
+): CassandraStatement {
+  const shouldCompare = compareExistingRow || expectedTaskData !== undefined || expectedEncoding !== undefined;
+  const condition = !shouldCompare ? '' : expectedTaskData !== undefined && expectedEncoding !== undefined
+    ? ' IF task_data = ? AND task_encoding = ?'
+    : expectedTaskData !== undefined ? ' IF task_data = ?'
+      : expectedEncoding !== undefined ? ' IF task_encoding = ?' : ' IF EXISTS';
   return {
     query: `DELETE FROM executions WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ?
-      AND run_id = ? AND visibility_ts = ? AND task_id = ?`,
-    parameters: dueIndexKey(shard, payload.source, payload.availableAt, BigInt(payload.taskId)),
+      AND run_id = ? AND visibility_ts = ? AND task_id = ?${condition}`,
+    parameters: [
+      ...dueIndexKey(shard, source, availableAt, taskId),
+      ...(expectedTaskData === undefined ? [] : [Buffer.from(expectedTaskData)]),
+      ...(expectedEncoding === undefined ? [] : [expectedEncoding]),
+    ],
   };
 }
 function shardId(value: number): number {
@@ -347,7 +414,12 @@ function taskRecord(
   if (!(payload instanceof Uint8Array) || typeof encoding !== 'string' || !(visibility instanceof Date)) {
     throw new TypeError('Cassandra History task row has invalid payload, encoding, or visibility timestamp');
   }
-  const lookup = decodeCassandraHistoryTaskLookup(query.kind, payload, identity.rowType);
+  let lookup: CassandraHistoryTask['lookup'];
+  try {
+    lookup = decodeCassandraHistoryTaskLookup(query.kind, payload, identity.rowType);
+  } catch {
+    // Keep scans moving so the task processor can report the malformed payload.
+  }
   return {
     shardId: query.shardId,
     kind: query.kind,
@@ -464,7 +536,9 @@ function taskDeletionStatements(task: CassandraHistoryTask, requireCurrentPayloa
     });
   }
   const dueIndex = dueIndexPayload(task);
-  if (dueIndex) statements.push(dueIndexDeletionStatement(task.shardId, dueIndex));
+  if (dueIndex) statements.push(dueIndexDeletionStatement(
+    task.shardId, dueIndex.source, dueIndex.availableAt, BigInt(dueIndex.taskId),
+  ));
   return statements;
 }
 
@@ -666,39 +740,45 @@ export class CassandraHistoryTaskStore {
     };
     const storedRow = stored.rows[0] as unknown as Record<string, unknown> | undefined;
     if (storedRow) {
-      if (!(storedRow.task_data instanceof Uint8Array) || storedRow.task_encoding !== dueIndexEncoding) {
-        throw new TypeError('Cassandra History task due-index backfill row is invalid');
-      }
-      let decoded: unknown;
       try {
-        decoded = JSON.parse(Buffer.from(storedRow.task_data).toString('utf8')) as unknown;
-      } catch (error) {
-        throw new TypeError('Cassandra History task due-index backfill state is invalid JSON', { cause: error });
+        if (!(storedRow.task_data instanceof Uint8Array) || storedRow.task_encoding !== dueIndexEncoding) {
+          throw new TypeError('Cassandra History task due-index backfill row is invalid');
+        }
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(Buffer.from(storedRow.task_data).toString('utf8')) as unknown;
+        } catch (error) {
+          throw new TypeError('Cassandra History task due-index backfill state is invalid JSON', { cause: error });
+        }
+        if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+          throw new TypeError('Cassandra History task due-index backfill state must be an object');
+        }
+        const value = decoded as Record<string, unknown>;
+        const cursorTaskId = typeof value.cursorTaskId === 'string'
+          ? cassandraInt64(value.cursorTaskId, 'due-index cursor') : -1n;
+        const queryMinimumTaskId = typeof value.queryMinimumTaskId === 'string'
+          ? cassandraInt64(value.queryMinimumTaskId, 'due-index query cursor') : undefined;
+        const pageToken = value.pageToken;
+        if (value.formatVersion !== 1 || cursorTaskId < 0n || cursorTaskId >= maximumExclusiveDueIndexTaskId ||
+          typeof value.complete !== 'boolean' ||
+          value.queryMinimumTaskId !== undefined && (queryMinimumTaskId === undefined || queryMinimumTaskId < 1n) ||
+          value.pageToken !== undefined && typeof pageToken !== 'string' ||
+          typeof pageToken === 'string' && (!pageToken || Buffer.from(pageToken, 'base64').toString('base64') !== pageToken) ||
+          (typeof pageToken === 'string') !== (queryMinimumTaskId !== undefined) ||
+          typeof pageToken === 'string' && value.complete) {
+          throw new TypeError('Cassandra History task due-index backfill state has invalid fields');
+        }
+        state = {
+          formatVersion: 1,
+          cursorTaskId: cursorTaskId.toString(),
+          ...(queryMinimumTaskId === undefined ? {} : { queryMinimumTaskId: queryMinimumTaskId.toString() }),
+          ...(typeof pageToken === 'string' ? { pageToken } : {}),
+          complete: value.complete,
+        };
+      } catch {
+        await this.resetDueIndexState(safeShard, expectedRangeId, source);
+        throw new CassandraHistoryTaskDueIndexRebuildError();
       }
-      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
-        throw new TypeError('Cassandra History task due-index backfill state must be an object');
-      }
-      const value = decoded as Record<string, unknown>;
-      const cursorTaskId = typeof value.cursorTaskId === 'string' ? cassandraInt64(value.cursorTaskId, 'due-index cursor') : -1n;
-      const queryMinimumTaskId = typeof value.queryMinimumTaskId === 'string'
-        ? cassandraInt64(value.queryMinimumTaskId, 'due-index query cursor') : undefined;
-      const pageToken = value.pageToken;
-      if (value.formatVersion !== 1 || cursorTaskId < 0n || cursorTaskId >= maximumExclusiveDueIndexTaskId ||
-        typeof value.complete !== 'boolean' ||
-        value.queryMinimumTaskId !== undefined && (queryMinimumTaskId === undefined || queryMinimumTaskId < 1n) ||
-        value.pageToken !== undefined && typeof pageToken !== 'string' ||
-        typeof pageToken === 'string' && (!pageToken || Buffer.from(pageToken, 'base64').toString('base64') !== pageToken) ||
-        (typeof pageToken === 'string') !== (queryMinimumTaskId !== undefined) ||
-        typeof pageToken === 'string' && value.complete) {
-        throw new TypeError('Cassandra History task due-index backfill state has invalid fields');
-      }
-      state = {
-        formatVersion: 1,
-        cursorTaskId: cursorTaskId.toString(),
-        ...(queryMinimumTaskId === undefined ? {} : { queryMinimumTaskId: queryMinimumTaskId.toString() }),
-        ...(typeof pageToken === 'string' ? { pageToken } : {}),
-        complete: value.complete,
-      };
     }
 
     const cursorTaskId = BigInt(state.cursorTaskId);
@@ -747,6 +827,31 @@ export class CassandraHistoryTaskStore {
     return nextState.complete;
   }
 
+  private async resetDueIndexState(
+    safeShard: number,
+    expectedRangeId: bigint,
+    source: CassandraHistoryTaskDueIndexSource,
+  ): Promise<void> {
+    const backfillKey = [
+      safeShard, taskDueIndexRowType, dueIndexNamespaceId, dueIndexBackfillWorkflowId,
+      dueIndexBackfillRunId(source), defaultVisibilityTime, 0n,
+    ];
+    const initialState: CassandraHistoryTaskDueIndexBackfillState = {
+      formatVersion: 1,
+      cursorTaskId: '0',
+      complete: false,
+    };
+    const statements: CassandraStatement[] = [{
+      query: `INSERT INTO executions(
+        shard_id, type, namespace_id, workflow_id, run_id, visibility_ts, task_id, task_data, task_encoding
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      parameters: [...backfillKey, Buffer.from(JSON.stringify(initialState), 'utf8'), dueIndexEncoding],
+    }];
+    if (!await commitCassandraHistoryShardBatch(this.connection, safeShard, expectedRangeId, statements)) {
+      throw new Error('Cassandra History task due-index backfill state changed during reset');
+    }
+  }
+
   /** Reads due indexed tasks and reconciles markers across task updates and version changes. */
   async getDueIndexedTasks(
     shard: number,
@@ -768,100 +873,218 @@ export class CassandraHistoryTaskStore {
       safeShard, taskDueIndexRowType, dueIndexNamespaceId, dueIndexWorkflowId, dueIndexRunId(source),
       new Date(maximumAvailableAt),
     ], { fetchSize: pageSize, ...(pageState ? { pageState } : {}) });
+    const storageKind = source === 'transfer' ? 'transfer' : 'history';
+    const storageRowType = source === 'outbound' ? 7 : undefined;
     const tasks: CassandraHistoryTask[] = [];
-    const staleMarkers: CassandraStatement[] = [];
-    const repairedMarkers: CassandraStatement[] = [];
+    const repairs: CassandraStatement[] = [];
+    const repairedMarkerKeys = new Set<string>();
+    const guardedTaskKeys = new Set<string>();
+    const taskResultKeys = new Set<string>();
+    const markers: CassandraHistoryTaskDueIndexMarker[] = [];
+    const addTaskResult = (task: CassandraHistoryTask): void => {
+      const key = `${task.kind}:${task.rowType}:${task.visibilityTimeMs}:${task.taskId}`;
+      if (taskResultKeys.has(key)) return;
+      tasks.push(task);
+      taskResultKeys.add(key);
+    };
+    const repairMarkerFromSource = async (marker: {
+      availableAt: number;
+      taskId: bigint;
+      data?: Uint8Array;
+      encoding?: string;
+    }): Promise<void> => {
+      const task = marker.taskId < 1n ? undefined : await this.getTaskById(
+        safeShard, storageKind, marker.taskId, undefined, storageRowType,
+      );
+      const current = task ? dueIndexPayload(task) : undefined;
+      if (!task || !current) {
+        repairs.push(dueIndexDeletionStatement(
+          safeShard, source, marker.availableAt, marker.taskId, marker.data, marker.encoding, true,
+        ));
+        return;
+      }
+      const currentMarkerKey = `${source}:${current.availableAt}:${marker.taskId}`;
+      if (current.availableAt !== marker.availableAt) {
+        repairs.push(dueIndexDeletionStatement(
+          safeShard, source, marker.availableAt, marker.taskId, marker.data, marker.encoding, true,
+        ));
+      }
+      if (!repairedMarkerKeys.has(currentMarkerKey)) {
+        repairs.push(current.availableAt === marker.availableAt
+          ? dueIndexUpdateStatement(safeShard, current, marker.data, marker.encoding)
+          : dueIndexStatement(safeShard, current));
+        repairedMarkerKeys.add(currentMarkerKey);
+      }
+      const taskKey = `${task.kind}:${task.rowType}:${task.visibilityTimeMs}:${task.taskId}`;
+      if (!guardedTaskKeys.has(taskKey)) {
+        repairs.push(cassandraHistoryTaskLeaseGuardStatement(task));
+        guardedTaskKeys.add(taskKey);
+      }
+      if (current.availableAt === marker.availableAt && current.availableAt <= maximumAvailableAt) {
+        addTaskResult(task);
+      }
+    };
     for (const rowValue of result.rows) {
       const row = rowValue as unknown as Record<string, unknown>;
       const rowTaskId = cassandraInt64(row.task_id, 'History task due-index task ID');
       const rowVisibility = row.visibility_ts;
+      const markerData = row.task_data;
+      const markerEncoding = row.task_encoding;
       if (!(rowVisibility instanceof Date)) {
         throw new TypeError('Cassandra History task due-index row has an invalid visibility timestamp');
       }
-      const removeMarker = (): void => {
-        staleMarkers.push({
-          query: `DELETE FROM executions WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ?
-            AND run_id = ? AND visibility_ts = ? AND task_id = ?`,
-          parameters: dueIndexKey(safeShard, source, rowVisibility.getTime(), rowTaskId),
+      if (!(markerData instanceof Uint8Array) || typeof markerEncoding !== 'string' ||
+        markerEncoding !== dueIndexEncoding || rowTaskId < 1n) {
+        await repairMarkerFromSource({
+          availableAt: rowVisibility.getTime(),
+          taskId: rowTaskId,
+          ...(markerData instanceof Uint8Array ? { data: markerData } : {}),
+          ...(typeof markerEncoding === 'string' ? { encoding: markerEncoding } : {}),
         });
-      };
+        continue;
+      }
+      const validMarkerData = markerData as Uint8Array;
       let decoded: unknown;
       try {
-        if (!(row.task_data instanceof Uint8Array) || row.task_encoding !== dueIndexEncoding) {
-          throw new TypeError('Cassandra History task due-index row has an invalid payload or encoding');
-        }
-        decoded = JSON.parse(Buffer.from(row.task_data).toString('utf8')) as unknown;
+        decoded = JSON.parse(Buffer.from(validMarkerData).toString('utf8')) as unknown;
       } catch {
-        removeMarker();
+        await repairMarkerFromSource({
+          availableAt: rowVisibility.getTime(), taskId: rowTaskId, data: validMarkerData, encoding: markerEncoding,
+        });
         continue;
       }
       if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
-        removeMarker();
+        await repairMarkerFromSource({
+          availableAt: rowVisibility.getTime(), taskId: rowTaskId, data: validMarkerData, encoding: markerEncoding,
+        });
         continue;
       }
       const value = decoded as Record<string, unknown>;
-      const storageKind = value.storageKind;
-      const storageRowType = Number(value.storageRowType);
-      const storageVisibilityTimeMs = Number(value.storageVisibilityTimeMs);
-      const availableAt = Number(value.availableAt);
+      const storageVisibilityTimeMs = value.storageVisibilityTimeMs;
       const unsupportedTransferTask = value.unsupportedTransferTask === true;
-      let markerTaskId: bigint;
-      try {
-        markerTaskId = cassandraInt64(value.taskId, 'History task due-index task ID');
-        if (typeof value.namespaceId !== 'string' || typeof value.workflowId !== 'string' ||
-          typeof value.runId !== 'string' || value.source !== source || value.formatVersion !== 1 ||
-          value.unsupportedTransferTask !== undefined && !unsupportedTransferTask ||
-          unsupportedTransferTask && (source !== 'transfer' || value.namespaceId || value.workflowId || value.runId ||
-            value.taskKind !== undefined) ||
-          !unsupportedTransferTask && (!value.namespaceId || !value.workflowId || !value.runId) ||
-          source === 'transfer' && (storageKind !== 'transfer' || storageRowType !== CassandraRowType.transferTask) ||
-          source === 'outbound' && (storageKind !== 'history' || storageRowType !== 7) ||
-          !Number.isSafeInteger(storageVisibilityTimeMs) ||
-          !Number.isFinite(new Date(storageVisibilityTimeMs).getTime()) || !Number.isSafeInteger(availableAt) ||
-          availableAt !== rowVisibility.getTime() || markerTaskId !== rowTaskId) {
-          removeMarker();
-          continue;
-        }
-        if (markerTaskId < 1n) {
-          removeMarker();
-          continue;
-        }
-      } catch {
-        removeMarker();
+      const invalidPayload = value.invalidPayload === true;
+      const hasInvalidPayloadMarker = unsupportedTransferTask || invalidPayload;
+      const hasValidIdentity = hasInvalidPayloadMarker
+        ? value.namespaceId === '' && value.workflowId === '' && value.runId === '' && value.taskKind === undefined &&
+          (!unsupportedTransferTask || source === 'transfer')
+        : typeof value.namespaceId === 'string' && Boolean(value.namespaceId) &&
+          typeof value.workflowId === 'string' && Boolean(value.workflowId) &&
+          typeof value.runId === 'string' && Boolean(value.runId);
+      if (value.formatVersion !== 1 || value.source !== source || value.storageKind !== storageKind ||
+        value.storageRowType !== (storageRowType ?? CassandraRowType.transferTask) ||
+        value.taskId !== rowTaskId.toString() || value.availableAt !== rowVisibility.getTime() ||
+        value.unsupportedTransferTask !== undefined && !unsupportedTransferTask ||
+        value.invalidPayload !== undefined && !invalidPayload || unsupportedTransferTask && invalidPayload ||
+        !hasValidIdentity ||
+        typeof storageVisibilityTimeMs !== 'number' || !Number.isSafeInteger(storageVisibilityTimeMs) ||
+        !Number.isFinite(new Date(storageVisibilityTimeMs).getTime())) {
+        await repairMarkerFromSource({
+          availableAt: rowVisibility.getTime(), taskId: rowTaskId, data: validMarkerData, encoding: markerEncoding,
+        });
         continue;
       }
-      const task = await this.getTaskById(
-        safeShard,
-        storageKind as 'transfer' | 'history',
-        markerTaskId,
-        storageVisibilityTimeMs,
-        storageKind === 'history' ? storageRowType : undefined,
-      );
-      const current = task ? dueIndexPayload(task) : undefined;
-      if (!task || !current) {
-        removeMarker();
-        continue;
-      }
-      if (unsupportedTransferTask && !current.unsupportedTransferTask) {
-        if (current.availableAt !== availableAt) removeMarker();
-        repairedMarkers.push(dueIndexStatement(safeShard, current));
-        continue;
-      }
-      if (source === 'transfer' && !unsupportedTransferTask && current.unsupportedTransferTask) {
-        tasks.push(task);
-        continue;
-      }
-      if (current.availableAt !== availableAt || current.namespaceId !== value.namespaceId ||
-        current.workflowId !== value.workflowId || current.runId !== value.runId) {
-        removeMarker();
-        continue;
-      }
-      tasks.push(task);
+      markers.push({
+        taskId: rowTaskId,
+        availableAt: rowVisibility.getTime(),
+        storageVisibilityTimeMs: storageVisibilityTimeMs as number,
+        data: validMarkerData,
+      });
     }
-    if ((staleMarkers.length || repairedMarkers.length) && !await commitCassandraHistoryShardBatch(
-      this.connection, safeShard, expectedRangeId, [...staleMarkers, ...repairedMarkers],
+
+    const taskIdentityValue = taskIdentity(storageKind, storageRowType);
+    const lookupGroups = new Map<number, bigint[]>();
+    const groupedTaskIds = new Map<number, Set<bigint>>();
+    for (const marker of markers) {
+      const ids = lookupGroups.get(marker.storageVisibilityTimeMs) ?? [];
+      const uniqueIds = groupedTaskIds.get(marker.storageVisibilityTimeMs) ?? new Set<bigint>();
+      if (!uniqueIds.has(marker.taskId)) {
+        ids.push(marker.taskId);
+        uniqueIds.add(marker.taskId);
+        lookupGroups.set(marker.storageVisibilityTimeMs, ids);
+        groupedTaskIds.set(marker.storageVisibilityTimeMs, uniqueIds);
+      }
+    }
+    const requests: Array<{ visibilityTimeMs: number; taskIds: bigint[] }> = [];
+    for (const [visibilityTimeMs, taskIds] of lookupGroups) {
+      for (let offset = 0; offset < taskIds.length; offset += taskPayloadLookupChunkSize) {
+        requests.push({
+          visibilityTimeMs,
+          taskIds: taskIds.slice(offset, offset + taskPayloadLookupChunkSize),
+        });
+      }
+    }
+    const tasksByKey = new Map<string, CassandraHistoryTask>();
+    const taskQuery: CassandraHistoryTaskQuery = {
+      shardId: safeShard,
+      kind: storageKind,
+      ...(storageRowType === undefined ? {} : { historyTaskType: storageRowType }),
+    };
+    for (let offset = 0; offset < requests.length; offset += taskPayloadLookupConcurrency) {
+      await Promise.all(requests.slice(offset, offset + taskPayloadLookupConcurrency).map(async request => {
+        const page = await this.connection.execute(`SELECT task_id,
+            ${taskIdentityValue.dataColumn} AS task_data, ${taskIdentityValue.encodingColumn} AS task_encoding, visibility_ts
+          FROM executions WHERE shard_id = ? AND type = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+            AND visibility_ts = ? AND task_id IN ?`, [
+          safeShard,
+          taskIdentityValue.rowType,
+          taskIdentityValue.namespaceId,
+          taskIdentityValue.workflowId,
+          taskIdentityValue.runId,
+          new Date(request.visibilityTimeMs),
+          request.taskIds,
+        ], { fetchSize: request.taskIds.length + 1 });
+        for (const rowValue of page.rows) {
+          const task = taskRecord(taskQuery, taskIdentityValue, rowValue as unknown as Record<string, unknown>);
+          tasksByKey.set(`${task.visibilityTimeMs}:${task.taskId}`, task);
+        }
+      }));
+    }
+
+    for (const marker of markers) {
+      const { taskId: rowTaskId, availableAt: rowAvailableAt, data: markerData } = marker;
+      const rowVisibility = new Date(rowAvailableAt);
+      const task = tasksByKey.get(`${marker.storageVisibilityTimeMs}:${rowTaskId}`);
+      if (!task) {
+        await repairMarkerFromSource({
+          availableAt: rowVisibility.getTime(), taskId: rowTaskId, data: markerData, encoding: dueIndexEncoding,
+        });
+        continue;
+      }
+      const current = task ? dueIndexPayload(task) : undefined;
+      if (!current) {
+        repairs.push(dueIndexDeletionStatement(
+          safeShard, source, rowVisibility.getTime(), rowTaskId, markerData, dueIndexEncoding,
+        ));
+        continue;
+      }
+      const currentData = dueIndexPayloadData(current);
+      const sameKey = current.availableAt === rowVisibility.getTime();
+      const samePayload = Buffer.from(markerData).equals(currentData);
+      if (!sameKey) {
+        repairs.push(dueIndexDeletionStatement(
+          safeShard, source, rowVisibility.getTime(), rowTaskId, markerData, dueIndexEncoding,
+        ));
+      }
+      if (!sameKey || !samePayload) {
+        const markerKey = `${source}:${current.availableAt}:${rowTaskId}`;
+        if (!repairedMarkerKeys.has(markerKey)) {
+          repairs.push(sameKey
+            ? dueIndexUpdateStatement(safeShard, current, markerData, dueIndexEncoding)
+            : dueIndexStatement(safeShard, current));
+          repairedMarkerKeys.add(markerKey);
+        }
+        const taskKey = `${task.kind}:${task.rowType}:${task.visibilityTimeMs}:${task.taskId}`;
+        if (!guardedTaskKeys.has(taskKey)) {
+          repairs.push(cassandraHistoryTaskLeaseGuardStatement(task));
+          guardedTaskKeys.add(taskKey);
+        }
+      }
+      if (sameKey && current.availableAt <= maximumAvailableAt) addTaskResult(task);
+    }
+    if (repairs.length && !await commitCassandraHistoryShardBatch(
+      this.connection, safeShard, expectedRangeId, repairs,
     )) {
-      throw new Error('Cassandra History task due-index repair lost its shard range');
+      throw new Error('Cassandra History task due-index marker changed during reconciliation');
     }
     const nextToken = result.pageState?.length ? Buffer.from(result.pageState, 'hex').toString('base64') : undefined;
     return { tasks, ...(nextToken ? { nextPageToken: nextToken } : {}) };

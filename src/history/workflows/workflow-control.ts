@@ -23,10 +23,11 @@ import {
   EventType,
   historyEvent,
   historyEventId,
+  historyEventsWithIds,
 } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import type { Long } from '../../transport/proto-types.js';
-import { durationSeconds, historyEventType, isOpenWorkflow, required, timestampMilliseconds } from '../workflow-service-helpers.js';
+import { historyEventType, isOpenWorkflow, required, timestampMilliseconds } from '../workflow-service-helpers.js';
 import { workflowUpdateEntriesForWorkflow } from '../workflow-update-state.js';
 import { validateTimeSkippingConfig, workflowTimeSkippingState } from '../time-skipping/time-skipping-service.js';
 import {
@@ -40,6 +41,7 @@ import {
   workflowPriorityFromHistory,
   workflowRunTimeoutDeadline,
   workflowStartDelayTask,
+  workflowTaskTimeoutForRun,
   workflowStatus,
 } from './workflow-service-support.js';
 import type { ExecutionLookupRequest } from './execution-lookup.js';
@@ -872,9 +874,11 @@ export class WorkflowControl {
       startTime: resetStartedAt,
       closeTime: null,
     };
-    // Decoded seconds are Long objects; normalize to plain numbers.
-    const resetWorkflowTaskTimeout = started?.workflowTaskTimeout
-      ? durationSeconds(durationMilliseconds(started.workflowTaskTimeout)) : undefined;
+    const workflowRunTimeout = effectiveWorkflowRunTimeout(
+      started?.workflowRunTimeout,
+      started?.workflowExecutionTimeout,
+    );
+    const resetWorkflowTaskTimeout = workflowTaskTimeoutForRun(started?.workflowTaskTimeout, workflowRunTimeout);
     events.push(await this.host.workflowTaskScheduledEvent(workflowTaskScheduledEventId, resetRecord, 1, resetWorkflowTaskTimeout));
     additionalTasks.push({ ...resetKey, kind: 'workflow',
       taskQueue: String(sessionInfo?.workerQueue ?? taskQueue), scheduledEventId: workflowTaskScheduledEventId });
@@ -886,10 +890,6 @@ export class WorkflowControl {
       const executionTimeoutMs = durationMilliseconds(started?.workflowExecutionTimeout);
       if (executionTimeoutMs > 0) executionExpiration = (firstRun?.startTime ?? base.startTime) + executionTimeoutMs;
     }
-    const workflowRunTimeout = effectiveWorkflowRunTimeout(
-      started?.workflowRunTimeout,
-      started?.workflowExecutionTimeout,
-    );
     const runTimeoutDeadline = workflowRunTimeoutDeadline(resetStartedAt, workflowRunTimeout, 0, executionExpiration);
     if (runTimeoutDeadline !== undefined) additionalTasks.push({
       ...resetKey,
@@ -1010,6 +1010,9 @@ export class WorkflowControl {
         }));
       }
     }
+    const bufferedWorkflowEvents = await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record));
+    const bufferedEventId = record.nextEventId + events.length;
+    events.push(...historyEventsWithIds(bufferedWorkflowEvents, bufferedEventId));
     events.push(historyEvent(record.nextEventId + events.length, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
       reason: request.reason ?? '',
       details: request.details,

@@ -125,24 +125,34 @@ export class SQLiteWorkflowQueryStore {
 
   expireWorkflowQuery(queryId: string): void {
     this.host.db.transaction(() => {
+      const query = this.host.db.prepare(`SELECT namespace_id, workflow_id, run_id
+        FROM workflow_queries WHERE query_id = ?`).get(queryId) as
+          { namespace_id: string; workflow_id: string; run_id: string } | undefined;
+      if (!query) return;
       this.host.db.prepare(`
         UPDATE workflow_queries SET state = 'expired'
         WHERE query_id = ? AND state = 'pending'
       `).run(queryId);
       this.host.db.prepare(`
         UPDATE tasks SET state = 'completed', lease_owner = NULL, lease_until = NULL
-        WHERE query_id = ? AND state IN ('queued', 'leased')
-      `).run(queryId);
+        WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+          AND task_kind = 'workflow-query' AND state IN ('queued', 'leased')
+      `).run(queryId, query.namespace_id, query.workflow_id, query.run_id);
     })();
   }
 
   requeueWorkflowQuery(taskToken: string): boolean {
+    const now = Date.now();
     const result = this.host.db.prepare(`
       UPDATE tasks
       SET state = 'queued', task_token = NULL, lease_owner = NULL, lease_until = NULL,
           started_event_id = NULL, available_at = ?
       WHERE task_token = ? AND task_kind = 'workflow-query' AND state = 'leased'
-    `).run(Date.now(), taskToken);
+        AND EXISTS (SELECT 1 FROM workflow_queries AS query
+          WHERE query.query_id = tasks.query_id AND query.namespace_id = tasks.namespace_id
+            AND query.workflow_id = tasks.workflow_id AND query.run_id = tasks.run_id
+            AND query.state = 'pending' AND query.expires_at > ?)
+    `).run(now, taskToken, now);
     return result.changes > 0;
   }
 }

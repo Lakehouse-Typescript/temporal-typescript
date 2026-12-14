@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { forEachConcurrent } from '../async-concurrency.js';
 import { HistoryShardOwnershipLostError } from '../domain.js';
 import { leaseRefreshIntervalMs } from '../timers.js';
+import { HistoryShardLeaseRefreshLogger } from './history-shard-lease-logging.js';
 import {
   DEFAULT_HISTORY_SHARD_COUNT,
   HISTORY_SHARD_HASH_ALGORITHM,
@@ -103,6 +104,7 @@ export class CassandraHistoryShardCoordinator {
   private readonly leaseMs: number;
   private readonly debug: boolean;
   private readonly shardStore: CassandraHistoryShardStore;
+  private readonly refreshLogger = new HistoryShardLeaseRefreshLogger('cassandra-history-shards');
   private readonly leases = new Map<number, bigint>();
   private hasCompleteLeaseSnapshot = false;
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -145,9 +147,7 @@ export class CassandraHistoryShardCoordinator {
     await this.refreshLeases();
     if (this.closed) throw new Error('Cassandra History shard coordinator is closed');
     this.refreshTimer = setInterval(() => {
-      void this.refreshLeases().catch(error => {
-        if (this.debug) console.error(`[cassandra-history-shards] refresh failed for host=${this.ownerId}`, error);
-      });
+      void this.refreshLeases().catch(() => undefined);
     }, leaseRefreshIntervalMs(this.leaseMs));
     this.refreshTimer.unref();
   }
@@ -247,6 +247,10 @@ export class CassandraHistoryShardCoordinator {
     this.leaseRefresh = refresh;
     try {
       await refresh;
+      this.refreshLogger.recovered(this.ownerId);
+    } catch (error) {
+      this.refreshLogger.failure(this.ownerId, error);
+      throw error;
     } finally {
       if (this.leaseRefresh === refresh) this.leaseRefresh = undefined;
     }
@@ -376,7 +380,6 @@ export class CassandraHistoryShardCoordinator {
       if (cleanupError && this.debug) {
         console.error(`[cassandra-history-shards] unable to remove failed host lease for host=${this.ownerId}`, cleanupError);
       }
-      if (this.debug) console.error(`[cassandra-history-shards] refresh failed for host=${this.ownerId}`, error);
       throw error;
     }
   }
