@@ -35,6 +35,8 @@ export TEMPORAL_TEST_MYSQL_URL=mysql://root:temporal@127.0.0.1:3306/mysql
 npm run test:databases
 ```
 
+Push and pull request CI runs the SQLite suite. Run the PostgreSQL/MySQL suite from the GitHub Actions **Optional integrations** workflow by choosing `databases`. The `all` option runs it with the other integration suites.
+
 Set `TEMPORAL_E2E_DEBUG=1` to echo the server's output. The harness lives in `test/support/server-process.ts`.
 
 ## TypeScript SDK interoperability
@@ -72,7 +74,7 @@ The live visibility contract also checks concurrent index initialization, typed 
 
 The distributed suite starts API, two History hosts, two Matching hosts, and a Worker over shared PostgreSQL databases, then completes an Activity workflow through the public API. It also starts two independent PostgreSQL clusters, replicates a global namespace and workflow history, performs failover, and verifies replication in the new direction.
 
-The [Optional integrations workflow](../.github/workflows/integrations.yml) runs these live checks on demand, with pinned Cassandra, Elasticsearch, and OpenSearch services. Select one integration or run the full matrix from the Actions page.
+The [Optional integrations workflow](../.github/workflows/integrations.yml) runs the PostgreSQL/MySQL suite, Cassandra, Elasticsearch, OpenSearch, and distributed checks on demand. Choose `databases` for PostgreSQL and MySQL only, or `all` for every suite. Scheduled runs skip the database suite.
 
 ## Benchmarks
 
