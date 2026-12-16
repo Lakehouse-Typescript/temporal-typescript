@@ -137,7 +137,7 @@ import { ChildWorkflows } from './workflows/child-workflows.js';
 import { TimeoutProcessor } from './workflows/timeouts.js';
 import { StandaloneActivities } from './workflows/standalone-activities.js';
 import { StandaloneNexusOperations } from './workflows/standalone-nexus-operations.js';
-import { StandaloneExecutionQueries } from './workflows/standalone-execution-queries.js';
+import { StandaloneExecutionQueries, type StandaloneVisibilityValueReader } from './workflows/standalone-execution-queries.js';
 import {
   ActivityState,
   type ActivityRetryFailure,
@@ -2247,7 +2247,7 @@ export class TemporalWorkflowService {
     recordKey: string,
     matchSets: Map<string, Set<string>>,
     localAttributes: ReadonlySet<string> = activityExecutionQueryAttributes,
-    queryValue: (info: Record<string, unknown>, attributeName: string) => string | number | boolean | undefined =
+    queryValue: StandaloneVisibilityValueReader =
       (activityInfo, attributeName) => this.activityExecutionQueryValue(activityInfo, attributeName),
   ): boolean {
     return this.standaloneQueries.activityExecutionVisibilityQueryMatches(expression, info, recordKey, matchSets, localAttributes, queryValue);

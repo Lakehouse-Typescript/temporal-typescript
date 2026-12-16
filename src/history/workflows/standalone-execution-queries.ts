@@ -791,6 +791,7 @@ export class StandaloneExecutionQueries {
   ): string | number | boolean | undefined {
     switch (attributeName) {
       case 'ActivityId': return typeof info.activityId === 'string' ? info.activityId : undefined;
+      case 'RunId': return typeof info.runId === 'string' ? info.runId : undefined;
       case 'ActivityType': {
         const activityType = info.activityType as { name?: unknown } | undefined;
         return typeof activityType?.name === 'string' ? activityType.name : undefined;
@@ -805,6 +806,8 @@ export class StandaloneExecutionQueries {
       }
       case 'StateTransitionCount': return info.stateTransitionCount == null ? undefined : Number(info.stateTransitionCount);
       case 'HistorySizeBytes': return info.stateSizeBytes == null ? undefined : Number(info.stateSizeBytes);
+      case 'ExecutionDuration': return info.executionDuration == null ? undefined :
+        durationMilliseconds(info.executionDuration as { seconds?: unknown; nanos?: number | null }) * 1_000_000;
       default: return undefined;
     }
   }

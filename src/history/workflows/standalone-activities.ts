@@ -28,6 +28,7 @@ import type {
   WorkflowKey,
   WorkflowListCursor,
   VisibilityQueryExpression,
+  VisibilityQueryValue,
   WorkflowRecord,
   WorkflowSortValue,
   WorkflowStatus,
@@ -59,6 +60,7 @@ import { batchOperationResourceExhausted } from '../batch-operations/batch-opera
 import { temporalActivityWorkflowId, type ChasmActivityState } from '../../chasm/activity.js';
 import { ChasmExecutionAlreadyStartedError } from '../../chasm/engine.js';
 import { remapSearchAttributePayloads } from '../../search-attribute-aliases.js';
+import { parseDateTimeString } from '../../datetime.js';
 import {
   PendingActivityState,
   type RetryPolicyMessage,
@@ -96,8 +98,6 @@ type StartActivityExecutionRequest = ApiRequest<Temporal.api.workflowservice.v1.
 
 function activityDescribeToken(info: Record<string, unknown>): Buffer {
   const stableInfo = { ...info };
-  // Elapsed duration changes with time even when the activity state is stable.
-  delete stableInfo.executionDuration;
   // The heartbeat timestamp carries the version without hashing potentially large payloads.
   delete stableInfo.heartbeatDetails;
   return createHash('sha256').update(JSON.stringify(stableInfo)).digest();
@@ -743,7 +743,6 @@ export class StandaloneActivities {
       paused: PendingActivityState.PENDING_ACTIVITY_STATE_PAUSED,
     };
     const closeTime = execution.closeTime;
-    const now = closeTime ?? Date.now();
     // Stored state: ChasmActivityState.request is the start request this server kept, its retry policy defaulted.
     const retryPolicy = requestState.retryPolicy as RetryPolicyMessage | undefined;
     const searchAttributes = requestState.searchAttributes;
@@ -765,7 +764,9 @@ export class StandaloneActivities {
         lastStartedTime: timestamp(state.startedAt ?? state.lastStartedTime!),
       }),
       attempt: state.attempt,
-      executionDuration: durationSeconds(Math.max(0, now - execution.startTime)),
+      ...(closeTime === undefined ? {} : {
+        executionDuration: durationSeconds(Math.max(0, closeTime - execution.startTime)),
+      }),
       scheduleTime: timestamp(state.scheduledAt),
       ...(state.scheduleToCloseTime === undefined ? {} : { expirationTime: timestamp(state.scheduleToCloseTime) }),
       ...(closeTime === undefined ? {} : { closeTime: timestamp(closeTime) }),
@@ -975,14 +976,14 @@ export class StandaloneActivities {
         key,
         new Map(),
         queryAttributes,
-        (activityInfo, attributeName) => this.chasmActivityQueryValue(
-          activityInfo, native.state, attributeName,
+        (activityInfo, attributeName, attributeType) => this.chasmActivityQueryValue(
+          activityInfo, native.state, attributeName, attributeType,
         ),
       )) return;
       const sortValues = new Map<string, WorkflowSortValue>();
       for (const order of plan.orderBy ?? []) {
-        sortValues.set(order.attributeName,
-          this.chasmActivityQueryValue(info, native.state, order.attributeName) ?? null);
+        const value = this.chasmActivityQueryValue(info, native.state, order.attributeName, order.attributeType);
+        sortValues.set(order.attributeName, Array.isArray(value) ? value[0] ?? null : value ?? null);
       }
       if (!plan.orderBy?.length) {
         sortValues.set('StartTime', timestampMilliseconds(infoTimestamp(info.scheduleTime)) ?? entry.startTime);
@@ -1052,7 +1053,9 @@ export class StandaloneActivities {
         `${this.standaloneActivityWorkflowId(entry.businessId)}\u0000${entry.runId}`,
         new Map(),
         queryAttributes,
-        (activityInfo, attributeName) => this.chasmActivityQueryValue(activityInfo, native.state, attributeName),
+        (activityInfo, attributeName, attributeType) => this.chasmActivityQueryValue(
+          activityInfo, native.state, attributeName, attributeType,
+        ),
       )) return;
       matches.push(info);
     });
@@ -1063,20 +1066,35 @@ export class StandaloneActivities {
     info: Record<string, unknown>,
     state: ChasmActivityState,
     attributeName: string,
-  ): string | number | boolean | undefined {
+    attributeType?: number,
+  ): VisibilityQueryValue | VisibilityQueryValue[] | undefined {
     const standard = this.host.activityExecutionQueryValue(info, attributeName);
     if (standard !== undefined) return standard;
     // Stored state: ChasmActivityState.request is the start request this server kept.
     const searchAttributes = state.request.searchAttributes as Temporal.api.common.v1.ISearchAttributes | undefined;
     const payload = searchAttributes?.indexedFields?.[attributeName];
-    if (!payload?.data) return undefined;
+    if (!payload?.data?.byteLength) return undefined;
     try {
-      const value: unknown = JSON.parse(Buffer.from(payload.data).toString('utf8'));
-      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+      const data = Buffer.from(payload.data).toString('utf8');
+      const encoding = payload.metadata?.encoding;
+      const value: unknown = encoding && Buffer.from(encoding).toString('utf8') === 'binary/plain' ? data : JSON.parse(data);
+      const indexedValueType = temporal.api.enums.v1.IndexedValueType;
+      const normalize = (item: unknown): VisibilityQueryValue | undefined => {
+        if (attributeType === indexedValueType.INDEXED_VALUE_TYPE_DATETIME) {
+          const milliseconds = typeof item === 'string' ? parseDateTimeString(item)
+            : typeof item === 'number' ? item / 1_000_000 : Number.NaN;
+          return Number.isFinite(milliseconds) ? milliseconds : undefined;
+        }
+        return typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean' ? item : undefined;
+      };
+      if (Array.isArray(value)) {
+        const values = value.map(normalize).filter((item): item is VisibilityQueryValue => item !== undefined);
+        return values.length ? values : undefined;
+      }
+      return normalize(value);
     } catch {
       return undefined;
     }
-    return undefined;
   }
 
   async countActivityExecutions(request: ApiRequest<Temporal.api.workflowservice.v1.ICountActivityExecutionsRequest>): Promise<unknown> {
@@ -1263,7 +1281,6 @@ export class StandaloneActivities {
     const startedAttributes = latestStarted ? eventAttributes(latestStarted, 'activityTaskStartedEventAttributes') : undefined;
     const startTime = Number(record.startTime);
     const closeTime = record.closeTime ?? undefined;
-    const executionNow = closeTime ?? Date.now();
     const scheduleTime = timestamp(record.startTime);
     const scheduleMilliseconds = record.startTime;
     const historyLastFailure = lastFailureEvent
@@ -1306,7 +1323,7 @@ export class StandaloneActivities {
           ? timestamp(executionState.lastStartedTime)
           : latestStarted ? decodeHistoryEvent(latestStarted).eventTime : undefined,
       attempt: Number(executionState?.attempt ?? startedAttributes?.attempt ?? (startCount || 1)),
-      executionDuration: durationSeconds(Math.max(0, executionNow - startTime)),
+      ...(closeTime === undefined ? {} : { executionDuration: durationSeconds(Math.max(0, closeTime - startTime)) }),
       scheduleTime,
       expirationTime: durationMilliseconds(options.scheduleToCloseTimeout) > 0
         ? timestamp(scheduleMilliseconds + durationMilliseconds(options.scheduleToCloseTimeout)) : undefined,

@@ -38,12 +38,19 @@ test('standalone activity visibility filters and sorts CHASM execution times', a
   });
   assert.equal(second.executions[0].activityId, 'late');
   assert.equal(second.nextPageToken.length, 0);
+  const earlyRunId = first.executions[0].runId as string;
+  const byRunId = await harness.rpc('listActivityExecutions', { namespace, query: `RunId = '${earlyRunId}'` });
+  assert.deepEqual(byRunId.executions.map((info: { activityId: string }) => info.activityId), ['early']);
+  assert.equal((await harness.rpc('describeActivityExecution', { namespace, activityId: 'early' })).info.executionDuration ?? undefined, undefined);
 
   await harness.rpc('terminateActivityExecution', { namespace, activityId: 'early', reason: 'finished' });
+  assert.ok((await harness.rpc('describeActivityExecution', { namespace, activityId: 'early' })).info.executionDuration);
   for (const [query, expected] of [
     ['CloseTime IS NOT NULL', ['early']],
     ['StateTransitionCount > 1', ['early']],
     ['HistorySizeBytes > 0', ['early', 'late']],
+    ['ExecutionDuration IS NULL', ['late']],
+    ['ExecutionDuration >= 0', ['early']],
   ] as const) {
     const result = await harness.rpc('listActivityExecutions', { namespace, query });
     assert.deepEqual(result.executions.map((info: { activityId: string }) => info.activityId).sort(), [...expected].sort());
@@ -84,8 +91,9 @@ test('standalone activity visibility matches registered search attributes', asyn
     ["CustomTags = 'blue'", ['a']],
     ["CustomTags != 'red'", ['b', 'none']],
     ["CustomTags IN ('red', 'green')", ['a', 'b']],
-    ["CustomTags NOT STARTS_WITH 'b'", ['b', 'none']],
+    ["CustomTags NOT IN ('blue', 'yellow')", ['b', 'none']],
     ["CustomText = 'BRIGHT'", ['a']],
+    ["CustomText = 'quiet bright'", ['a', 'b']],
     ["CustomText != 'world'", ['none']],
     ["CustomReviewTime > '2025-06-01T00:00:00Z'", ['b']],
     ['CustomScore BETWEEN 1 AND 5', ['a']],
