@@ -83,7 +83,7 @@ jobs:
           curl -fsS -X PUT http://127.0.0.1:9200/_cluster/settings
           -H 'Content-Type: application/json'
           --data-binary '{"transient":{"cluster.routing.allocation.disk.threshold_enabled":false}}'
-      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts
+      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/external-visibility-live.test.ts
 
   opensearch:
     if: github.event_name == 'schedule' || inputs.integration == 'all' || inputs.integration == 'opensearch'
@@ -125,7 +125,7 @@ jobs:
           curl -fsS -X PUT http://127.0.0.1:9200/_cluster/settings
           -H 'Content-Type: application/json'
           --data-binary '{"transient":{"cluster.routing.allocation.disk.threshold_enabled":false}}'
-      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts
+      - run: node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/external-visibility-live.test.ts
 
   distributed:
     if: github.event_name == 'schedule' || inputs.integration == 'all' || inputs.integration == 'distributed'

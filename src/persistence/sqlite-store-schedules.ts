@@ -131,11 +131,14 @@ export class SQLiteScheduleStore {
       .all(this.host.localClusterName, now, pageSize) as ScheduleRow[]).map(row => this.scheduleRecord(row));
   }
 
-  deleteSchedule(namespaceId: string, scheduleId: string): boolean {
+  deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): boolean {
     return this.host.db.transaction(() => {
       this.host.assertNamespaceCanProgress(namespaceId);
-      const deleted = this.host.db.prepare('DELETE FROM schedules WHERE namespace_id = ? AND schedule_id = ?')
-        .run(namespaceId, scheduleId).changes > 0;
+      const deleted = expectedConflictToken === undefined
+        ? this.host.db.prepare('DELETE FROM schedules WHERE namespace_id = ? AND schedule_id = ?')
+          .run(namespaceId, scheduleId).changes > 0
+        : this.host.db.prepare('DELETE FROM schedules WHERE namespace_id = ? AND schedule_id = ? AND conflict_token = ?')
+          .run(namespaceId, scheduleId, Buffer.from(expectedConflictToken)).changes > 0;
       if (deleted) this.host.queueNamespaceReplicationInsideTransaction(namespaceId);
       return deleted;
     })();

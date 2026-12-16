@@ -36,7 +36,7 @@ test('a worker compute provider without its SDK fails with an error naming the p
     const { GcpCloudRunWorkerComputeProvider } = await import('./src/worker-controller/gcp-cloud-run-provider.ts');
     const results = [];
     const lambda = new AwsLambdaWorkerComputeProvider(() => false);
-    await lambda.validateConfig({ arn: 'arn:aws:lambda:us-east-1:123456789012:function:worker' })
+    await lambda.validateConfig({ arn: 'arn:aws:lambda:us-east-1:123456789012:function:worker' }, { namespaceId: 'namespace' })
       .then(() => results.push('resolved'), error => results.push(error.name + ': ' + error.message));
     const cloudRun = new GcpCloudRunWorkerComputeProvider({ allowedProjects: ['p'], allowedServiceAccounts: [] });
     await cloudRun.validateConfig({ project: 'p', region: 'us-central1', worker_pool: 'pool' })

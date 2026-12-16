@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import type { WorkflowKey } from '../src/domain.js';
 import { EventType, historyEvent } from '../src/history/events.js';
 import { TemporalWorkflowService } from '../src/history/workflow-service.js';
+import { applyWorkflowUpdateMessages, pendingWorkflowUpdateMessages } from '../src/history/workflow-update-protocol.js';
+import { temporal } from '../src/temporal-proto.js';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../src/persistence/sqlite-store.js';
 import {
   committedWorkflowUpdateState,
@@ -12,6 +14,35 @@ import {
   type WorkflowUpdateState,
   workflowUpdateStateFromHistory,
 } from '../src/history/workflow-update-state.js';
+
+test('sequences reapplied updates from their admission events', () => {
+  const key: WorkflowKey = { namespaceId: 'namespace-1', workflowId: 'workflow-1', runId: 'run-1' };
+  const request = { meta: { updateId: 'update-1' }, input: { name: 'rename' } };
+  const history = [historyEvent(5, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+    'workflowExecutionUpdateAdmittedEventAttributes', {
+      request, origin: temporal.api.enums.v1.UpdateAdmittedEventOrigin.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY,
+    })];
+  const states = new Map<string, WorkflowUpdateState>();
+  assert.deepEqual(pendingWorkflowUpdateMessages(states, key, history, 'task', 9), []);
+  const message = {
+    protocolInstanceId: 'update-1',
+    body: {
+      type_url: 'type.googleapis.com/temporal.api.update.v1.Acceptance',
+      value: temporal.api.update.v1.Acceptance.encode(temporal.api.update.v1.Acceptance.fromObject({
+        acceptedRequestMessageId: 'update-1/request', acceptedRequestSequencingEventId: 5,
+      })).finish(),
+    },
+  };
+  const applied = applyWorkflowUpdateMessages(states, [message], history, 10, key, undefined, 9);
+  const accepted = workflowUpdateStateFromHistory([...history, ...applied.events], 'update-1', key);
+  assert.equal(accepted?.acceptedEventId, 10);
+  assert.equal(accepted?.request?.input?.name, 'rename');
+  assert.throws(() => applyWorkflowUpdateMessages(new Map(), [{ ...message, body: {
+    ...message.body, value: temporal.api.update.v1.Acceptance.encode(temporal.api.update.v1.Acceptance.fromObject({
+      acceptedRequestMessageId: 'update-1/request', acceptedRequestSequencingEventId: 9,
+    })).finish(),
+  } }], history, 10, key, undefined, 9), /does not match/);
+});
 
 test('keeps lifecycle reads at the last committed stage while update changes are pending', () => {
   const key: WorkflowKey = { namespaceId: 'namespace-1', workflowId: 'workflow-1', runId: 'run-1' };

@@ -555,7 +555,7 @@ export class InternalHistoryRpcs {
         }
       }
       if (((kind === 'workflow' || kind === 'activity') && workflow.status !== 'running') ||
-        (kind === 'workflow-query' && (workflow.status === 'paused' || workflow.status === 'terminated')) ||
+        (kind === 'workflow-query' && workflow.status === 'paused') ||
         (kind === 'activity' && workflow.versioningTransitionActive)) continue;
 
       let eligible = true;
@@ -1130,9 +1130,8 @@ export class InternalHistoryRpcs {
       if (!leased) throw new RpcError(status.FAILED_PRECONDITION, 'Workflow Query task lease changed before it could be started');
       const workflow = await this.host.asyncStore.getWorkflow(leased);
       if (!workflow) throw new RpcError(status.NOT_FOUND, 'Workflow Query execution no longer exists');
-      if (workflow.status === 'paused' || workflow.status === 'terminated') {
-        throw new RpcError(status.FAILED_PRECONDITION,
-          workflow.status === 'paused' ? 'Workflow execution is paused' : 'Workflow execution is closed');
+      if (workflow.status === 'paused') {
+        throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution is paused');
       }
       return {
         pollResponse: await this.host.workflowTaskPollResponse({ task: leased, workflow, eventId: 0 },
@@ -1315,7 +1314,7 @@ export class InternalHistoryRpcs {
     const pollRequest = request.pollRequest ?? {};
     const pollTaskQueue = String(pollRequest.taskQueue?.name ?? '');
     if (pollTaskQueue) await this.host.observeTaskQueuePoller(
-      String(request.namespaceId), pollTaskQueue,
+      task.taskQueueNamespaceId ?? task.namespaceId, pollTaskQueue,
       temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_NEXUS,
       String(pollRequest.identity ?? ''), pollRequest,
     );

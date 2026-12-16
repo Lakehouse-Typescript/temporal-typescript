@@ -270,6 +270,28 @@ test('applicationFailureInfo.nextRetryDelay overrides the retry policy interval'
   });
 });
 
+test('zero and negative activity retry overrides follow the server retry state', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    await scheduleActivity(driver, 'zero-retry-override', { retryPolicy: { maximumAttempts: 3 } });
+    await failWith(driver, await driver.pollActivityTask(ACTIVITY_QUEUE), {
+      message: 'boom', applicationFailureInfo: { type: 'Boom', nextRetryDelay: { seconds: 0 } },
+    });
+    const history = await driver.history('zero-retry-override');
+    assert.equal(eventOfType(history, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED).activityTaskFailedEventAttributes.retryState,
+      RetryState.RETRY_STATE_TIMEOUT);
+    assert.deepEqual((await driver.describe('zero-retry-override')).pendingActivities, []);
+
+    await scheduleActivity(driver, 'negative-retry-override', { retryPolicy: { maximumAttempts: 3 } });
+    await failWith(driver, await driver.pollActivityTask(ACTIVITY_QUEUE), {
+      message: 'boom', applicationFailureInfo: { type: 'Boom', nextRetryDelay: { seconds: -1 } },
+    });
+    const pending = await pendingActivity(driver, 'negative-retry-override');
+    assert.equal(pending.attempt, 2);
+    assert.equal(timestampMs(pending.scheduledTime) - timestampMs(pending.lastAttemptCompleteTime), -1000);
+    assert.equal((await driver.pollActivityTask(ACTIVITY_QUEUE)).attempt, 2);
+  });
+});
+
 test('retry intervals grow by backoffCoefficient and are capped at maximumInterval', async () => {
   await withDriver(NAMESPACE, async driver => {
     await scheduleActivity(driver, 'backoff', {
@@ -617,7 +639,7 @@ test('cancelling an unknown scheduled event fails the workflow task with BAD_REQ
     const history = await driver.history('cancel-unknown');
     assert.deepEqual(eventNames(history).slice(4), [
       'ACTIVITY_TASK_SCHEDULED', 'WORKFLOW_EXECUTION_SIGNALED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED',
-      'WORKFLOW_TASK_FAILED',
+      'WORKFLOW_TASK_FAILED', 'WORKFLOW_TASK_SCHEDULED',
     ], 'the command batch is dropped and no cancel request is recorded');
     const failed = history[8]!.workflowTaskFailedEventAttributes;
     assert.equal(failed.cause, WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES);

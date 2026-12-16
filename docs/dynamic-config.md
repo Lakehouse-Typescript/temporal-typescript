@@ -2,6 +2,40 @@
 
 Namespace-scoped and global settings read from the YAML file named by `TEMPORAL_DYNAMIC_CONFIG_FILE_PATH`, with the behavior each one controls.
 
+`system.enableCrossNamespaceCommands` enables child workflow starts, external signals, and external cancellation across Namespaces. It defaults to false. Global Namespaces must share a single replication cluster with the source Namespace for these commands.
+
+```yaml
+system.enableCrossNamespaceCommands:
+  - value: true
+```
+
+Payload and Memo limits are scoped by Namespace. `limit.blobSize.warn` defaults to 512 KiB and `limit.blobSize.error` defaults to 2 MiB. Blob settings apply to Workflow inputs and Signals; Activity results, cancellation and heartbeat details, and worker-reported failures; Query inputs and results; Schedule payloads; payloads in Workflow Task commands; and Nexus StartOperation inputs dispatched to worker targets and successful completion results. Failure records preserve original context in a UTF-8-safe truncated cause when needed, and Query responses use a failed-query result for answers above the configured limit. `limit.memoSize.warn` defaults to 2 KiB and `limit.memoSize.error` defaults to 2 MiB; Memo settings cover Workflow starts, Child Workflow starts, Continue-As-New, and Memo updates. `history.maximumSignalsPerExecution` defaults to 10,000 Signals per run; set it to 0 for an unlimited count. Buffered Signals count toward the quota as they are accepted.
+
+Configure limits for a Namespace:
+
+```yaml
+limit.blobSize.warn:
+  - value: 524288
+    constraints:
+      namespace: payments
+limit.blobSize.error:
+  - value: 2097152
+    constraints:
+      namespace: payments
+limit.memoSize.warn:
+  - value: 2048
+    constraints:
+      namespace: payments
+limit.memoSize.error:
+  - value: 2097152
+    constraints:
+      namespace: payments
+history.maximumSignalsPerExecution:
+  - value: 10000
+    constraints:
+      namespace: payments
+```
+
 Worker Deployment Version reactivation signals use the process-wide `history.enableVersionReactivationSignals` dynamic setting, which defaults to true and updates when the dynamic configuration file changes. The existing `TEMPORAL_ENABLE_VERSION_REACTIVATION_SIGNALS` environment variable supplies the startup default when the dynamic setting is omitted. Configure a global value without namespace constraints:
 
 ```yaml
@@ -52,6 +86,8 @@ Workflow workers can send large Workflow Task completions in command pages by se
 ```
 
 Workers can keep a Workflow Task alive during long local work by completing it with `forceCreateNewWorkflowTask`. The service retains the first heartbeat schedule time and, when a later heartbeat arrives after the configured interval, clears stickiness and schedules a fresh task on the normal queue. The interval defaults to 30 minutes and can be set at startup with `TEMPORAL_WORKFLOW_TASK_HEARTBEAT_TIMEOUT`, in the JSON pagination configuration as `workflowTaskHeartbeatTimeoutMs`, or dynamically with `history.workflowTaskHeartbeatTimeout` and namespace constraints.
+
+After three failed or timed-out Workflow Task attempts, the service adds a jittered exponential interval to the task's start-to-close timeout. The global `history.workflowTaskRetryMaxInterval` setting caps the interval at 10 minutes by default. A value of `0` leaves the interval uncapped.
 
 Workers can opt into Workflow Heartbeat Notifications by advertising `supportsWorkflowHeartbeatNotification` and providing a worker control task queue when they poll or request an eager Workflow start. For a running Workflow Task, the service sends one best-effort notification when its first buffered signal, cancellation, timer, Activity or child-workflow result, Nexus result, or admitted Workflow Update arrives. Rollout is stable per Namespace and Workflow ID and defaults to 0 percent. Configure the Namespace rollout and dispatch timeout dynamically; the timeout defaults to 1.5 seconds:
 

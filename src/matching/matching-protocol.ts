@@ -47,6 +47,7 @@ export function toWorkflowTaskQueueResponse(
   response: WorkflowTaskResponse,
   pollRequest: OutgoingRequest<TemporalProto.api.workflowservice.v1.IPollWorkflowTaskQueueRequest>,
 ): RpcResponse {
+  if (!response.taskToken?.length) return {};
   return {
     taskToken: response.taskToken ?? new Uint8Array(),
     workflowExecution: response.workflowExecution,
@@ -128,6 +129,7 @@ export function toMatchingActivityTaskQueueResponse(response: ActivityTaskRespon
 }
 
 export function toActivityTaskQueueResponse(response: ActivityTaskResponse): RpcResponse {
+  if (!response.taskToken?.length) return {};
   return {
     taskToken: response.taskToken ?? new Uint8Array(),
     workflowExecution: response.workflowExecution,
@@ -162,5 +164,5 @@ export function toMatchingNexusTaskQueueResponse(response: NexusTaskResponse): R
 export function toNexusTaskQueueResponse(
   envelope: { response?: NexusTaskResponse | null },
 ): NexusTaskResponse | RpcResponse {
-  return envelope.response ?? { taskToken: new Uint8Array(), pollerGroupInfos: [] };
+  return envelope.response?.taskToken?.length ? envelope.response : {};
 }

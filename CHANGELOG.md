@@ -1,11 +1,10 @@
 # Changelog
 
-## 1.0.0 (unreleased)
+## 0.2.0
 
-The first stable release of the Temporal TypeScript service.
-
-- Provides production-ready SQLite, PostgreSQL, MySQL 8.0, and Cassandra 5.0 persistence.
-- Provides production-ready Elasticsearch 9.6 and OpenSearch 3.10 Visibility, multi-host service roles, and cross-cluster replication.
-- Supports Temporal SDK clients and workers over gRPC, plus the documented REST/JSON and Nexus HTTP APIs.
-- Requires Node.js 22 or newer and includes the `temporal-typescript` command-line entry point.
-- Verifies relational databases in CI and runs live Cassandra, search Visibility, multi-host, and replication checks in the on-demand integration workflow.
+- Expanded workflow scheduling, callback handling, Nexus delivery, and workflow update processing.
+- Improved activity retries and timeouts, workflow signals, task completion, and history pagination.
+- Strengthened persistence and visibility behavior across SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, and OpenSearch.
+- Added Temporal SDK interoperability checks and expanded database, multi-host, schedule, and workflow regression coverage.
+- Added dynamic configuration guidance and updated the architecture, deployment, and testing documentation.
+- Requires Node.js 22.14 or newer on 22.x, or 23.6 or newer.

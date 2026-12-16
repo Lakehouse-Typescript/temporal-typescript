@@ -289,8 +289,18 @@ export class SQLiteChasmStore {
   ): ChasmExecutionRecord | undefined {
     const row = this.host.db.prepare(`SELECT * FROM chasm_executions
       WHERE namespace_id = ? AND archetype_id = ? AND business_id = ?
-      ORDER BY start_time DESC, run_id DESC LIMIT 1`)
+      ORDER BY (state IN ('running', 'paused')) DESC, start_time DESC, run_id DESC LIMIT 1`)
       .get(namespaceId, archetypeId, businessId) as ChasmExecutionRow | undefined;
+    return row ? chasmExecutionRecord(row) : undefined;
+  }
+
+  getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): ChasmExecutionRecord | undefined {
+    if (!requestId) return undefined;
+    const row = this.host.db.prepare(`SELECT * FROM chasm_executions
+      WHERE namespace_id = ? AND archetype_id = ? AND business_id = ? AND create_request_id = ?`)
+      .get(namespaceId, archetypeId, businessId, requestId) as ChasmExecutionRow | undefined;
     return row ? chasmExecutionRecord(row) : undefined;
   }
 

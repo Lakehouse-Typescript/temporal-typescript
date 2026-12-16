@@ -94,7 +94,9 @@ test('Cassandra Schedule writes keep the LWT on the primary table and maintain i
   assert.equal(await store.countSchedulesByPaused(namespaceId, false), 0);
 
   mark = fake.statements.length;
-  assert.equal(await store.deleteSchedule(namespaceId, 'alpha'), true);
+  assert.equal(await store.deleteSchedule(namespaceId, 'alpha', created.conflictToken), false);
+  assert.deepEqual(indexRows(fake, namespaceId), { paused: ['alpha:true'], due: ['alpha@2000'] });
+  assert.equal(await store.deleteSchedule(namespaceId, 'alpha', updated.conflictToken), true);
   assert.deepEqual(conditionalTables(fake, mark), ['ts_schedules_by_namespace']);
   assert.deepEqual(indexRows(fake, namespaceId), { paused: [], due: [] });
   assert.equal(fake.flags.filter(flag => flag.startsWith('MIXED_LWT') || flag.startsWith('LWT_DEFAULT')).length, 0);

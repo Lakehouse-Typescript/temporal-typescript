@@ -5,7 +5,7 @@
  * assertions run everywhere and backend differences surface as failures.
  */
 import { randomUUID } from 'node:crypto';
-import type { TestContext } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import type { NativeAsyncEventStore } from '../../src/persistence/store.js';
 import { createFakeCassandra, type FakeCassandraConnection } from './cassandra-fake.js';
 import {
@@ -20,9 +20,20 @@ export type StoreContractBackend = HistoryStoreBackend | 'cassandra';
 
 export const storeContractBackends: readonly StoreContractBackend[] = [...historyStoreBackends, 'cassandra'];
 
-/** `test(name, storeContractTestOptions(backend), …)`: SQL backends skip when their URL is unset. */
-export function storeContractTestOptions(backend: StoreContractBackend): { skip: string | false; timeout: number } {
+/** SQL backends skip when their URL is unset. */
+function storeContractTestOptions(backend: StoreContractBackend): { skip: string | false; timeout: number } {
   return backend === 'cassandra' ? { skip: false, timeout: 120_000 } : historyStoreTestOptions(backend);
+}
+
+/** A suite can open a fresh database for every case, so its timeout applies to each test. */
+export function storeContractSuiteOptions(backend: StoreContractBackend): { skip: string | false } {
+  return { skip: storeContractTestOptions(backend).skip };
+}
+
+export function storeContractTest(backend: StoreContractBackend):
+  (name: string, run: (context: TestContext) => void | Promise<void>) => Promise<void> {
+  const { timeout } = storeContractTestOptions(backend);
+  return (name, run) => test(name, { timeout }, run);
 }
 
 export type StoreContractTarget =

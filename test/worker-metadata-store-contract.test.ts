@@ -19,7 +19,8 @@ import {
   crashOnce,
   openStoreContractTarget,
   storeContractBackends,
-  storeContractTestOptions,
+  storeContractSuiteOptions,
+  storeContractTest,
   type StoreContractTarget,
 } from './support/worker-store-backends.js';
 
@@ -135,7 +136,8 @@ function groupKeys(groups: readonly WorkerHeartbeatGroupRecord[]): string[] {
 }
 
 for (const backend of storeContractBackends) {
-  describe(`worker metadata store contract on ${backend}`, storeContractTestOptions(backend), () => {
+  describe(`worker metadata store contract on ${backend}`, storeContractSuiteOptions(backend), () => {
+    const test = storeContractTest(backend);
     test('a heartbeat is recorded once and updated or deleted only while its time and payload are current', async t => {
       const target = await openStoreContractTarget(t, backend);
       const store = workerMetadataStore(target);

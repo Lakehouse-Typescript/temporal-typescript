@@ -24,9 +24,11 @@ import type {
 import {
   decodeHistoryEvent,
   durationMilliseconds,
+  eventAttributes,
   EventType,
   historyEvent,
   historyEventId,
+  historyEventType,
   timestamp,
 } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
@@ -262,7 +264,9 @@ export class WorkflowTaskDispatch {
         ])),
       }),
       messages: leased.task.kind === 'workflow'
-        ? this.host.pendingWorkflowUpdateMessages(key, allHistory ?? historyPage, leased.task.taskToken, canPageHistory)
+        ? this.host.pendingWorkflowUpdateMessages(
+          key, allHistory ?? historyPage, leased.task.taskToken, responseStartedEventId - 1, canPageHistory,
+        )
         : [],
       pollerGroupId,
       pollerGroupInfos: [],
@@ -290,7 +294,7 @@ export class WorkflowTaskDispatch {
       workerControlTaskQueue = '',
     } = poll;
     if ((task.kind === 'workflow' && workflow.status !== 'running') ||
-      (task.kind === 'workflow-query' && (workflow.status === 'paused' || workflow.status === 'terminated'))) {
+      (task.kind === 'workflow-query' && workflow.status === 'paused')) {
       throw new RpcError(status.FAILED_PRECONDITION,
         workflow.status === 'paused' ? 'Workflow execution is paused' : 'Workflow execution is closed');
     }
@@ -340,7 +344,16 @@ export class WorkflowTaskDispatch {
       ),
       startedEventData,
     ] : undefined;
-    const timeoutMs = durationMilliseconds(this.host.workflowTaskTimeoutFromHistory(history));
+    const isScheduledEvent = (data: Uint8Array): boolean => historyEventId(data) === task.scheduledEventId &&
+      historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED;
+    const indexedEvent = history[task.scheduledEventId - 1];
+    const scheduledEvent = transientHistoryEvents?.[0] ?? (task.scheduledEventId > 0
+      ? indexedEvent && isScheduledEvent(indexedEvent) ? indexedEvent : history.find(isScheduledEvent)
+      : undefined);
+    const scheduledTimeout = scheduledEvent
+      ? eventAttributes(scheduledEvent, 'workflowTaskScheduledEventAttributes')?.startToCloseTimeout
+      : undefined;
+    const timeoutMs = Math.ceil(durationMilliseconds(scheduledTimeout ?? this.host.workflowTaskTimeoutFromHistory(history)));
     const versioningRevisionNumber = task.kind === 'workflow'
       ? await this.host.workflowTaskDispatchRevisionNumberAsync(
         workflow.namespaceId, workflow, deploymentOptions, pollerTaskQueue, transaction,
@@ -402,7 +415,7 @@ export class WorkflowTaskDispatch {
       temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW, identity, request);
     const canLease: AsyncTaskEligibility = async (task, workflow, transaction) => {
       if ((task.kind === 'workflow' && workflow.status !== 'running') ||
-        (task.kind === 'workflow-query' && (workflow.status === 'paused' || workflow.status === 'terminated'))) return false;
+        (task.kind === 'workflow-query' && workflow.status === 'paused')) return false;
       const store = transaction ?? this.host.asyncStore;
       if (task.kind === 'workflow' && !this.host.workerCanStartWorkflowSessionTask(workflow, transaction
         ? await this.host.taskStartTransactionHistoryView(transaction, workflow)
@@ -439,18 +452,11 @@ export class WorkflowTaskDispatch {
           sessionInfo,
         }),
       undefined, canLease, sessionNormalQueue ? [sessionNormalQueue] : []);
-    if (!leased) return this.host.withPollerScalingDecision({
-      taskToken: new Uint8Array(),
-      previousStartedEventId: 0,
-      startedEventId: 0,
-      attempt: 0,
-      backlogCountHint: 0,
-      nextPageToken: new Uint8Array(),
-      queries: {},
-      messages: [],
-      pollerGroupInfos: [],
-    }, await this.host.pollerScalingDecision(namespace.id, taskQueue,
-      temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW, request, pollStartedAt, ['workflow', 'workflow-query']));
+    if (!leased) {
+      await this.host.pollerScalingDecision(namespace.id, taskQueue,
+        temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW, request, pollStartedAt, ['workflow', 'workflow-query']);
+      return {};
+    }
 
     if (this.host.historyClient && (leased.task.kind === 'workflow' || leased.task.kind === 'workflow-query')) {
       const requestId = randomUUID();
@@ -537,12 +543,12 @@ export class WorkflowTaskDispatch {
     const leased = await this.waitForTask(namespace.id, taskQueue,
       ['nexus', 'nexus-cancel', 'nexus-handler-callback'], identity, pollCancelled,
       () => new Uint8Array());
-    if (!leased) return this.host.withPollerScalingDecision(
-      { taskToken: new Uint8Array(), pollerGroupId: '', pollerGroupInfos: [] },
+    if (!leased) {
       await this.host.pollerScalingDecision(namespace.id, taskQueue,
         temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_NEXUS, request, pollStartedAt,
-        ['nexus', 'nexus-cancel', 'nexus-handler-callback']),
-    );
+        ['nexus', 'nexus-cancel', 'nexus-handler-callback']);
+      return {};
+    }
 
     const task = leased.task;
     if (this.host.historyClient) {

@@ -8,9 +8,12 @@ import { compareStringsOrdinal } from '../string-order.js';
  * a change here should alter the schema of existing MySQL databases (new or different indexes,
  * column types, collations, triggers): the next start then re-runs schema setup once.
  */
-export const MYSQL_PG_COMPAT_SCHEMA_REVISION = 7;
+export const MYSQL_PG_COMPAT_SCHEMA_REVISION = 8;
 export const MYSQL_TEXT_COLLATION = 'utf8mb4_0900_bin';
 const mysqlSchemaMigrationLockKey = createHash('sha256').update('temporal-typescript-mysql-schema-migration').digest('hex');
+const mysqlTransactionLockTimeoutSeconds = 60;
+// MySQL uses a negative timeout to wait for schema work of any duration.
+const mysqlSchemaLockTimeoutSeconds = -1;
 
 const wideIdTextColumns = new Set([
   'activity_type', 'archetype_id', 'build_id', 'business_id', 'callback_delivery_id', 'create_request_id',
@@ -129,8 +132,7 @@ export class MySqlPgCompatiblePool {
  * - `pg_advisory_xact_lock_shared` is acquired EXCLUSIVELY: MySQL has no shared named locks, so
  *   holders of a shared lock serialize with each other (not just with exclusive holders). This is
  *   safe but reduces concurrency for code paths that only need a shared lock.
- * - GET_LOCK waits at most 60 seconds and then fails, where PostgreSQL waits indefinitely (bounded only
- *   by statement_timeout/lock_timeout).
+ * - Ordinary locks wait up to 60 seconds. Schema locks wait for the current migration to finish.
  */
 export class MySqlPgCompatibleClient {
   /** Held locks: hash of the PostgreSQL lock key → database-scoped MySQL lock name. */
@@ -166,9 +168,13 @@ export class MySqlPgCompatibleClient {
       return { rows: [], rowCount: 0 };
     }
     if (/^SELECT\s+pg_advisory_xact_lock(?:_shared)?\(/i.test(sql.trim())) {
-      const lockKey = createHash('sha256').update(String(values[0] ?? '')).digest('hex');
+      const advisoryKey = String(values[0] ?? '');
+      const lockKey = createHash('sha256').update(advisoryKey).digest('hex');
       if (this.advisoryLocks.has(lockKey)) return { rows: [], rowCount: 0 };
-      const lockName = await acquireDatabaseScopedLock(this.connection, lockKey, 60);
+      const schemaLock = advisoryKey === 'temporal-typescript-history-schema' ||
+        advisoryKey === 'temporal-typescript-matching-schema';
+      const lockName = await acquireDatabaseScopedLock(this.connection, lockKey,
+        schemaLock ? mysqlSchemaLockTimeoutSeconds : mysqlTransactionLockTimeoutSeconds);
       if (!lockName) throw new Error(`Timed out acquiring a MySQL ${this.options.applicationName} transaction lock`);
       this.advisoryLocks.set(lockKey, lockName);
       return { rows: [], rowCount: 0 };
@@ -261,7 +267,7 @@ export async function migrateMySqlHistoryIdSchema(pool: MySqlPool): Promise<void
   let historySchemaLockName: string | undefined;
   let schemaMigrationLockName: string | undefined;
   try {
-    lockName = await acquireDatabaseScopedLock(connection, 'temporal-typescript-history-wide-id-schema-v2', 60);
+    lockName = await acquireDatabaseScopedLock(connection, 'temporal-typescript-history-wide-id-schema-v2', mysqlSchemaLockTimeoutSeconds);
     if (!lockName) throw new Error('Timed out acquiring the MySQL History schema migration lock');
 
     const [historyTables] = await connection.query(`SELECT 1 FROM information_schema.tables
@@ -269,10 +275,10 @@ export async function migrateMySqlHistoryIdSchema(pool: MySqlPool): Promise<void
     if (!Array.isArray(historyTables) || historyTables.length === 0) return;
 
     const historySchemaLockKey = createHash('sha256').update('temporal-typescript-history-schema').digest('hex');
-    historySchemaLockName = await acquireDatabaseScopedLock(connection, historySchemaLockKey, 60);
+    historySchemaLockName = await acquireDatabaseScopedLock(connection, historySchemaLockKey, mysqlSchemaLockTimeoutSeconds);
     if (!historySchemaLockName) throw new Error('Timed out acquiring the MySQL History schema lock');
 
-    schemaMigrationLockName = await acquireDatabaseScopedLock(connection, mysqlSchemaMigrationLockKey, 60);
+    schemaMigrationLockName = await acquireDatabaseScopedLock(connection, mysqlSchemaMigrationLockKey, mysqlSchemaLockTimeoutSeconds);
     if (!schemaMigrationLockName) throw new Error('Timed out acquiring the MySQL History schema migration lock');
 
     await connection.query(`CREATE TABLE IF NOT EXISTS temporal_history_schema_migrations (
@@ -314,7 +320,7 @@ async function migrateMySqlNoPadTextCollation(
   serviceTables: ReadonlySet<string>,
   serviceName: string,
 ): Promise<void> {
-  const lockName = await acquireDatabaseScopedLock(connection, mysqlSchemaMigrationLockKey, 60);
+  const lockName = await acquireDatabaseScopedLock(connection, mysqlSchemaMigrationLockKey, mysqlSchemaLockTimeoutSeconds);
   if (!lockName) throw new Error(`Timed out acquiring the MySQL ${serviceName} collation migration lock`);
   try {
     await convertMySqlNoPadTextCollation(connection, serviceTables, serviceName);
@@ -391,7 +397,7 @@ export async function migrateMySqlNoPadTextCollationSchema(
   let lockName: string | undefined;
   try {
     const keyHash = createHash('sha256').update(advisoryLockKey).digest('hex');
-    lockName = await acquireDatabaseScopedLock(connection, keyHash, 60);
+    lockName = await acquireDatabaseScopedLock(connection, keyHash, mysqlSchemaLockTimeoutSeconds);
     if (!lockName) throw new Error(`Timed out acquiring the MySQL ${serviceName} schema lock`);
     await migrateMySqlNoPadTextCollation(connection, serviceTables, serviceName);
   } finally {
@@ -2029,23 +2035,31 @@ async function translateCreateIndex(connection: PoolConnection, sql: string): Pr
   if (predicate && /[;]|--|\/\*|\b(?:SELECT|UNION|EXISTS|CURRENT_USER|CURRENT_DATE|CURRENT_TIMESTAMP)\b/i.test(predicate)) {
     throw unsupported(sql, 'a partial index predicate');
   }
-  const specs = splitTopLevel(match[4]!).map(specification => {
+  const parsedSpecs = splitTopLevel(match[4]!).map(specification => {
     const trimmed = specification.trim();
     const direction = trimmed.match(/\s+(ASC|DESC)$/i);
     const body = direction ? trimmed.slice(0, direction.index).trim() : trimmed;
-    const column = body.match(/^([\w`]+)$/);
+    const column = body.match(/^([\w`]+)(?:\s+COLLATE\s+(?:"C"|`C`|C))?$/i);
     return column
-      ? { kind: 'column' as const, name: stripIdentifier(column[1]!), direction: direction?.[1] }
+      ? {
+        kind: 'column' as const, name: stripIdentifier(column[1]!), direction: direction?.[1],
+        collated: column[0] !== column[1], original: body,
+      }
       : { kind: 'expression' as const, expression: translateIndexExpression(body), direction: direction?.[1] };
   });
-  const columnNames = specs.flatMap(spec => spec.kind === 'column' ? [spec.name] : []);
+  const columnNames = parsedSpecs.flatMap(spec => spec.kind === 'column' ? [spec.name] : []);
   const [metadata] = columnNames.length === 0 ? [[]] : await queryInformationSchema(connection,
-    `SELECT column_name, data_type, character_maximum_length
+    `SELECT column_name, data_type, character_maximum_length, collation_name
       FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?
         AND column_name IN (${columnNames.map(() => '?').join(', ')})`, [table, ...columnNames]);
   const columnInfo = new Map(Array.isArray(metadata) ? (metadata as Array<{
-    column_name: string; data_type: string; character_maximum_length: number | null;
+    column_name: string; data_type: string; character_maximum_length: number | null; collation_name: string | null;
   }>).map(column => [column.column_name.toLowerCase(), column]) : []);
+  // A matching column collation can use a regular index key, including a bounded prefix.
+  const specs = parsedSpecs.map(spec => spec.kind === 'column' && spec.collated &&
+    columnInfo.get(spec.name.toLowerCase())?.collation_name !== MYSQL_TEXT_COLLATION
+    ? { kind: 'expression' as const, expression: translateIndexExpression(spec.original), direction: spec.direction }
+    : spec);
   const budgets: MySqlKeyPartBudget[] = specs.map(spec => {
     if (spec.kind === 'expression') return { fixedBytes: 32 };
     const info = columnInfo.get(spec.name.toLowerCase());

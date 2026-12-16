@@ -98,9 +98,10 @@ function validateUpdateRequestCorrelation(
   sequencingEventId: unknown,
   request: UpdateRequest | null | undefined,
   messageKind: 'acceptance' | 'rejection',
+  taskSequencingEventId?: number,
 ): void {
-  const expectedMessageId = `update-request-${updateId}`;
-  const expectedSequencingEventId = Number(state.admittedEventId ?? 0);
+  const expectedMessageId = `${updateId}/request`;
+  const expectedSequencingEventId = Number(state.admittedEventId ?? taskSequencingEventId ?? state.sentSequencingEventId ?? 0);
   const actualSequencingEventId = Number(sequencingEventId ?? 0);
   if (String(messageId ?? '') !== expectedMessageId ||
     !Number.isSafeInteger(actualSequencingEventId) || actualSequencingEventId !== expectedSequencingEventId ||
@@ -137,15 +138,16 @@ function resurrectAdmittedWorkflowUpdate(
     throw new RpcError(status.INVALID_ARGUMENT,
       'Resurrected Workflow Update request ID does not match its protocol instance ID');
   }
-  const admittedEventId = Number(sequencingEventId ?? 0);
-  if (!Number.isSafeInteger(admittedEventId) || admittedEventId < 0) {
+  const sentSequencingEventId = Number(sequencingEventId ?? 0);
+  if (!Number.isSafeInteger(sentSequencingEventId) || sentSequencingEventId < 0) {
     throw new RpcError(status.INVALID_ARGUMENT, 'Resurrected Workflow Update sequence ID is invalid');
   }
   return {
     key,
     updateId,
     request,
-    ...(admittedEventId > 0 ? { admittedEventId } : {}),
+    requestPayloadInRegistry: true,
+    ...(sentSequencingEventId > 0 ? { sentSequencingEventId } : {}),
     admittedAt: Date.now(),
     stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
   };
@@ -155,7 +157,8 @@ export function pendingWorkflowUpdateMessages(
   workflowUpdates: Map<string, WorkflowUpdateState>,
   key: WorkflowKey,
   history: Uint8Array[],
-  taskToken?: string,
+  taskToken: string,
+  sequencingEventId: number,
   useRecoveredStateOnly = false,
 ): Array<ProtoMessage<Temporal.api.protocol.v1.IMessage>> {
   const candidates = new Map<string, WorkflowUpdateState>();
@@ -194,19 +197,21 @@ export function pendingWorkflowUpdateMessages(
   const orderedCandidates = [...candidates.values()].sort((left, right) =>
     (left.admittedAt ?? 0) - (right.admittedAt ?? 0));
   for (const state of orderedCandidates) {
-    if (!state.request) continue;
+    // The worker receives a durable admission through history, using its event ID for sequencing.
+    if (!state.request || state.admittedEventId !== undefined) continue;
     messages.push({
-      id: `update-request-${state.updateId}`,
+      id: `${state.updateId}/request`,
       protocolInstanceId: state.updateId,
-      ...(state.admittedEventId ? { sequencingId: 'eventId', eventId: state.admittedEventId } : {}),
+      sequencingId: 'eventId',
+      eventId: sequencingEventId,
       body: {
         type_url: 'type.googleapis.com/temporal.api.update.v1.Request',
         value: temporal.api.update.v1.Request.encode(state.request).finish(),
       },
     });
-    if (taskToken) {
-      workflowUpdates.set(workflowUpdateStorageKey(key, state.updateId), { ...state, sentTaskToken: taskToken });
-    }
+    workflowUpdates.set(workflowUpdateStorageKey(key, state.updateId), {
+      ...state, sentTaskToken: taskToken, sentSequencingEventId: sequencingEventId,
+    });
   }
   return messages;
 }
@@ -218,6 +223,7 @@ export function applyWorkflowUpdateMessages(
   firstEventId: number,
   key: WorkflowKey,
   workflowUpdateHistoryIndex?: WorkflowUpdateHistoryIndex,
+  taskSequencingEventId?: number,
 ): { events: Uint8Array[]; rejectedUpdateIds: string[] } {
   const events: Uint8Array[] = [];
   const rejectedUpdateIds: string[] = [];
@@ -268,6 +274,7 @@ export function applyWorkflowUpdateMessages(
         accepted.acceptedRequestSequencingEventId,
         accepted.acceptedRequest,
         'acceptance',
+        taskSequencingEventId,
       );
       if (state.rejection) {
         throw new RpcError(status.INVALID_ARGUMENT, `Workflow Update ${protocolInstanceId} was already rejected`);
@@ -279,7 +286,7 @@ export function applyWorkflowUpdateMessages(
           protocolInstanceId,
           acceptedRequestMessageId: accepted.acceptedRequestMessageId,
           acceptedRequestSequencingEventId: accepted.acceptedRequestSequencingEventId,
-          acceptedRequest: state.request,
+          ...(state.admittedEventId === undefined ? { acceptedRequest: state.request } : {}),
         });
       events.push(acceptedEvent);
       appendIndexedWorkflowUpdateEvent(updateHistoryIndex, acceptedEvent);
@@ -325,6 +332,7 @@ export function applyWorkflowUpdateMessages(
         rejected.rejectedRequestSequencingEventId,
         rejected.rejectedRequest,
         'rejection',
+        taskSequencingEventId,
       );
       if (state.stage >= temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED) {
         if (state.rejection) continue;

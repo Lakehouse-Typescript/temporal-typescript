@@ -1,0 +1,13 @@
+{
+  "name": "temporal-sdk-interoperability-tests",
+  "private": true,
+  "dependencies": {
+    "@temporalio/activity": "1.28.0",
+    "@temporalio/client": "1.28.0",
+    "@temporalio/common": "1.28.0",
+    "@temporalio/nexus": "1.28.0",
+    "@temporalio/worker": "1.28.0",
+    "@temporalio/workflow": "1.28.0",
+    "nexus-rpc": "0.0.3"
+  }
+}

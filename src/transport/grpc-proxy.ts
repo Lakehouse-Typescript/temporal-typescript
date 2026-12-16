@@ -1,5 +1,6 @@
 import {
   Client,
+  Metadata,
   status,
   type ClientUnaryCall,
   type ServiceError,
@@ -80,9 +81,8 @@ export class GrpcServiceProxy {
         method.requestSerialize,
         method.responseDeserialize,
         request,
-        {
-          ...(context ? { metadata: context.metadata, deadline: context.deadline } : {}),
-        },
+        context?.metadata ?? new Metadata(),
+        context ? { deadline: context.deadline } : {},
         (error, response) => {
           if (error) {
             finish(reject, error as ServiceError);

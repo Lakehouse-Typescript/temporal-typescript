@@ -251,8 +251,11 @@ export class ChasmEngine {
         return { execution: record, created: true };
       }
 
+      const original = await this.store.getChasmExecutionByCreateRequest(
+        input.namespaceId, input.businessId, component.archetypeId, record.createRequestId,
+      );
+      if (original) return { execution: original, created: false };
       const current = await this.store.getCurrentChasmExecution(input.namespaceId, input.businessId, component.archetypeId);
-      if (current?.createRequestId === record.createRequestId) return { execution: current, created: false };
       if (current && (current.state === 'running' || current.state === 'paused')) {
         throw new ChasmExecutionAlreadyStartedError(current);
       }

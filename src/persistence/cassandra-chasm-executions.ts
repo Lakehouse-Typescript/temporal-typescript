@@ -1095,6 +1095,15 @@ export class CassandraChasmStore {
     return record && currentExecutionMatches(current, record) ? record : undefined;
   }
 
+  async getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): Promise<ChasmExecutionRecord | undefined> {
+    if (!requestId) return undefined;
+    const key: ChasmExecutionKey = { namespaceId, businessId, archetypeId, runId: '' };
+    const request = await this.getCreateRequest(key, requestId);
+    return request ? this.getChasmExecution({ ...key, runId: request.runId }) : undefined;
+  }
+
   async getChasmUpdateWithStartRequest(
     namespaceId: string,
     businessId: string,

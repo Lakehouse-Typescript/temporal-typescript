@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { temporal } from '../src/temporal-proto.js';
+import { workflowHistoryShardId } from '../src/history/history-shards.js';
 import {
   adminClient,
   eventually,
@@ -11,7 +14,7 @@ import {
   workflowClient,
   type ServerProcess,
 } from './support/server-process.js';
-import { createFreshDatabase, sqlTestUrl } from './sql-test-databases.js';
+import { createFreshDatabase, sqlTestUrl, withRawConnection } from './sql-test-databases.js';
 
 const testOptions = {
   skip: sqlTestUrl('postgres') ? false : 'set TEMPORAL_TEST_POSTGRES_URL to run live distributed tests',
@@ -188,6 +191,10 @@ test('split API, History, Matching, and Worker roles serve an activity workflow 
   const matchingAddresses = await Promise.all([reserveServerAddresses(), reserveServerAddresses()]);
   const workerAddresses = await reserveServerAddresses();
   const matchingTargets = matchingAddresses.map(address => address.matchingAddress).join(',');
+  const configDirectory = temporaryDataDirectory();
+  dataDirectories.push(configDirectory);
+  const dynamicConfigPath = join(configDirectory.path, 'dynamic-config.yaml');
+  writeFileSync(dynamicConfigPath, 'system.enableCrossNamespaceCommands:\n  - value: true\n');
   const sharedEnvironment = {
     TEMPORAL_PERSISTENCE_DRIVER: 'postgres',
     TEMPORAL_DATABASE_URL: historyDatabase.url,
@@ -197,6 +204,7 @@ test('split API, History, Matching, and Worker roles serve an activity workflow 
     TEMPORAL_CLUSTER_ADDRESS: apiAddresses.frontendAddress,
     TEMPORAL_CLUSTER_HTTP_ADDRESS: `http://${apiAddresses.httpAddress}`,
     TEMPORAL_HISTORY_SHARD_COUNT: '16',
+    TEMPORAL_DYNAMIC_CONFIG_FILE_PATH: dynamicConfigPath,
     TEMPORAL_HISTORY_TARGET: historyAddresses[0]!.historyAddress,
     TEMPORAL_HISTORY_SERVICE_TARGET: historyAddresses[0]!.historyServiceAddress,
     TEMPORAL_MATCHING_TARGETS: matchingTargets,
@@ -303,4 +311,89 @@ test('split API, History, Matching, and Worker roles serve an activity workflow 
     execution: { workflowId: 'multi-host-activity' },
   });
   assert.ok((history.history?.events?.length ?? 0) >= 8, 'the split deployment completed and persisted the activity workflow');
+
+  const namespaceInfo = await client.call('describeNamespace', { namespace });
+  const namespaceId = String(namespaceInfo.namespaceInfo.id);
+  const secondHostShards = await withRawConnection(historyDatabase, query => query(`
+    SELECT shards.shard_id FROM history_shards AS shards
+    JOIN history_hosts AS hosts ON hosts.owner_id = shards.owner_id
+    WHERE hosts.service_address = $1`, [historyAddresses[1]!.historyServiceAddress]));
+  const shardIds = new Set(secondHostShards.map(row => Number(row.shard_id)));
+  const firstHostShards = await withRawConnection(historyDatabase, query => query(`
+    SELECT shards.shard_id FROM history_shards AS shards
+    JOIN history_hosts AS hosts ON hosts.owner_id = shards.owner_id
+    WHERE hosts.service_address = $1`, [historyAddresses[0]!.historyServiceAddress]));
+  const firstShardIds = new Set(firstHostShards.map(row => Number(row.shard_id)));
+  assert.ok(shardIds.size > 0, 'the second History host owns shards');
+  const workflowId = Array.from({ length: 1_000 }, (_, index) => `routed-update-${index}`)
+    .find(id => shardIds.has(workflowHistoryShardId(namespaceId, id, 16)));
+  assert.ok(workflowId, 'a workflow can be routed to the second History host');
+  const started = await client.call('startWorkflowExecution', {
+    namespace, workflowId, workflowType: { name: 'routed-update' }, taskQueue: { name: 'routed-updates' },
+    requestId: randomUUID(), identity: 'distributed-e2e',
+  });
+  const admitted = await client.call('updateWorkflowExecution', {
+    namespace, workflowExecution: { workflowId, runId: started.runId },
+    request: { meta: { updateId: 'routed' }, input: { name: 'set' } },
+    waitPolicy: { lifecycleStage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED },
+  });
+  const polled = await client.call('pollWorkflowExecutionUpdate', { namespace, updateRef: admitted.updateRef });
+  assert.equal(polled.stage, admitted.stage, 'the poll reaches the host holding the pending update');
+  assert.equal(polled.updateRef.workflowExecution.runId, started.runId);
+  assert.equal(polled.updateRef.updateId, 'routed');
+
+  const targetNamespace = `distributed-target-${randomUUID()}`;
+  await client.call('registerNamespace', {
+    namespace: targetNamespace, workflowExecutionRetentionPeriod: { seconds: 86_400 },
+  });
+  const targetInfo = await client.call('describeNamespace', { namespace: targetNamespace });
+  const targetNamespaceId = String(targetInfo.namespaceInfo.id);
+  const children = Array.from({ length: 1_000 }, (_, index) => `cross-child-${index}`)
+    .filter(id => shardIds.has(workflowHistoryShardId(targetNamespaceId, id, 16))).slice(0, 2);
+  const parentId = Array.from({ length: 1_000 }, (_, index) => `cross-parent-${index}`)
+    .find(id => firstShardIds.has(workflowHistoryShardId(namespaceId, id, 16)));
+  assert.equal(children.length, 2, 'two children can be routed to the second History host');
+  assert.ok(parentId, 'the parent can be routed to the first History host');
+  await client.call('startWorkflowExecution', {
+    namespace, workflowId: parentId, workflowType: { name: 'cross-parent' },
+    taskQueue: { name: 'cross-parent-queue' }, requestId: randomUUID(),
+  });
+  const poll = (ns: string, queue: string) => client.call('pollWorkflowTaskQueue', {
+    namespace: ns, taskQueue: { name: queue }, identity: 'distributed-e2e-worker',
+  }, 70_000);
+  const complete = (ns: string, taskToken: unknown, commands: unknown[]) =>
+    client.call('respondWorkflowTaskCompleted', {
+      namespace: ns, taskToken, identity: 'distributed-e2e-worker', commands,
+    });
+  const parentTask = await poll(namespace, 'cross-parent-queue');
+  await complete(namespace, parentTask.taskToken, children.map((workflowId, index) => ({
+    commandType: CommandType.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+    startChildWorkflowExecutionCommandAttributes: {
+      namespace: targetNamespace, workflowId, workflowType: { name: 'cross-child' },
+      taskQueue: { name: `cross-child-queue-${index}` },
+      parentClosePolicy: temporal.api.enums.v1.ParentClosePolicy.PARENT_CLOSE_POLICY_TERMINATE,
+    },
+  })));
+  const childTask = await poll(targetNamespace, 'cross-child-queue-0');
+  await complete(targetNamespace, childTask.taskToken, [{
+    commandType: CommandType.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+    completeWorkflowExecutionCommandAttributes: { result: { payloads: [] } },
+  }]);
+  const getEvents = async (ns: string, workflowId: string) =>
+    (await client.call('getWorkflowExecutionHistory', { namespace: ns, execution: { workflowId } })).history?.events ?? [];
+  const parentEvents = await eventually(() => getEvents(namespace, parentId), events =>
+    events.some((event: { childWorkflowExecutionCompletedEventAttributes?: unknown }) =>
+      Boolean(event.childWorkflowExecutionCompletedEventAttributes)), 70_000);
+  assert.ok(parentEvents.some((event: { childWorkflowExecutionCompletedEventAttributes?: unknown }) =>
+    Boolean(event.childWorkflowExecutionCompletedEventAttributes)), 'child completion reaches the parent host');
+  const finalParentTask = await poll(namespace, 'cross-parent-queue');
+  await complete(namespace, finalParentTask.taskToken, [{
+    commandType: CommandType.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+    completeWorkflowExecutionCommandAttributes: { result: { payloads: [] } },
+  }]);
+  const childEvents = await eventually(() => getEvents(targetNamespace, children[1]!), events =>
+    events.some((event: { workflowExecutionTerminatedEventAttributes?: unknown }) =>
+      Boolean(event.workflowExecutionTerminatedEventAttributes)), 70_000);
+  assert.ok(childEvents.some((event: { workflowExecutionTerminatedEventAttributes?: unknown }) =>
+    Boolean(event.workflowExecutionTerminatedEventAttributes)), 'parent close reaches the child host');
 });

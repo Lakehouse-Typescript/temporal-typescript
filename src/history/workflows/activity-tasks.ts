@@ -53,6 +53,7 @@ import {
   taskTokenBytes,
   taskTokenString,
   timestampMilliseconds,
+  validateProtobufDuration,
 } from '../workflow-service-helpers.js';
 import { workerDeploymentPollOptions, workerVersionStampFromCapabilities } from '../deployments/worker-deployment-records.js';
 import { chasmActivityMatchingTaskSnapshot, type ChasmActivityState } from '../../chasm/activity.js';
@@ -61,10 +62,12 @@ import type { OnRpcCancelled } from '../../matching/matching-service.js';
 import { toActivityTaskQueueResponse } from '../../matching/matching-protocol.js';
 import {
   RetryState,
-  normalizeProtoDuration,
   standaloneActivityWorkflowType,
+  truncateWorkflowFailure,
   WorkflowActivityHistoryIndex,
   workflowStartedSerializationContext,
+  workflowPayloadMessageSize,
+  workflowPayloadSizeExceedsLimit,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { activityScheduleToCloseTimeoutTasks } from './timeouts.js';
@@ -86,8 +89,25 @@ async function retryHistoryConflicts<T>(work: () => Promise<T>): Promise<T> {
 
 /** Members of TemporalWorkflowService that ActivityTasks uses; see WorkflowServiceHost. */
 export type ActivityTasksHost = Pick<WorkflowServiceHost,
-  | 'activityChasmCoordinator' | 'activityLeaseDuration' | 'activityOptionsForAsync' | 'activityPauseRequested' | 'activityRetryPlan' | 'activityTimeoutTasksAsync' | 'applyStandaloneActivityResetAsync' | 'assertRequestTaskNamespace' | 'assertWorkerVersioningWorkflowApisEnabled' | 'asyncStore' | 'canWorkerLeaseTaskAsync' | 'clearPendingActivityResetMutation' | 'deployments' | 'getLeasedActivityTaskById' | 'getNamespaceAsync' | 'getStandaloneActivityRecordAsync' | 'historyClient' | 'historyServiceError' | 'key' | 'matchingClient' | 'matchingServiceError' | 'matchingTaskQueue' | 'nextWorkflowTask' | 'observeTaskQueuePoller' | 'observeWorkerBuildIdPoller' | 'pendingActivitiesAsync' | 'pollerScalingDecision' | 'requiredAsyncTaskStartTransaction' | 'requiredTaskStartTransaction' | 'resolveExecutionAsync' | 'retainedActivityExecutionState' | 'scheduledActivityExecutionState' | 'standaloneActivityWorkflowId' | 'taskStartTransactionHistoryView' | 'waitForTask' | 'withPollerScalingDecision' | 'workerBuildIdPollOptions' | 'workerCanStartSessionActivity' | 'workerPollCancellation' | 'workerSessionInfoForPollRequest' | 'workflowActivityResetTasksAsync' | 'workflowRules' | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskScheduledEvent' | 'workflowWrites'
+  | 'activityChasmCoordinator' | 'activityLeaseDuration' | 'activityOptionsForAsync' | 'activityPauseRequested' | 'activityRetryPlan' | 'activityTimeoutTasksAsync' | 'applyStandaloneActivityResetAsync' | 'assertRequestTaskNamespace' | 'assertWorkerVersioningWorkflowApisEnabled' | 'asyncStore' | 'canWorkerLeaseTaskAsync' | 'clearPendingActivityResetMutation' | 'deployments' | 'getNamespaceAsync' | 'getStandaloneActivityRecordAsync' | 'historyClient' | 'historyServiceError' | 'key' | 'matchingClient' | 'matchingServiceError' | 'matchingTaskQueue' | 'nextWorkflowTask' | 'observeTaskQueuePoller' | 'observeWorkerBuildIdPoller' | 'pendingActivitiesAsync' | 'pollerScalingDecision' | 'requiredAsyncTaskStartTransaction' | 'requiredTaskStartTransaction' | 'resolveExecutionAsync' | 'retainedActivityExecutionState' | 'scheduledActivityExecutionState' | 'standaloneActivityWorkflowId' | 'taskStartTransactionHistoryView' | 'waitForTask' | 'withPollerScalingDecision' | 'workerBuildIdPollOptions' | 'workerCanStartSessionActivity' | 'workerPollCancellation' | 'workerSessionInfoForPollRequest' | 'workflowActivityResetTasksAsync' | 'workflowRules' | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskScheduledEvent' | 'workflowWrites'
 >;
+
+type ActivityByIdRequest = ApiRequest<
+  Temporal.api.workflowservice.v1.IRecordActivityTaskHeartbeatByIdRequest |
+  Temporal.api.workflowservice.v1.IRespondActivityTaskCompletedByIdRequest |
+  Temporal.api.workflowservice.v1.IRespondActivityTaskFailedByIdRequest |
+  Temporal.api.workflowservice.v1.IRespondActivityTaskCanceledByIdRequest
+>;
+
+type ActivityByIdOutcome =
+  | { kind: 'completed'; result?: Temporal.api.common.v1.IPayloads | null | undefined }
+  | {
+    kind: 'failed';
+    failure?: Temporal.api.failure.v1.IFailure | null | undefined;
+    lastHeartbeatDetails?: Temporal.api.common.v1.IPayloads | null | undefined;
+  }
+  | { kind: 'heartbeat'; details?: Temporal.api.common.v1.IPayloads | null | undefined }
+  | { kind: 'canceled'; details?: Temporal.api.common.v1.IPayloads | null | undefined };
 
 /** The worker poll an Activity Task is started for, as recorded on its ActivityTaskStarted event. */
 export interface ActivityTaskPoll {
@@ -113,6 +133,81 @@ interface EagerActivityRequest {
 
 export class ActivityTasks {
   constructor(private readonly host: ActivityTasksHost) {}
+
+  private async workflowExecutionLimits(namespaceId: string) {
+    const namespace = await this.host.asyncStore.getNamespaceById(namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${namespaceId} was not found`);
+    return this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespace.name);
+  }
+
+  private activitySizeLimitFailure(message: string): Temporal.api.failure.v1.IFailure {
+    return {
+      message,
+      serverFailureInfo: { nonRetryable: true },
+      failureInfo: 'serverFailureInfo',
+    };
+  }
+
+  private activityPayloadExceedsLimitForNamespace(namespaceName: string, payloads: unknown): boolean {
+    const limits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespaceName);
+    return workflowPayloadSizeExceedsLimit(workflowPayloadMessageSize(payloads),
+      limits.blobSizeLimitWarnBytes, limits.blobSizeLimitErrorBytes);
+  }
+
+  private async activityPayloadExceedsLimit(namespaceId: string, payloads: unknown): Promise<boolean> {
+    const namespace = await this.host.asyncStore.getNamespaceById(namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${namespaceId} was not found`);
+    return this.activityPayloadExceedsLimitForNamespace(namespace.name, payloads);
+  }
+
+  private async normalizeActivityFailure(
+    namespaceId: string,
+    failure: Temporal.api.failure.v1.IFailure | null | undefined,
+    lastHeartbeatDetails: Temporal.api.common.v1.IPayloads | null | undefined,
+  ): Promise<{
+    failure: Temporal.api.failure.v1.IFailure | null | undefined;
+    lastHeartbeatDetails: Temporal.api.common.v1.IPayloads | null | undefined;
+    responseFailures: Temporal.api.failure.v1.IFailure[];
+  }> {
+    const limits = await this.workflowExecutionLimits(namespaceId);
+    const heartbeatTooLarge = lastHeartbeatDetails != null && workflowPayloadSizeExceedsLimit(
+      workflowPayloadMessageSize(lastHeartbeatDetails),
+      limits.blobSizeLimitWarnBytes,
+      limits.blobSizeLimitErrorBytes,
+    );
+    const responseFailures: Temporal.api.failure.v1.IFailure[] = heartbeatTooLarge
+      ? [this.activitySizeLimitFailure('Heartbeat details exceed size limit.')]
+      : [];
+    if (failure && workflowPayloadSizeExceedsLimit(
+      temporal.api.failure.v1.Failure.encode(failure).finish().byteLength,
+      limits.blobSizeLimitWarnBytes,
+      limits.blobSizeLimitErrorBytes,
+    )) {
+      const normalizedFailure: Temporal.api.failure.v1.IFailure = {
+        ...this.activitySizeLimitFailure('Failure exceeds size limit.'),
+        cause: truncateWorkflowFailure(failure, limits.blobSizeLimitWarnBytes),
+      };
+      responseFailures.push(normalizedFailure);
+      return {
+        failure: normalizedFailure,
+        lastHeartbeatDetails: heartbeatTooLarge ? undefined : lastHeartbeatDetails,
+        responseFailures,
+      };
+    }
+    return {
+      failure,
+      lastHeartbeatDetails: heartbeatTooLarge ? undefined : lastHeartbeatDetails,
+      responseFailures,
+    };
+  }
+
+  private activityTaskFailedResponse(
+    failures: Temporal.api.failure.v1.IFailure[],
+  ): Temporal.api.workflowservice.v1.IRespondActivityTaskFailedResponse {
+    return failures.length ? { failures } : {};
+  }
 
   async eagerActivityTaskResponses(
     request: EagerActivityRequest,
@@ -434,11 +529,11 @@ export class ActivityTasks {
       },
       canLease,
     );
-    if (!leased) return this.host.withPollerScalingDecision(
-      { taskToken: new Uint8Array(), workflowNamespace: namespace.name, activityId: '', attempt: 0, pollerGroupInfos: [] },
+    if (!leased) {
       await this.host.pollerScalingDecision(namespace.id, taskQueue,
-        temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY, request, pollStartedAt, ['activity']),
-    );
+        temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY, request, pollStartedAt, ['activity']);
+      return {};
+    }
     if (this.host.historyClient) {
       try {
         const response = await this.host.historyClient.recordActivityTaskStarted({
@@ -531,6 +626,17 @@ export class ActivityTasks {
     const chasmTask = await this.chasmActivityTaskForToken(token, request, true);
     if (chasmTask) {
       if (this.isActivityStateTerminal(chasmTask.state)) return {};
+      if (await this.activityPayloadExceedsLimit(chasmTask.key.namespaceId, request.result)) {
+        const failure = this.activitySizeLimitFailure('Complete result exceeds size limit.');
+        await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
+          type: 'failed',
+          now: Date.now(),
+          failure: failure as Record<string, unknown>,
+          ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+        });
+        await this.removeChasmActivityMatchingTask(chasmTask.state);
+        return {};
+      }
       const principal = workerPrincipal;
       await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
         type: 'completed',
@@ -558,6 +664,15 @@ export class ActivityTasks {
   ): Promise<unknown> {
     const record = await this.host.asyncStore.getWorkflow(task);
     if (!record) throw new RpcError(status.NOT_FOUND, 'Workflow execution no longer exists');
+    if (await this.activityPayloadExceedsLimit(record.namespaceId, request.result)) {
+      return this.respondActivityTaskFailedLeased(
+        { ...request, failure: this.activitySizeLimitFailure('Complete result exceeds size limit.') } as
+          unknown as ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskFailedRequest>,
+        token,
+        task,
+        workerPrincipal,
+      );
+    }
     const history = await this.host.asyncStore.listHistory(task);
     const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
@@ -609,9 +724,10 @@ export class ActivityTasks {
   ): Promise<unknown> {
     const activityId = required(request.activityId, 'activityId');
     const workflowId = String(request.workflowId ?? '');
+    const namespace = await this.host.getNamespaceAsync(request.namespace);
+    const resultTooLarge = this.activityPayloadExceedsLimitForNamespace(namespace.name, request.result);
     if (this.host.activityChasmCoordinator &&
       (!workflowId || workflowId === this.host.standaloneActivityWorkflowId(activityId))) {
-      const namespace = await this.host.getNamespaceAsync(request.namespace);
       const native = await this.host.activityChasmCoordinator.lookup(
         namespace.id,
         activityId,
@@ -626,6 +742,16 @@ export class ActivityTasks {
           activityId,
           runId: native.execution.runId,
         });
+        if (resultTooLarge) {
+          await this.host.activityChasmCoordinator.transition(key, {
+            type: 'failed',
+            now: Date.now(),
+            failure: this.activitySizeLimitFailure('Complete result exceeds size limit.') as Record<string, unknown>,
+            ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+          });
+          await this.removeChasmActivityMatchingTask(native.state);
+          return {};
+        }
         await this.host.activityChasmCoordinator.transition(key, {
           type: 'completed',
           now: Date.now(),
@@ -637,28 +763,44 @@ export class ActivityTasks {
       }
     }
 
-    try {
-      const { task } = await this.host.getLeasedActivityTaskById(request);
-      return this.respondActivityTaskCompleted({ ...request, taskToken: taskTokenBytes(task.taskToken) }, workerPrincipal);
-    } catch (error) {
-      if (!(error instanceof RpcError) || error.code !== status.NOT_FOUND) throw error;
-    }
-
-    return this.completeUnleasedActivityById(request, activityId, workflowId, workerPrincipal);
+    const sizeLimitFailure = resultTooLarge
+      ? this.activitySizeLimitFailure('Complete result exceeds size limit.') : undefined;
+    return this.resolveActivityById(request, activityId, workflowId, workerPrincipal,
+      sizeLimitFailure
+        ? { kind: 'failed', failure: sizeLimitFailure }
+        : { kind: 'completed', result: request.result });
   }
 
-  private async completeUnleasedActivityById(
-    request: ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskCompletedByIdRequest>,
+  private async resolveActivityById(
+    request: ActivityByIdRequest,
     activityId: string,
     workflowId: string,
     workerPrincipal?: ActivityExecutionPrincipalRecord,
+    outcome: ActivityByIdOutcome = { kind: 'completed' },
   ): Promise<unknown> {
     const resolvedRecord = workflowId && workflowId !== this.host.standaloneActivityWorkflowId(activityId)
       ? (await this.host.resolveExecutionAsync({
         namespace: request.namespace,
         execution: { workflowId, runId: String(request.runId ?? '') },
       })).record
-      : await this.host.getStandaloneActivityRecordAsync(request);
+      : await this.host.getStandaloneActivityRecordAsync({
+        namespace: request.namespace,
+        activityId,
+        runId: request.runId,
+      });
+    return this.host.workflowWrites.run(resolvedRecord, () => this.resolveActivityByIdWithRecord(
+      resolvedRecord, request, activityId, workflowId, workerPrincipal, outcome,
+    ));
+  }
+
+  private async resolveActivityByIdWithRecord(
+    resolvedRecord: WorkflowRecord,
+    request: ActivityByIdRequest,
+    activityId: string,
+    workflowId: string,
+    workerPrincipal: ActivityExecutionPrincipalRecord | undefined,
+    outcome: ActivityByIdOutcome,
+  ): Promise<unknown> {
     const key = this.host.key(resolvedRecord);
 
     for (let attempt = 0; attempt < 32; attempt += 1) {
@@ -681,10 +823,96 @@ export class ActivityTasks {
       const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(scheduledEventId) : undefined;
       const legacyStartedIsCurrent = Boolean(legacyStarted &&
         activityHistoryIndex.isAttemptRunning(scheduledEventId));
+      if (outcome.kind === 'heartbeat') {
+        if (executionState?.state !== 'started' && !legacyStartedIsCurrent) {
+          throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
+        }
+        if (await this.activityPayloadExceedsLimit(record.namespaceId, outcome.details)) {
+          await this.resolveActivityById(request, activityId, workflowId, workerPrincipal, {
+            kind: 'failed',
+            failure: this.activitySizeLimitFailure('Heartbeat details exceed size limit.'),
+          });
+          return { cancelRequested: true, activityPaused: false, activityReset: false };
+        }
+        const details = temporal.api.common.v1.Payloads.encode(
+          temporal.api.common.v1.Payloads.create(outcome.details ?? { payloads: [] }),
+        ).finish();
+        const currentPrincipal = workerPrincipal ?? null;
+        const previousPrincipal = executionState?.lastWorkerPrincipal ?? undefined;
+        const updatePrincipal = record.workflowType === standaloneActivityWorkflowType && executionState &&
+          (previousPrincipal?.type !== currentPrincipal?.type ||
+            previousPrincipal?.nameAtWriteTime !== currentPrincipal?.nameAtWriteTime);
+        const heartbeatResult = await this.host.asyncStore.appendSignalHistory(
+          key,
+          record.nextEventId,
+          [],
+          [],
+          undefined,
+          undefined,
+          undefined,
+          {
+            ...(record.stateTransitionCount === undefined ? {} : {
+              expectedStateTransitionCount: record.stateTransitionCount,
+            }),
+            activityHeartbeatUpdate: {
+              scheduledEventId,
+              details,
+              updatedAt: Date.now(),
+            },
+            ...(updatePrincipal && executionState ? {
+              activityExecutionStateUpdate: {
+                ...executionState,
+                lastWorkerPrincipal: currentPrincipal,
+              },
+            } : {}),
+          },
+        );
+        if (heartbeatResult === 'retry') continue;
+        const cancelRequested = activityHistoryIndex.hasCancelRequest(scheduledEventId);
+        const activityReset = !cancelRequested && await this.host.asyncStore.hasActivityExecutionRequest(
+          key, 'reset-pending', String(scheduledEventId),
+        );
+        const activityPaused = record.workflowType === standaloneActivityWorkflowType
+          ? record.status === 'paused'
+          : Boolean((await this.host.asyncStore.getActivityPause(key, scheduledEventId))?.paused);
+        return { cancelRequested, activityPaused, activityReset };
+      }
+      const scheduledEvent = activityHistoryIndex.scheduledEvent(scheduledEventId);
+      const scheduled = scheduledEvent
+        ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+      const standalone = record.workflowType === standaloneActivityWorkflowType;
+      const pause = outcome.kind === 'failed' && !standalone
+        ? await this.host.asyncStore.getActivityPause(key, scheduledEventId) : undefined;
+      const options = outcome.kind === 'failed' && scheduled
+        ? await this.host.activityOptionsForAsync(record, scheduledEventId, scheduled, history) : undefined;
+      const normalizedFailure = outcome.kind === 'failed'
+        ? await this.normalizeActivityFailure(record.namespaceId, outcome.failure, outcome.lastHeartbeatDetails)
+        : undefined;
+      const failure = normalizedFailure?.failure;
+      const cancelRequested = activityHistoryIndex.hasCancelRequest(scheduledEventId);
+      const resetAttemptCount = Boolean(pause?.resetAttempts);
+      const attemptForRetry = resetAttemptCount ? 1
+        : Math.max(1, Number(executionState?.attempt ?? pendingActivity.attempt ?? 1));
+      const lastAttemptCompleteTime = Date.now();
+      const scheduleTime = scheduledEvent
+        ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime)
+        : record.startTime;
+      const scheduleToCloseTimeout = durationMilliseconds(options?.scheduleToCloseTimeout);
+      const retryExpirationTime = scheduleToCloseTimeout > 0 ? scheduleTime + scheduleToCloseTimeout : undefined;
+      const retryPlan = normalizedFailure
+        ? this.host.activityRetryPlan(
+          options?.retryPolicy,
+          attemptForRetry,
+          failure ?? undefined,
+          cancelRequested,
+          lastAttemptCompleteTime,
+          retryExpirationTime,
+        )
+        : undefined;
       // As in Temporal, completing an attempt that never started records a started event first.
       const startedEvent = executionState?.state === 'started'
         ? this.activityStartedEventFromExecutionState(executionState, record.nextEventId)
-        : legacyStartedIsCurrent
+        : legacyStartedIsCurrent || outcome.kind === 'canceled'
           ? undefined
           : historyEvent(record.nextEventId, EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED, 'activityTaskStartedEventAttributes', {
             scheduledEventId,
@@ -696,13 +924,282 @@ export class ActivityTasks {
       const startedEventId = startedEvent ? record.nextEventId
         : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
       const eventId = record.nextEventId + (startedEvent ? 1 : 0);
-      const event = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-        'activityTaskCompletedEventAttributes', {
-          result: request.result,
-          scheduledEventId,
-          startedEventId,
-          identity: request.identity ?? '',
-        });
+      const latestCancelRequestedEvent = activityHistoryIndex.latestActivityCancelRequestedEvent(scheduledEventId);
+      const event = outcome.kind === 'failed'
+        ? historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+          'activityTaskFailedEventAttributes', {
+            failure,
+            scheduledEventId,
+            startedEventId,
+            identity: request.identity ?? '',
+            retryState: retryPlan?.retryState ?? RetryState.RETRY_STATE_NON_RETRYABLE_FAILURE,
+            workerVersion: 'workerVersion' in request ? request.workerVersion : undefined,
+            cause: 'cause' in request ? request.cause ?? 0 : 0,
+          })
+        : outcome.kind === 'canceled'
+          ? historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+            'activityTaskCanceledEventAttributes', {
+              details: outcome.details,
+              latestCancelRequestedEventId: latestCancelRequestedEvent ? historyEventId(latestCancelRequestedEvent) : 0,
+              scheduledEventId,
+              startedEventId,
+              identity: request.identity ?? '',
+            })
+          : historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+            'activityTaskCompletedEventAttributes', {
+              result: outcome.result,
+              scheduledEventId,
+              startedEventId,
+              identity: request.identity ?? '',
+            });
+
+      if (outcome.kind === 'failed' && normalizedFailure && retryPlan) {
+        const heartbeatUpdate = normalizedFailure.lastHeartbeatDetails
+          ? {
+            scheduledEventId,
+            details: temporal.api.common.v1.Payloads.encode(
+              temporal.api.common.v1.Payloads.create(normalizedFailure.lastHeartbeatDetails),
+            ).finish(),
+            updatedAt: Date.now(),
+          }
+          : undefined;
+
+        if (!cancelRequested) {
+          const pendingReset = await this.host.asyncStore.getActivityExecutionRequestData(
+            key, 'reset-pending', String(scheduledEventId),
+          );
+          if (pendingReset) {
+            if (standalone) {
+              if (heartbeatUpdate) {
+                const heartbeatResult = await this.host.asyncStore.appendSignalHistory(
+                  key,
+                  record.nextEventId,
+                  [],
+                  [],
+                  undefined,
+                  undefined,
+                  undefined,
+                  { activityHeartbeatUpdate: heartbeatUpdate },
+                );
+                if (heartbeatResult === 'retry') continue;
+              }
+              await this.host.applyStandaloneActivityResetAsync(record, history, scheduledEventId, pendingReset,
+                [...(startedEvent ? [startedEvent] : []), event], undefined, workerPrincipal ?? null);
+              return this.activityTaskFailedResponse(normalizedFailure.responseFailures);
+            }
+            if (isOpenWorkflow(record.status)) {
+              const resetPlan = await this.host.workflowActivityResetTasksAsync(
+                record, history, scheduledEventId, pendingReset, record.nextEventId, true,
+              );
+              const resetResult = await this.host.asyncStore.appendSignalHistory(
+                key,
+                record.nextEventId,
+                [],
+                resetPlan.tasks,
+                undefined,
+                undefined,
+                undefined,
+                {
+                  ...this.host.clearPendingActivityResetMutation(scheduledEventId),
+                  replaceActivityTasksForScheduledEventId: scheduledEventId,
+                  replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
+                  activityExecutionStateUpdate: resetPlan.activityExecutionStateUpdate,
+                  ...(resetPlan.activityPauseUpdate ? { activityPauseUpdate: resetPlan.activityPauseUpdate } : {}),
+                  ...(resetPlan.clearActivityHeartbeatScheduledEventId === undefined ? {} : {
+                    clearActivityHeartbeatScheduledEventId: resetPlan.clearActivityHeartbeatScheduledEventId,
+                  }),
+                  ...(resetPlan.clearScheduledActivityOptionsScheduledEventId === undefined ? {} : {
+                    clearScheduledActivityOptionsScheduledEventId: resetPlan.clearScheduledActivityOptionsScheduledEventId,
+                  }),
+                  ...(heartbeatUpdate ? { activityHeartbeatUpdate: heartbeatUpdate } : {}),
+                },
+              );
+              if (resetResult === 'retry') continue;
+              return this.activityTaskFailedResponse(normalizedFailure.responseFailures);
+            }
+          }
+        }
+
+        const retryRuleMutation: WorkflowTaskCompletionMutation = {};
+        if (!standalone && isOpenWorkflow(record.status) &&
+          retryPlan.retryState === RetryState.RETRY_STATE_IN_PROGRESS) {
+          await this.host.workflowRules.applyActivityStartRulesAsync(record.namespaceId, {
+            scheduledEventId,
+            attempt: attemptForRetry,
+            availableAt: retryPlan.retryAt,
+          }, record, undefined, {
+            activityStatus: 'Started',
+            backoffInterval: Math.max(0, retryPlan.retryAt - lastAttemptCompleteTime),
+          }, retryRuleMutation, history);
+        }
+        if (isOpenWorkflow(record.status) && retryPlan.retryState === RetryState.RETRY_STATE_IN_PROGRESS) {
+          const retryTasks: NewTask[] = [{
+            ...key,
+            kind: 'activity',
+            taskQueue: options?.taskQueue?.name ?? String(scheduled?.taskQueue?.name ?? record.taskQueue),
+            scheduledEventId,
+            availableAt: retryPlan.retryAt,
+            attempt: attemptForRetry,
+          }];
+          const scheduleToStartMs = durationMilliseconds(options?.scheduleToStartTimeout);
+          if (scheduleToStartMs > 0) retryTasks.push({
+            ...key,
+            kind: 'timeout',
+            taskQueue: '',
+            scheduledEventId,
+            triggerEventId: record.nextEventId,
+            timeoutType: 'activity-schedule-to-start',
+            availableAt: retryPlan.retryAt + scheduleToStartMs,
+            attempt: attemptForRetry,
+            triggerAttempt: attemptForRetry,
+          });
+          retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, scheduledEventId, scheduledEvent,
+            options?.scheduleToCloseTimeout, options?.startDelay));
+          const saved = await this.host.asyncStore.appendSignalHistory(
+            key,
+            record.nextEventId,
+            [],
+            retryTasks,
+            standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
+            undefined,
+            undefined,
+            {
+              replaceActivityTasksForScheduledEventId: scheduledEventId,
+              replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
+              activityExecutionStateUpdate: {
+                ...key,
+                scheduledEventId,
+                attempt: attemptForRetry + 1,
+                state: 'scheduled',
+                ...(executionState?.startedByPrincipal
+                  ? { startedByPrincipal: executionState.startedByPrincipal } : {}),
+                lastWorkerPrincipal: workerPrincipal ?? null,
+                ...(failure ? { lastFailure: failure as Record<string, unknown> } : {}),
+                lastWorkerIdentity: executionState?.identity ?? String(request.identity ?? ''),
+                ...(executionState?.startedAt !== undefined ? { lastStartedTime: executionState.startedAt } : {}),
+                lastAttemptCompleteTime,
+                currentAttemptScheduledTime: retryPlan.retryAt,
+                nextAttemptScheduleTime: retryPlan.retryAt,
+              },
+              ...this.host.clearPendingActivityResetMutation(scheduledEventId),
+              ...(heartbeatUpdate ? { activityHeartbeatUpdate: heartbeatUpdate } : {}),
+              ...retryRuleMutation,
+            },
+          );
+          if (saved === 'retry') continue;
+          return this.activityTaskFailedResponse(normalizedFailure.responseFailures);
+        }
+      }
+
+      if (outcome.kind === 'canceled') {
+        const hasCancelRequest = activityHistoryIndex.hasCancelRequest(scheduledEventId);
+        if (!hasCancelRequest) {
+          const pendingReset = await this.host.asyncStore.getActivityExecutionRequestData(
+            key, 'reset-pending', String(scheduledEventId),
+          );
+          if (pendingReset) {
+            if (standalone) {
+              await this.host.applyStandaloneActivityResetAsync(record, history, scheduledEventId, pendingReset,
+                [...(startedEvent ? [startedEvent] : []), event], undefined, workerPrincipal ?? null);
+              return {};
+            }
+            if (isOpenWorkflow(record.status)) {
+              const resetPlan = await this.host.workflowActivityResetTasksAsync(
+                record, history, scheduledEventId, pendingReset, record.nextEventId, true,
+              );
+              const resetResult = await this.host.asyncStore.appendSignalHistory(
+                key,
+                record.nextEventId,
+                [],
+                resetPlan.tasks,
+                undefined,
+                undefined,
+                undefined,
+                {
+                  replaceActivityTasksForScheduledEventId: scheduledEventId,
+                  replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
+                  activityExecutionStateUpdate: resetPlan.activityExecutionStateUpdate,
+                  ...(resetPlan.activityPauseUpdate ? { activityPauseUpdate: resetPlan.activityPauseUpdate } : {}),
+                  ...(resetPlan.clearActivityHeartbeatScheduledEventId === undefined ? {} : {
+                    clearActivityHeartbeatScheduledEventId: resetPlan.clearActivityHeartbeatScheduledEventId,
+                  }),
+                  ...(resetPlan.clearScheduledActivityOptionsScheduledEventId === undefined ? {} : {
+                    clearScheduledActivityOptionsScheduledEventId: resetPlan.clearScheduledActivityOptionsScheduledEventId,
+                  }),
+                  clearActivityExecutionRequestData: {
+                    requestType: 'reset-pending',
+                    requestId: String(scheduledEventId),
+                  },
+                },
+              );
+              if (resetResult === 'retry') continue;
+              return {};
+            }
+          }
+        }
+
+        const pause = standalone ? undefined : await this.host.asyncStore.getActivityPause(key, scheduledEventId);
+        const startedAt = executionState?.state === 'started' ? executionState.startedAt ?? 0 : 0;
+        if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt && !hasCancelRequest) {
+          const nextAttemptScheduledAt = Date.now();
+          const scheduledEvent = activityHistoryIndex.scheduledEvent(scheduledEventId);
+          const scheduled = scheduledEvent
+            ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+          const options = scheduled
+            ? await this.host.activityOptionsForAsync(record, scheduledEventId, scheduled, history)
+            : undefined;
+          const nextTask: NewTask = {
+            ...key,
+            kind: 'activity',
+            taskQueue: options?.taskQueue?.name ?? String(scheduled?.taskQueue?.name ?? record.taskQueue),
+            scheduledEventId,
+            availableAt: nextAttemptScheduledAt,
+            attempt: pause.resetAttempts ? 0 : Math.max(0, Number(executionState?.attempt ?? pendingActivity.attempt ?? 1) - 1),
+          };
+          const activityExecutionStateUpdate: ActivityExecutionStateRecord = {
+            ...key,
+            scheduledEventId,
+            attempt: pause.resetAttempts ? 1 : Math.max(1, Number(executionState?.attempt ?? pendingActivity.attempt ?? 1)),
+            state: 'scheduled',
+            ...(executionState?.startedByPrincipal
+              ? { startedByPrincipal: executionState.startedByPrincipal } : {}),
+            lastWorkerPrincipal: workerPrincipal ?? null,
+            ...(executionState?.lastFailure ? { lastFailure: executionState.lastFailure } : {}),
+            ...(executionState?.identity ? { lastWorkerIdentity: executionState.identity } : {}),
+            ...(executionState?.startedAt !== undefined ? { lastStartedTime: executionState.startedAt } : {}),
+            currentAttemptScheduledTime: nextAttemptScheduledAt,
+            nextAttemptScheduleTime: nextAttemptScheduledAt,
+          };
+          const replacementTimeoutTasks = scheduled
+            ? await this.host.activityTimeoutTasksAsync(record, [...history, event], scheduledEventId, scheduled,
+              nextAttemptScheduledAt, { pause, executionState: activityExecutionStateUpdate })
+            : [];
+          const timeoutTasks = pause.paused
+            ? replacementTimeoutTasks.filter(candidate => candidate.timeoutType === 'activity-schedule-to-close')
+            : replacementTimeoutTasks;
+          const pauseResult = await this.host.asyncStore.appendSignalHistory(
+            key,
+            record.nextEventId,
+            [...(startedEvent ? [startedEvent] : []), event],
+            [nextTask, ...timeoutTasks],
+            undefined,
+            undefined,
+            undefined,
+            {
+              replaceActivityTasksForScheduledEventId: scheduledEventId,
+              replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
+              activityExecutionStateUpdate,
+              clearActivityExecutionRequestData: {
+                requestType: 'reset-pending',
+                requestId: String(scheduledEventId),
+              },
+            },
+          );
+          if (pauseResult === 'retry') continue;
+          return {};
+        }
+      }
+
       const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
       const events = tasks.length
         ? [...(startedEvent ? [startedEvent] : []), event,
@@ -717,7 +1214,8 @@ export class ActivityTasks {
         record.nextEventId,
         events,
         tasks,
-        record.workflowType === standaloneActivityWorkflowType ? 'completed' : undefined,
+        record.workflowType === standaloneActivityWorkflowType
+          ? outcome.kind === 'failed' ? 'failed' : outcome.kind === 'canceled' ? 'canceled' : 'completed' : undefined,
         undefined,
         [
           { kind: 'activity', scheduledEventId, includeQueued: true },
@@ -727,6 +1225,15 @@ export class ActivityTasks {
           ...(retainedState
             ? { activityExecutionStateUpdate: retainedState }
             : { activityExecutionStateClearScheduledEventId: scheduledEventId }),
+          ...(outcome.kind === 'failed' && normalizedFailure?.lastHeartbeatDetails ? {
+            activityHeartbeatUpdate: {
+              scheduledEventId,
+              details: temporal.api.common.v1.Payloads.encode(
+                temporal.api.common.v1.Payloads.create(normalizedFailure.lastHeartbeatDetails),
+              ).finish(),
+              updatedAt: Date.now(),
+            },
+          } : {}),
           clearActivityExecutionRequestData: {
             requestType: 'reset-pending',
             requestId: String(scheduledEventId),
@@ -734,7 +1241,8 @@ export class ActivityTasks {
         },
       );
       if (result === 'retry') continue;
-      return {};
+      return outcome.kind === 'failed'
+        ? this.activityTaskFailedResponse(normalizedFailure?.responseFailures ?? []) : {};
     }
     throw new RpcError(status.ABORTED, `Activity ${activityId} changed while completion was being recorded`);
   }
@@ -748,12 +1256,17 @@ export class ActivityTasks {
     if (chasmTask) {
       if (this.isActivityStateTerminal(chasmTask.state)) return {};
       const nextRetryDelay = request.failure?.applicationFailureInfo?.nextRetryDelay;
-      if (nextRetryDelay != null) normalizeProtoDuration(nextRetryDelay, 'NextRetryDelay');
-      if (request.lastHeartbeatDetails) {
+      if (nextRetryDelay != null) validateProtobufDuration(nextRetryDelay, 'NextRetryDelay');
+      const normalized = await this.normalizeActivityFailure(
+        chasmTask.key.namespaceId,
+        request.failure,
+        request.lastHeartbeatDetails,
+      );
+      if (normalized.lastHeartbeatDetails) {
         await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
           type: 'heartbeat',
           now: Date.now(),
-          details: request.lastHeartbeatDetails,
+          details: normalized.lastHeartbeatDetails,
           identity: String(request.identity ?? chasmTask.state.identity ?? ''),
           ...(workerPrincipal ? { principal: workerPrincipal } : {}),
         });
@@ -761,18 +1274,18 @@ export class ActivityTasks {
       await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
         type: 'failed',
         now: Date.now(),
-        failure: (request.failure && typeof request.failure === 'object'
-          ? request.failure : { message: 'Activity failed' }) as Record<string, unknown>,
+        failure: (normalized.failure && typeof normalized.failure === 'object'
+          ? normalized.failure : { message: 'Activity failed' }) as Record<string, unknown>,
         ...(workerPrincipal ? { principal: workerPrincipal } : {}),
       });
       await this.removeChasmActivityMatchingTask(chasmTask.state);
-      return {};
+      return this.activityTaskFailedResponse(normalized.responseFailures);
     }
     const task = await this.host.asyncStore.getTaskByToken(token);
     if (!task || task.kind !== 'activity') throw new RpcError(status.NOT_FOUND, 'Activity task token is unknown or expired');
     await this.host.assertRequestTaskNamespace(request, task);
     const nextRetryDelay = request.failure?.applicationFailureInfo?.nextRetryDelay;
-    if (nextRetryDelay != null) normalizeProtoDuration(nextRetryDelay, 'NextRetryDelay');
+    if (nextRetryDelay != null) validateProtobufDuration(nextRetryDelay, 'NextRetryDelay');
     // From reading the run through the commit, one cycle at a time per workflow in this process (see
     // WorkflowWriteSerializer), so a signal burst does not make the commit conflict; a task start, which the
     // serializer cannot cover, or another process can still commit first, and then the outcome is rebuilt.
@@ -787,11 +1300,18 @@ export class ActivityTasks {
   ): Promise<unknown> {
     const record = await this.host.asyncStore.getWorkflow(task);
     if (!record) throw new RpcError(status.NOT_FOUND, 'Workflow execution no longer exists');
+    const normalized = await this.normalizeActivityFailure(
+      record.namespaceId,
+      request.failure,
+      request.lastHeartbeatDetails,
+    );
+    const failure = normalized.failure;
+    const lastHeartbeatDetails = normalized.lastHeartbeatDetails;
     const history = await this.host.asyncStore.listHistory(task);
     const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
-    if (request.lastHeartbeatDetails) {
+    if (lastHeartbeatDetails) {
       const details = temporal.api.common.v1.Payloads.encode(
-        temporal.api.common.v1.Payloads.create(request.lastHeartbeatDetails),
+        temporal.api.common.v1.Payloads.create(lastHeartbeatDetails),
       ).finish();
       if (!await this.host.asyncStore.recordActivityHeartbeat(token, task, task.scheduledEventId, details, 0, false)) {
         throw new RpcError(status.NOT_FOUND, 'Activity task token was completed by another worker');
@@ -821,7 +1341,7 @@ export class ActivityTasks {
     const retryPlan = this.host.activityRetryPlan(
       policy,
       attemptForRetry,
-      request.failure,
+      failure,
       cancelRequested,
       lastAttemptCompleteTime,
       retryExpirationTime,
@@ -834,7 +1354,7 @@ export class ActivityTasks {
       : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
     const eventId = record.nextEventId + (startedEvent ? 1 : 0);
     const event = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED, 'activityTaskFailedEventAttributes', {
-      failure: request.failure,
+      failure,
       scheduledEventId: task.scheduledEventId,
       startedEventId,
       identity: request.identity ?? '',
@@ -876,7 +1396,7 @@ export class ActivityTasks {
           if (!saved) throw new RpcError(status.NOT_FOUND, 'Activity task token was completed by another worker');
           resetHandled = true;
         }
-        if (resetHandled) return {};
+        if (resetHandled) return this.activityTaskFailedResponse(normalized.responseFailures);
       }
     }
     const retryRuleMutation: WorkflowTaskCompletionMutation = {};
@@ -924,7 +1444,7 @@ export class ActivityTasks {
           ...(executionState?.startedByPrincipal
             ? { startedByPrincipal: executionState.startedByPrincipal } : {}),
           lastWorkerPrincipal: workerPrincipal ?? null,
-          ...(request.failure ? { lastFailure: request.failure as Record<string, unknown> } : {}),
+          ...(failure ? { lastFailure: failure as Record<string, unknown> } : {}),
           lastWorkerIdentity: executionState?.identity ?? String(request.identity ?? ''),
           ...(executionState?.startedAt !== undefined ? { lastStartedTime: executionState.startedAt } : {}),
           lastAttemptCompleteTime,
@@ -937,7 +1457,7 @@ export class ActivityTasks {
         },
       });
       if (!saved) throw new RpcError(status.NOT_FOUND, 'Activity task token was completed by another worker');
-      return {};
+      return this.activityTaskFailedResponse(normalized.responseFailures);
     }
 
     const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
@@ -959,15 +1479,65 @@ export class ActivityTasks {
       mutation: this.host.clearPendingActivityResetMutation(task.scheduledEventId),
     });
     if (!saved) throw new RpcError(status.NOT_FOUND, 'Activity task token was completed by another worker');
-    return {};
+    return this.activityTaskFailedResponse(normalized.responseFailures);
   }
 
   async respondActivityTaskFailedById(
     request: ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskFailedByIdRequest>,
     workerPrincipal?: ActivityExecutionPrincipalRecord,
   ): Promise<unknown> {
-    const { task } = await this.host.getLeasedActivityTaskById(request);
-    return this.respondActivityTaskFailed({ ...request, taskToken: taskTokenBytes(task.taskToken) }, workerPrincipal);
+    const activityId = required(request.activityId, 'activityId');
+    const workflowId = String(request.workflowId ?? '');
+    const nextRetryDelay = request.failure?.applicationFailureInfo?.nextRetryDelay;
+    if (nextRetryDelay != null) validateProtobufDuration(nextRetryDelay, 'NextRetryDelay');
+    const namespace = await this.host.getNamespaceAsync(request.namespace);
+    if (this.host.activityChasmCoordinator &&
+      (!workflowId || workflowId === this.host.standaloneActivityWorkflowId(activityId))) {
+      const native = await this.host.activityChasmCoordinator.lookup(
+        namespace.id,
+        activityId,
+        String(request.runId ?? '') || undefined,
+      );
+      if (native) {
+        if (this.isActivityStateTerminal(native.state)) {
+          throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
+        }
+        const key = this.host.activityChasmCoordinator.executionKey({
+          namespaceId: namespace.id,
+          activityId,
+          runId: native.execution.runId,
+        });
+        const normalized = await this.normalizeActivityFailure(
+          namespace.id,
+          request.failure,
+          request.lastHeartbeatDetails,
+        );
+        if (normalized.lastHeartbeatDetails) {
+          await this.host.activityChasmCoordinator.transition(key, {
+            type: 'heartbeat',
+            now: Date.now(),
+            details: normalized.lastHeartbeatDetails,
+            identity: String(request.identity ?? native.state.identity ?? ''),
+            ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+          });
+        }
+        await this.host.activityChasmCoordinator.transition(key, {
+          type: 'failed',
+          now: Date.now(),
+          failure: (normalized.failure && typeof normalized.failure === 'object'
+            ? normalized.failure : { message: 'Activity failed' }) as Record<string, unknown>,
+          ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+        });
+        await this.removeChasmActivityMatchingTask(native.state);
+        return this.activityTaskFailedResponse(normalized.responseFailures);
+      }
+    }
+
+    return this.resolveActivityById(request, activityId, workflowId, workerPrincipal, {
+      kind: 'failed',
+      failure: request.failure,
+      lastHeartbeatDetails: request.lastHeartbeatDetails,
+    });
   }
 
   async respondActivityTaskCanceled(
@@ -978,6 +1548,17 @@ export class ActivityTasks {
     const chasmTask = await this.chasmActivityTaskForToken(token, request, true);
     if (chasmTask) {
       if (this.isActivityStateTerminal(chasmTask.state)) return {};
+      if (await this.activityPayloadExceedsLimit(chasmTask.key.namespaceId, request.details)) {
+        const failure = this.activitySizeLimitFailure('Cancel details exceed size limit.');
+        await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
+          type: 'failed',
+          now: Date.now(),
+          failure: failure as Record<string, unknown>,
+          ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+        });
+        await this.removeChasmActivityMatchingTask(chasmTask.state);
+        return {};
+      }
       await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
         type: 'canceled',
         now: Date.now(),
@@ -1004,6 +1585,15 @@ export class ActivityTasks {
   ): Promise<unknown> {
     const record = await this.host.asyncStore.getWorkflow(task);
     if (!record) throw new RpcError(status.NOT_FOUND, 'Workflow execution no longer exists');
+    if (await this.activityPayloadExceedsLimit(record.namespaceId, request.details)) {
+      return this.respondActivityTaskFailedLeased(
+        { ...request, failure: this.activitySizeLimitFailure('Cancel details exceed size limit.') } as
+          unknown as ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskFailedRequest>,
+        token,
+        task,
+        workerPrincipal,
+      );
+    }
     const history = await this.host.asyncStore.listHistory(task);
     const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
@@ -1135,8 +1725,50 @@ export class ActivityTasks {
     request: ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskCanceledByIdRequest>,
     workerPrincipal?: ActivityExecutionPrincipalRecord,
   ): Promise<unknown> {
-    const { task } = await this.host.getLeasedActivityTaskById(request);
-    return this.respondActivityTaskCanceled({ ...request, taskToken: taskTokenBytes(task.taskToken) }, workerPrincipal);
+    const activityId = required(request.activityId, 'activityId');
+    const workflowId = String(request.workflowId ?? '');
+    const namespace = await this.host.getNamespaceAsync(request.namespace);
+    const detailsTooLarge = this.activityPayloadExceedsLimitForNamespace(namespace.name, request.details);
+    if (this.host.activityChasmCoordinator &&
+      (!workflowId || workflowId === this.host.standaloneActivityWorkflowId(activityId))) {
+      const native = await this.host.activityChasmCoordinator.lookup(
+        namespace.id,
+        activityId,
+        String(request.runId ?? '') || undefined,
+      );
+      if (native) {
+        if (this.isActivityStateTerminal(native.state)) {
+          throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
+        }
+        const key = this.host.activityChasmCoordinator.executionKey({
+          namespaceId: namespace.id,
+          activityId,
+          runId: native.execution.runId,
+        });
+        if (detailsTooLarge) {
+          await this.host.activityChasmCoordinator.transition(key, {
+            type: 'failed',
+            now: Date.now(),
+            failure: this.activitySizeLimitFailure('Cancel details exceed size limit.') as Record<string, unknown>,
+            ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+          });
+        } else {
+          await this.host.activityChasmCoordinator.transition(key, {
+            type: 'canceled',
+            now: Date.now(),
+            details: request.details,
+            ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+          });
+        }
+        await this.removeChasmActivityMatchingTask(native.state);
+        return {};
+      }
+    }
+
+    return this.resolveActivityById(request, activityId, workflowId, workerPrincipal,
+      detailsTooLarge
+        ? { kind: 'failed', failure: this.activitySizeLimitFailure('Cancel details exceed size limit.') }
+        : { kind: 'canceled', details: request.details });
   }
 
   async recordActivityTaskHeartbeat(
@@ -1146,6 +1778,17 @@ export class ActivityTasks {
     const token = taskTokenString(request.taskToken ?? new Uint8Array());
     const chasmTask = await this.chasmActivityTaskForToken(token, request);
     if (chasmTask) {
+      if (await this.activityPayloadExceedsLimit(chasmTask.key.namespaceId, request.details)) {
+        const failure = this.activitySizeLimitFailure('Heartbeat details exceed size limit.');
+        await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
+          type: 'failed',
+          now: Date.now(),
+          failure: failure as Record<string, unknown>,
+          ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+        });
+        await this.removeChasmActivityMatchingTask(chasmTask.state);
+        return { cancelRequested: true, activityPaused: false, activityReset: false };
+      }
       await this.host.activityChasmCoordinator!.transition(chasmTask.key, {
         type: 'heartbeat',
         now: Date.now(),
@@ -1166,6 +1809,19 @@ export class ActivityTasks {
     return this.host.workflowWrites.run(task, async () => {
       const record = await this.host.asyncStore.getWorkflow(task);
       if (!record) throw new RpcError(status.NOT_FOUND, 'Workflow execution no longer exists');
+      if (await this.activityPayloadExceedsLimit(record.namespaceId, request.details)) {
+        await this.respondActivityTaskFailedLeased(
+          {
+            ...request,
+            failure: this.activitySizeLimitFailure('Heartbeat details exceed size limit.'),
+            lastHeartbeatDetails: undefined,
+          } as unknown as ApiRequest<Temporal.api.workflowservice.v1.IRespondActivityTaskFailedRequest>,
+          token,
+          task,
+          workerPrincipal,
+        );
+        return { cancelRequested: true, activityPaused: false, activityReset: false };
+      }
       const history = await this.host.asyncStore.listHistory(task);
       const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
       const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
@@ -1213,7 +1869,57 @@ export class ActivityTasks {
     request: ApiRequest<Temporal.api.workflowservice.v1.IRecordActivityTaskHeartbeatByIdRequest>,
     workerPrincipal?: ActivityExecutionPrincipalRecord,
   ): Promise<unknown> {
-    const { task } = await this.host.getLeasedActivityTaskById(request);
-    return this.recordActivityTaskHeartbeat({ ...request, taskToken: taskTokenBytes(task.taskToken) }, workerPrincipal);
+    const activityId = required(request.activityId, 'activityId');
+    const workflowId = String(request.workflowId ?? '');
+    const namespace = await this.host.getNamespaceAsync(request.namespace);
+    if (this.host.activityChasmCoordinator &&
+      (!workflowId || workflowId === this.host.standaloneActivityWorkflowId(activityId))) {
+      const native = await this.host.activityChasmCoordinator.lookup(
+        namespace.id,
+        activityId,
+        String(request.runId ?? '') || undefined,
+      );
+      if (native) {
+        if (this.isActivityStateTerminal(native.state) ||
+          native.state.status !== 'started' && native.state.status !== 'cancel-requested' &&
+          native.state.status !== 'pause-requested' && native.state.status !== 'reset-requested') {
+          throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
+        }
+        const key = this.host.activityChasmCoordinator.executionKey({
+          namespaceId: namespace.id,
+          activityId,
+          runId: native.execution.runId,
+        });
+        if (this.activityPayloadExceedsLimitForNamespace(namespace.name, request.details)) {
+          const failure = this.activitySizeLimitFailure('Heartbeat details exceed size limit.');
+          await this.host.activityChasmCoordinator.transition(key, {
+            type: 'failed',
+            now: Date.now(),
+            failure: failure as Record<string, unknown>,
+            ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+          });
+          await this.removeChasmActivityMatchingTask(native.state);
+          return { cancelRequested: true, activityPaused: false, activityReset: false };
+        }
+        await this.host.activityChasmCoordinator.transition(key, {
+          type: 'heartbeat',
+          now: Date.now(),
+          details: request.details ?? { payloads: [] },
+          identity: String(request.identity ?? native.state.identity ?? ''),
+          ...(workerPrincipal ? { principal: workerPrincipal } : {}),
+        });
+        const state = await this.host.activityChasmCoordinator.state(key);
+        return {
+          cancelRequested: state.status === 'cancel-requested',
+          activityPaused: state.status === 'paused' || state.status === 'pause-requested',
+          activityReset: state.status === 'reset-requested',
+        };
+      }
+    }
+
+    return this.resolveActivityById(request, activityId, workflowId, workerPrincipal, {
+      kind: 'heartbeat',
+      details: request.details,
+    });
   }
 }

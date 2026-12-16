@@ -150,6 +150,7 @@ export interface WorkflowRecord extends WorkflowKey {
   closeTime: number | null;
   historySizeBytes?: number;
   stateTransitionCount?: number;
+  workflowTaskAttempt?: number;
   workflowTaskAttemptsSinceLastSuccess?: number;
   workflowTaskHeartbeatStartedAt?: number;
   reportedProblems?: string[];
@@ -948,7 +949,17 @@ export interface WorkflowSignalAppendMutation {
   };
   activityExecutionStateUpdate?: ActivityExecutionStateRecord;
   activityExecutionStateClearScheduledEventId?: number;
+  activityHeartbeatUpdate?: {
+    scheduledEventId: number;
+    details: Uint8Array;
+    updatedAt: number;
+  };
   activityPauseUpdate?: ActivityPauseRecord;
+  workflowRuleApplicationUpdates?: Array<{
+    ruleId: string;
+    scheduledEventId: number;
+    generation?: string;
+  }>;
   clearActivityHeartbeatScheduledEventId?: number;
   clearScheduledActivityOptionsScheduledEventId?: number;
   activityExecutionOptionsUpdate?: Uint8Array | null;

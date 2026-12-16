@@ -11,9 +11,9 @@
  */
 import { randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
-import { temporal } from '../../temporal-proto.js';
+import { temporal, temporalProtoRoot } from '../../temporal-proto.js';
 import type { temporal as Temporal } from '@temporalio/proto';
-import type { NewTask, WorkflowRecord, WorkflowStart, WorkflowStatus } from '../../domain.js';
+import type { NamespaceRecord, NewTask, WorkflowRecord, WorkflowStart, WorkflowStatus } from '../../domain.js';
 import type { TaskInvalidation } from '../../persistence/store.js';
 import {
   decodeHistoryEvent,
@@ -25,7 +25,8 @@ import {
 } from '../events.js';
 import { RpcError, validateIdentifierLength } from '../../transport/grpc.js';
 import { workflowProtocolMessageTypeUrl } from '../workflow-update-protocol.js';
-import { normalizeScheduleSpec } from '../schedule-engine.js';
+import { workflowMemoFromHistory } from '../workflow-execution-info.js';
+import { validateWorkflowCronSchedule } from '../cron-workflow.js';
 import {
   decodeMessage,
   historyEventType,
@@ -52,6 +53,10 @@ import {
   normalizeTimerStartToFireTimeout,
   pendingTimerStartedEventId,
   validateTaskPriority,
+  workflowMemoMessageSize,
+  workflowMemoSizeExceedsLimit,
+  workflowPayloadMessageSize,
+  workflowPayloadSizeExceedsLimit,
   workflowPriorityFromHistory,
   workflowTaskTimeoutForRun,
 } from './workflow-service-support.js';
@@ -62,12 +67,85 @@ export type WorkflowCommandsHost = Pick<WorkflowServiceHost,
   | 'activityAttemptIsRunningAsync' | 'activityCancelRequested' | 'activityRetryPolicyWithDefaults'
   | 'applyWorkflowUpdateMessages' | 'asyncStore' | 'cancelActivityWorkerCommandEnabled' | 'continueAsNewPlan'
   | 'getNamespaceAsync' | 'key' | 'mapSearchAttributePayloads' | 'nexus' | 'pendingActivitiesAsync'
+  | 'workflowTaskCompletionPaginationConfigProvider'
   | 'pendingActivitiesWithPauses' | 'validateSearchAttributePayloads' | 'workerCommandTaskForActivity'
   | 'workflowCronSuccessor' | 'workflowEventTime' | 'workflowRetryPolicyWithDefaults'
 >;
 
+function payloadFieldsDataSize(fields: unknown): number {
+  if (fields == null || typeof fields !== 'object' || Array.isArray(fields)) return 0;
+  return Object.entries(fields as Record<string, { data?: Uint8Array } | undefined>)
+    .reduce((size, [key, payload]) => size + Buffer.byteLength(key) + (payload?.data?.byteLength ?? 0), 0);
+}
+
+function payloadsMapSize(fields: unknown): number {
+  if (fields == null || typeof fields !== 'object' || Array.isArray(fields)) return 0;
+  return Object.entries(fields as Record<string, unknown>)
+    .reduce((size, [key, payloads]) => size + Buffer.byteLength(key) +
+      temporal.api.common.v1.Payloads.encode((payloads ?? {}) as Temporal.api.common.v1.IPayloads).finish().byteLength, 0);
+}
+
 export class WorkflowCommands {
   constructor(private readonly host: WorkflowCommandsHost) {}
+
+  private async commandNamespace(record: WorkflowRecord, requested: string | null | undefined): Promise<NamespaceRecord> {
+    const source = await this.host.asyncStore.getNamespaceById(record.namespaceId);
+    if (!source) throw new RpcError(status.NOT_FOUND, `Namespace ${record.namespaceId} was not found`);
+    if (!requested || requested === source.name) return source;
+    validateIdentifierLength(requested, 'Namespace', 'namespace');
+    const target = await this.host.asyncStore.getNamespaceByName(requested);
+    if (!target) throw new RpcError(status.INVALID_ARGUMENT, `Namespace ${requested} was not found`);
+    if (!this.host.workflowTaskCompletionPaginationConfigProvider.crossNamespaceCommandsEnabled()) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'cross namespace commands are not allowed');
+    }
+    if (source.isGlobalNamespace || target.isGlobalNamespace) {
+      const sourceClusters = source.replicationConfig.clusters;
+      const targetClusters = target.replicationConfig.clusters;
+      if (sourceClusters.length !== 1 || targetClusters.length !== 1 ||
+        sourceClusters[0]?.clusterName !== targetClusters[0]?.clusterName) {
+        throw new RpcError(status.INVALID_ARGUMENT, `unable to process cross namespace command between ${source.name} and ${target.name}`);
+      }
+    }
+    return target;
+  }
+
+  private async commandExecutionLimits(
+    record: WorkflowRecord,
+    protocolContext?: WorkflowProtocolCommandContext,
+  ) {
+    if (protocolContext?.getWorkflowExecutionLimits) return protocolContext.getWorkflowExecutionLimits();
+    const namespace = await this.host.asyncStore.getNamespaceById(record.namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${record.namespaceId} was not found`);
+    return this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespace.name);
+  }
+
+  private async validateCommandPayloadSize(
+    record: WorkflowRecord,
+    size: number,
+    message: string,
+    failedCause: number,
+    protocolContext?: WorkflowProtocolCommandContext,
+  ): Promise<void> {
+    const limits = await this.commandExecutionLimits(record, protocolContext);
+    if (workflowPayloadSizeExceedsLimit(size, limits.blobSizeLimitWarnBytes, limits.blobSizeLimitErrorBytes)) {
+      throw new WorkflowTaskCommandFailureError(status.INVALID_ARGUMENT, message, failedCause, true);
+    }
+  }
+
+  private async validateCommandMemoSize(
+    record: WorkflowRecord,
+    memo: unknown,
+    message: string,
+    failedCause: number,
+    protocolContext?: WorkflowProtocolCommandContext,
+  ): Promise<void> {
+    const limits = await this.commandExecutionLimits(record, protocolContext);
+    if (workflowMemoSizeExceedsLimit(workflowMemoMessageSize(memo),
+      limits.memoSizeLimitWarnBytes, limits.memoSizeLimitErrorBytes)) {
+      throw new WorkflowTaskCommandFailureError(status.INVALID_ARGUMENT, message, failedCause, true);
+    }
+  }
 
   async applyCommand(
     command: Temporal.api.command.v1.ICommand,
@@ -129,6 +207,9 @@ export class WorkflowCommands {
           throw new RpcError(status.FAILED_PRECONDITION,
             'a workflow-session activity requires a workflow task started by a session worker');
         }
+        await this.validateCommandPayloadSize(record, workflowPayloadMessageSize(attrs.input),
+          'ScheduleActivityTaskCommandAttributes.Input exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, protocolContext);
         const scheduledAt = Date.now();
         const tasks: NewTask[] = [{
           ...this.host.key(record), kind: 'activity', taskQueue: sessionWorkerQueue || taskQueue,
@@ -283,6 +364,9 @@ export class WorkflowCommands {
           throw new RpcError(status.INVALID_ARGUMENT,
             'CompleteWorkflowExecutionCommandAttributes is not set on CompleteWorkflowExecutionCommand.');
         }
+        await this.validateCommandPayloadSize(record, workflowPayloadMessageSize(attrs.result),
+          'CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_COMPLETE_WORKFLOW_EXECUTION_ATTRIBUTES, protocolContext);
         const successorWorkflow = await this.host.workflowCronSuccessor(record, protocolContext.history, {
           lastCompletionResult: attrs.result,
         });
@@ -305,6 +389,10 @@ export class WorkflowCommands {
         if (attrs.failure == null) {
           throw new RpcError(status.INVALID_ARGUMENT, 'Failure is not set on FailWorkflowExecutionCommand.');
         }
+        await this.validateCommandPayloadSize(record,
+          temporal.api.failure.v1.Failure.encode(attrs.failure).finish().byteLength,
+          'FailWorkflowExecutionCommandAttributes.Failure exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_FAIL_WORKFLOW_EXECUTION_ATTRIBUTES, protocolContext);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED, 'workflowExecutionFailedEventAttributes', {
             failure: attrs.failure, retryState: 0, workflowTaskCompletedEventId: completedEventId,
@@ -330,6 +418,13 @@ export class WorkflowCommands {
         };
       }
       case CommandType.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION: {
+        const attrs = command.continueAsNewWorkflowExecutionCommandAttributes ?? {};
+        await this.validateCommandPayloadSize(record, workflowPayloadMessageSize(attrs.input),
+          'ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, protocolContext);
+        await this.validateCommandMemoSize(record, attrs.memo,
+          'ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, protocolContext);
         const plan = await this.host.continueAsNewPlan(record, command, completedEventId, eventId, protocolContext.sessionInfo);
         return { event: plan.event, status: 'continued-as-new', successorWorkflow: plan.successor };
       }
@@ -356,19 +451,16 @@ export class WorkflowCommands {
         const cronSchedule = String(attrs.cronSchedule ?? '');
         if (cronSchedule) {
           try {
-            normalizeScheduleSpec({ cronString: [cronSchedule] });
+            validateWorkflowCronSchedule(cronSchedule);
           } catch (error) {
             throw new RpcError(status.INVALID_ARGUMENT,
-              `Invalid CronSchedule on StartChildWorkflowExecutionCommand: ${error instanceof Error ? error.message : String(error)}`);
+              `BadStartChildExecutionAttributes: invalid CronSchedule on StartChildWorkflowExecutionCommand: ` +
+              `${error instanceof Error ? error.message : String(error)}. WorkflowId=${workflowId} ` +
+              `WorkflowType=${workflowType} Namespace=${attrs.namespace ?? ''}`);
           }
         }
-        const parentNamespace = await this.host.asyncStore.getNamespaceById(record.namespaceId);
-        if (!parentNamespace) throw new RpcError(status.NOT_FOUND, `Namespace ${record.namespaceId} was not found`);
-        const namespaceName = attrs.namespace ? required(attrs.namespace, 'startChildWorkflowExecutionCommandAttributes.namespace') : parentNamespace.name;
-        validateIdentifierLength(namespaceName, 'Namespace', 'namespace');
-        const childNamespace = attrs.namespace
-          ? await this.host.asyncStore.getNamespaceByName(namespaceName)
-          : parentNamespace;
+        const childNamespace = await this.commandNamespace(record, attrs.namespace);
+        const namespaceName = childNamespace.name;
         // Remapping returns an unset value unchanged, so only a set one needs writing back.
         if (attrs.searchAttributes && childNamespace) {
           attrs.searchAttributes = await this.host.mapSearchAttributePayloads(
@@ -385,6 +477,12 @@ export class WorkflowCommands {
             'startChildWorkflowExecutionCommandAttributes.searchAttributes',
           );
         }
+        await this.validateCommandPayloadSize(record, workflowPayloadMessageSize(attrs.input),
+          'StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, protocolContext);
+        await this.validateCommandMemoSize(record, attrs.memo,
+          'StartChildWorkflowExecutionCommandAttributes.Memo exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, protocolContext);
         const timeSkipping = workflowTimeSkippingStartState(record, protocolContext.history, false);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED, 'startChildWorkflowExecutionInitiatedEventAttributes', {
@@ -421,15 +519,17 @@ export class WorkflowCommands {
       case CommandType.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION: {
         const attrs = command.requestCancelExternalWorkflowExecutionCommandAttributes ?? {};
         const workflowId = required(attrs.workflowId, 'requestCancelExternalWorkflowExecutionCommandAttributes.workflowId');
-        const parentNamespace = await this.host.asyncStore.getNamespaceById(record.namespaceId);
-        const namespace = String(attrs.namespace || parentNamespace?.name || '');
+        const targetNamespace = await this.commandNamespace(record, attrs.namespace);
+        const namespace = targetNamespace.name;
+        if (protocolContext.initiatedChildWorkflowIds?.has(workflowId)) {
+          throw new RpcError(status.INVALID_ARGUMENT,
+            `Start and RequestCancel for child workflow is not allowed in same workflow task. WorkflowId=${workflowId} Namespace=${namespace}`);
+        }
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED, 'requestCancelExternalWorkflowExecutionInitiatedEventAttributes', {
             workflowTaskCompletedEventId: completedEventId,
             namespace,
-            namespaceId: namespace === parentNamespace?.name
-              ? record.namespaceId
-              : (await this.host.asyncStore.getNamespaceByName(namespace))?.id ?? '',
+            namespaceId: targetNamespace.id,
             workflowExecution: { workflowId, runId: attrs.runId ?? '' },
             control: attrs.control ?? '',
             childWorkflowOnly: attrs.childWorkflowOnly ?? false,
@@ -441,17 +541,19 @@ export class WorkflowCommands {
       case CommandType.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION: {
         const attrs = command.signalExternalWorkflowExecutionCommandAttributes ?? {};
         const workflowId = required(attrs.execution?.workflowId, 'signalExternalWorkflowExecutionCommandAttributes.execution.workflowId');
-        const parentNamespace = await this.host.asyncStore.getNamespaceById(record.namespaceId);
-        const namespace = String(attrs.namespace || parentNamespace?.name || '');
+        const targetNamespace = await this.commandNamespace(record, attrs.namespace);
+        const namespace = targetNamespace.name;
+        const signalName = required(attrs.signalName, 'signalExternalWorkflowExecutionCommandAttributes.signalName');
+        await this.validateCommandPayloadSize(record, workflowPayloadMessageSize(attrs.input),
+          'SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, protocolContext);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED, 'signalExternalWorkflowExecutionInitiatedEventAttributes', {
             workflowTaskCompletedEventId: completedEventId,
             namespace,
-            namespaceId: namespace === parentNamespace?.name
-              ? record.namespaceId
-              : (await this.host.asyncStore.getNamespaceByName(namespace))?.id ?? '',
+            namespaceId: targetNamespace.id,
             workflowExecution: { workflowId, runId: attrs.execution?.runId ?? '' },
-            signalName: required(attrs.signalName, 'signalExternalWorkflowExecutionCommandAttributes.signalName'),
+            signalName,
             input: attrs.input,
             control: attrs.control ?? '',
             childWorkflowOnly: attrs.childWorkflowOnly ?? false,
@@ -553,6 +655,9 @@ export class WorkflowCommands {
         }
         const markerName = required(attrs.markerName, 'recordMarkerCommandAttributes.markerName');
         validateIdentifierLength(markerName, 'MarkerName', 'markerName');
+        await this.validateCommandPayloadSize(record, payloadsMapSize(attrs.details),
+          'RecordMarkerCommandAttributes.Details exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES, protocolContext);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_MARKER_RECORDED, 'markerRecordedEventAttributes', {
             markerName, details: attrs.details, header: attrs.header,
@@ -587,6 +692,9 @@ export class WorkflowCommands {
           attrs.searchAttributes,
           'upsertWorkflowSearchAttributesCommandAttributes.searchAttributes',
         );
+        await this.validateCommandPayloadSize(record, payloadFieldsDataSize(indexedFields),
+          'UpsertWorkflowSearchAttributesCommandAttributes exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_SEARCH_ATTRIBUTES, protocolContext);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, 'upsertWorkflowSearchAttributesEventAttributes', {
             searchAttributes: attrs.searchAttributes, workflowTaskCompletedEventId: completedEventId,
@@ -601,6 +709,13 @@ export class WorkflowCommands {
           throw new RpcError(status.INVALID_ARGUMENT,
             `Protocol message command references unknown message ID ${messageId}`);
         }
+        const messageTypeUrl = workflowProtocolMessageTypeUrl(message);
+        const messageBodySize = message.body
+          ? temporalProtoRoot.google.protobuf.Any.encode(message.body).finish().byteLength
+          : 0;
+        await this.validateCommandPayloadSize(record, messageBodySize,
+          `Message type ${messageTypeUrl} exceeds size limit.`,
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE, protocolContext);
         if (protocolContext.consumedMessageIds.has(messageId)) {
           throw new RpcError(status.INVALID_ARGUMENT,
             `Protocol message ID ${messageId} is referenced by more than one command`);
@@ -610,6 +725,7 @@ export class WorkflowCommands {
           ? protocolContext.getWorkflowUpdateHistoryIndex?.() : undefined;
         const updateApplication = this.host.applyWorkflowUpdateMessages(
           [message], protocolContext.history, eventId, this.host.key(record), workflowUpdateHistoryIndex,
+          protocolContext.updateSequencingEventId,
         );
         return {
           events: updateApplication.events,
@@ -632,6 +748,14 @@ export class WorkflowCommands {
           throw new RpcError(status.INVALID_ARGUMENT,
             'UpsertedMemo.Fields is not set on ModifyWorkflowPropertiesCommand.');
         }
+        await this.validateCommandPayloadSize(record, payloadFieldsDataSize(memoFields),
+          'ModifyWorkflowPropertiesCommandAttributes exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_MODIFY_WORKFLOW_PROPERTIES_ATTRIBUTES, protocolContext);
+        const currentMemoFields = workflowMemoFromHistory(protocolContext.history)?.fields as
+          Record<string, unknown> | undefined;
+        await this.validateCommandMemoSize(record, { fields: { ...currentMemoFields, ...memoFields } },
+          'ModifyWorkflowPropertiesCommandAttributes. Memo exceeds size limit.',
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_MODIFY_WORKFLOW_PROPERTIES_ATTRIBUTES, protocolContext);
         return {
           event: historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED, 'workflowPropertiesModifiedEventAttributes', {
             upsertedMemo: attrs.upsertedMemo,

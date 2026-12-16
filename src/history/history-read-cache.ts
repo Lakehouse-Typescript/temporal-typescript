@@ -38,6 +38,7 @@ import {
 import { timestampMilliseconds } from './workflow-service-helpers.js';
 import { temporal } from '../temporal-proto.js';
 import { completedWorkflowTaskStartedEventId } from '../persistence/workflow-task-history.js';
+import { workflowUpdateSerializationContextSize } from './workflow-update-state.js';
 
 /** The store methods the cache reads through. */
 export interface HistoryReadCacheStore {
@@ -114,6 +115,8 @@ interface CachedWorkflowHistorySummary {
   throughEventId: number;
   lastEvent?: Uint8Array;
   workflowTaskState: WorkflowTaskHistoryState;
+  workflowCloseAttempted: boolean;
+  signalCount: number;
   lastWorkflowTaskStartedEventId?: number;
   lastCompletedWorkflowTaskEventId?: number;
   lastCompletedWorkflowTaskStartedEventId?: number;
@@ -137,6 +140,7 @@ interface CachedWorkflowHistorySummary {
 interface CachedWorkflowUpdateSummary {
   states: Map<string, CachedWorkflowUpdateUsageState>;
   bytes: number;
+  historyRequestPayloadBytes: number;
   usage: WorkflowUpdateUsage;
 }
 
@@ -151,6 +155,8 @@ export interface WorkflowControlHistoryState {
   hasCancelRequested: boolean;
   firstExecutionRunId?: string | null;
   workflowTaskState: WorkflowTaskHistoryState;
+  workflowCloseAttempted: boolean;
+  signalCount: number;
   startDelayDeadline?: number;
   lastWorkflowTaskStartedEventId?: number;
   lastWorkflowTaskClosedEventId?: number;
@@ -165,6 +171,7 @@ export interface WorkflowUpdateHistoryUsageState {
   admissionOrigin?: number;
   rejected: boolean;
   requestPayloadBytes: number;
+  serializationContextBytes?: number;
 }
 
 export interface WorkflowUpdateUsage {
@@ -177,8 +184,10 @@ export interface WorkflowUpdateHistoryState {
   hasUpdateId: boolean;
   firstExecutionRunId?: string | null;
   workflowTaskState: WorkflowTaskHistoryState;
+  workflowCloseAttempted: boolean;
   lastWorkflowTaskStartedEventId?: number;
   usage: WorkflowUpdateUsage;
+  historyRequestPayloadBytes: number;
   trackedUpdateStates: ReadonlyMap<string, WorkflowUpdateHistoryUsageState>;
 }
 
@@ -605,9 +614,11 @@ export class HistoryReadCache {
         hasUpdateId: Boolean(updateId) && workflowUpdates.states.has(updateId),
         ...(summary.firstExecutionRunId === undefined ? {} : { firstExecutionRunId: summary.firstExecutionRunId }),
         workflowTaskState: summary.workflowTaskState,
+        workflowCloseAttempted: summary.workflowCloseAttempted,
         ...(summary.lastWorkflowTaskStartedEventId === undefined
           ? {} : { lastWorkflowTaskStartedEventId: summary.lastWorkflowTaskStartedEventId }),
         usage: { ...workflowUpdates.usage },
+        historyRequestPayloadBytes: workflowUpdates.historyRequestPayloadBytes,
         trackedUpdateStates,
       };
     }
@@ -844,6 +855,9 @@ export class HistoryReadCache {
         header.eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT) {
         summary.workflowTaskState = 'none';
         summary.lastWorkflowTaskClosedEventId = header.eventId;
+        summary.workflowCloseAttempted = header.eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED &&
+          Number(eventAttributes(event, 'workflowTaskFailedEventAttributes')?.cause) ===
+            temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND;
         if (header.eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED) {
           summary.lastCompletedWorkflowTaskEventId = header.eventId;
           summary.lastCompletedWorkflowTaskStartedEventId = completedWorkflowTaskStartedEventId(event) ?? 0;
@@ -865,6 +879,7 @@ export class HistoryReadCache {
         }
       }
       if (header.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
+        summary.signalCount++;
         const requestId = signalRequestId(event);
         if (requestId && !summary.signalRequestIds.has(requestId)) {
           summary.signalRequestIds.add(requestId);
@@ -916,6 +931,7 @@ export class HistoryReadCache {
           rejected: false,
           hasRequest: Boolean(request),
           requestPayloadBytes: request ? temporal.api.update.v1.Request.encode(request).finish().byteLength : 0,
+          serializationContextBytes: workflowUpdateSerializationContextSize(request),
         };
       } else if (previous.stage === 'admitted' && !previous.hasRequest && request) {
         next = {
@@ -923,6 +939,7 @@ export class HistoryReadCache {
           admissionOrigin,
           hasRequest: true,
           requestPayloadBytes: temporal.api.update.v1.Request.encode(request).finish().byteLength,
+          serializationContextBytes: workflowUpdateSerializationContextSize(request),
         };
       }
     } else if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED) {
@@ -936,6 +953,8 @@ export class HistoryReadCache {
         rejected: previous?.rejected ?? false,
         hasRequest: false,
         requestPayloadBytes: 0,
+        serializationContextBytes: previous?.serializationContextBytes ??
+          workflowUpdateSerializationContextSize(attrs?.acceptedRequest),
       };
     } else if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED) {
       const attrs = eventAttributes(event, 'workflowExecutionUpdateRejectedEventAttributes');
@@ -972,10 +991,14 @@ export class HistoryReadCache {
     state: CachedWorkflowUpdateUsageState,
   ): void {
     const previous = summary.states.get(updateId);
-    if (previous) applyWorkflowUpdateUsage(summary.usage, updateId, previous, -1);
+    if (previous) {
+      applyWorkflowUpdateUsage(summary.usage, updateId, previous, -1);
+      if (!previous.rejected && previous.stage === 'admitted') summary.historyRequestPayloadBytes -= previous.requestPayloadBytes;
+    }
     else summary.bytes += Buffer.byteLength(updateId) + 96;
     summary.states.set(updateId, state);
     applyWorkflowUpdateUsage(summary.usage, updateId, state, 1);
+    if (!state.rejected && state.stage === 'admitted') summary.historyRequestPayloadBytes += state.requestPayloadBytes;
   }
 
   private controlState(summary: CachedWorkflowHistorySummary, requestId: string): WorkflowControlHistoryState {
@@ -986,6 +1009,8 @@ export class HistoryReadCache {
       hasCancelRequested: summary.hasCancelRequested,
       ...(summary.firstExecutionRunId === undefined ? {} : { firstExecutionRunId: summary.firstExecutionRunId }),
       workflowTaskState: summary.workflowTaskState,
+      workflowCloseAttempted: summary.workflowCloseAttempted,
+      signalCount: summary.signalCount,
       ...(summary.startDelayDeadline === undefined ? {} : { startDelayDeadline: summary.startDelayDeadline }),
       ...(summary.lastWorkflowTaskStartedEventId === undefined
         ? {} : { lastWorkflowTaskStartedEventId: summary.lastWorkflowTaskStartedEventId }),
@@ -1103,6 +1128,8 @@ function emptyWorkflowHistorySummary(): CachedWorkflowHistorySummary {
   return {
     throughEventId: 0,
     workflowTaskState: 'none',
+    workflowCloseAttempted: false,
+    signalCount: 0,
     hasCancelRequested: false,
     pauseRequestIds: new Set(),
     pauseRequestIdsBytes: 0,
@@ -1117,6 +1144,7 @@ function emptyWorkflowUpdateSummary(): CachedWorkflowUpdateSummary {
   return {
     states: new Map(),
     bytes: 0,
+    historyRequestPayloadBytes: 0,
     usage: { total: 0, inFlight: 0, payloadBytes: 0 },
   };
 }
@@ -1197,6 +1225,7 @@ function applyWorkflowUpdateUsage(
       usage.inFlight += direction;
     }
     usage.payloadBytes += direction * Buffer.byteLength(updateId, 'utf8') * 2;
+    usage.payloadBytes += direction * (state.serializationContextBytes ?? 0);
   }
   if (state.stage === 'admitted') {
     usage.payloadBytes += direction * state.requestPayloadBytes;

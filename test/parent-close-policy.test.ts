@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { NewTask, WorkflowKey, WorkflowRecord, WorkflowStatus } from '../src/domain.js';
+import { HistoryShardOwnershipLostError, type NewTask, type WorkflowKey, type WorkflowRecord, type WorkflowStatus } from '../src/domain.js';
 import { decodeHistoryEvent, EventType, historyEvent } from '../src/history/events.js';
 import { TemporalWorkflowService } from '../src/history/workflow-service.js';
 import { SQLiteEventStore } from '../src/persistence/sqlite-store.js';
@@ -135,6 +135,46 @@ test('parent close cancellation retries after a concurrent child update', async 
     EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED);
   assert.deepEqual(completedTokens, ['parent-task-token']);
 });
+
+for (const policy of [1, 3]) {
+  test(`parent close routes policy ${policy} to the child shard owner`, async () => {
+    const child = openChild();
+    const completed: string[] = [];
+    const store = {
+      async getWorkflow() { return child; },
+      async getNamespaceById() { return { name: 'child-namespace' }; },
+      async listHistory() { return [childStartEvent()]; },
+      async appendSignalHistory() { throw new HistoryShardOwnershipLostError(2); },
+      async completeTask(token: string) { completed.push(token); },
+    } as unknown as NativeAsyncEventStore;
+    const service = new TemporalWorkflowService(store);
+    const calls: unknown[][] = [];
+    const routing = service as unknown as {
+      terminateWorkflowFromProcessor(request: unknown): Promise<void>;
+      externalWorkflowFromProcessor(method: string, request: unknown, context: unknown): Promise<void>;
+    };
+    routing.terminateWorkflowFromProcessor = async (...args) => { calls.push(args); };
+    routing.externalWorkflowFromProcessor = async (...args) => { calls.push(args); };
+
+    await applyParentClosePolicy(service).call(service, 'parent-task-token', child, policy);
+
+    assert.equal(calls.length, 1);
+    if (policy === 1) {
+      assert.deepEqual(calls[0], [{
+        namespace: 'child-namespace',
+        workflowExecution: { workflowId: child.workflowId, runId: child.runId },
+        identity: 'parent-close',
+        reason: 'Parent workflow closed',
+      }]);
+    } else {
+      assert.equal(calls[0]?.[0], 'requestCancelWorkflowExecution');
+      assert.deepEqual(calls[0]?.[2], {
+        externalWorkflowExecution: { workflowId: parentKey.workflowId, runId: parentKey.runId },
+      });
+    }
+    assert.deepEqual(completed, ['parent-task-token']);
+  });
+}
 
 test('compare-and-append can commit a terminal status with history', () => {
   const store = new SQLiteEventStore(':memory:', 'test-cluster');

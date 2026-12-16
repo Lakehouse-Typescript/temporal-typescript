@@ -18,6 +18,7 @@ import type { GrpcServiceProxy } from '../transport/grpc-proxy.js';
 import {
   internalRequestIdMetadataKey,
   internalWorkflowRuleScanJobIdMetadataKey,
+  internalWorkflowSourceMetadataKey,
 } from '../transport/internal-request-fields.js';
 import { TemporalHttpGateway, type HttpGatewayService } from '../transport/http-gateway.js';
 import {
@@ -66,7 +67,7 @@ function createHttpApiGateway(
     const handlers = serviceRole === 'api'
       ? historyServiceProxy?.handlers(serviceDefinition,
         serviceDefinition === workflowServiceDefinition
-          ? [internalRequestIdMetadataKey, internalWorkflowRuleScanJobIdMetadataKey] : [])
+          ? [internalRequestIdMetadataKey, internalWorkflowRuleScanJobIdMetadataKey, internalWorkflowSourceMetadataKey] : [])
       : localHandlers;
     if (!handlers) throw new Error(`HTTP API service ${reflection.fullName} is not available for the ${serviceRole} role`);
     return {

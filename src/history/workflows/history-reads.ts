@@ -11,10 +11,10 @@
 import { status } from '@grpc/grpc-js';
 import type { temporal as Temporal } from '@temporalio/proto';
 import type { NamespaceRecord, WorkflowRecord } from '../../domain.js';
-import { decodeHistoryEvent, historyEventId } from '../events.js';
+import { decodeHistoryEvent, EventType, historyEventId } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import { boundedPageSize } from '../../transport/page-size.js';
-import { historyEventType, isOpenWorkflow, required } from '../workflow-service-helpers.js';
+import { historyEventType, isOpenWorkflow, required, timestampMilliseconds } from '../workflow-service-helpers.js';
 import { archivedHistoryPage, archivedHistoryPageReverse } from '../archival-service.js';
 import type { HistoryArchiver } from '../history-archival.js';
 import { remapHistoryEventSearchAttributes } from '../../search-attribute-aliases.js';
@@ -40,11 +40,45 @@ type GetWorkflowExecutionHistoryRequest =
 /** Members of TemporalWorkflowService that HistoryReads uses; see WorkflowServiceHost. */
 export type HistoryReadsHost = Pick<WorkflowServiceHost,
   | 'archival' | 'asyncStore' | 'getNamespaceAsync' | 'historyPageMaxBytes' | 'historyPageMaxEvents' | 'key'
-  | 'pollTimeoutMs' | 'resolveExecutionAsync'
+  | 'pollTimeoutMs' | 'resolveExecutionAsync' | 'speculativeWorkflowTaskFor' | 'speculativeWorkflowTasks'
+  | 'workflowExecutionKey' | 'workflowTaskScheduledEvent'
 >;
 
 export class HistoryReads {
   constructor(private readonly host: HistoryReadsHost) {}
+
+  /** The uncommitted workflow task suffix that Temporal exposes on the final history page. */
+  private async transientTaskHistory(record: WorkflowRecord, lastEvent: Uint8Array | undefined): Promise<Uint8Array[]> {
+    if (record.status !== 'running') return [];
+    const key = this.host.key(record);
+    const transient = record.transientWorkflowTask;
+    if (transient) {
+      return (await this.host.asyncStore.getLeasedWorkflowTask(key, transient.scheduledEventId))?.transientHistory ?? [];
+    }
+    const speculative = this.host.speculativeWorkflowTaskFor(key);
+    if (speculative) return speculative.transientHistory ?? [];
+    const queuedSpeculative = this.host.speculativeWorkflowTasks.get(this.host.workflowExecutionKey(key));
+    if (queuedSpeculative && !queuedSpeculative.materializing) {
+      return [await this.host.workflowTaskScheduledEvent(
+        record.nextEventId, record, queuedSpeculative.attempt, undefined, queuedSpeculative.createdAt,
+      )];
+    }
+    const last = lastEvent ?? await this.host.asyncStore.getHistoryEvent(key, record.nextEventId - 1);
+    const lastType = last ? historyEventType(last) : undefined;
+    if (lastType !== EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED && lastType !== EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT) {
+      return [];
+    }
+    const task = await this.host.asyncStore.getTaskState(key, record.nextEventId, 'workflow');
+    if (task?.state === 'queued' && task.attempt >= 1) {
+      return [await this.host.workflowTaskScheduledEvent(record.nextEventId, record, task.attempt + 1, undefined, task.availableAt)];
+    }
+    // Cassandra publishes the matching task asynchronously. The execution already records its next attempt.
+    if ((record.workflowTaskAttempt ?? 0) > 1 && last) {
+      const scheduledAt = timestampMilliseconds(decodeHistoryEvent(last).eventTime);
+      return [await this.host.workflowTaskScheduledEvent(record.nextEventId, record, record.workflowTaskAttempt, undefined, scheduledAt)];
+    }
+    return [];
+  }
 
   boundedHistoryPage(events: Uint8Array[], offset: number, maximumEvents: number): Uint8Array[] {
     const page: Uint8Array[] = [];
@@ -66,20 +100,30 @@ export class HistoryReads {
     originalRequest: GetWorkflowExecutionHistoryRequest,
     reverse = false,
     signal?: AbortSignal,
+    includeTransient = true,
   ): Promise<unknown> {
     assertRunIdFormat(originalRequest.execution?.runId ?? originalRequest.workflowExecution?.runId);
     // As in Temporal, a forward page token names its run: a request for another run is rejected, and a
     // request for the current run keeps paging the token's run.
-    const forwardToken = decodeHistoryPageToken(originalRequest.nextPageToken);
+    const forwardToken = reverse ? undefined : decodeHistoryPageToken(originalRequest.nextPageToken);
+    const reverseToken = reverse ? decodeReverseHistoryPageToken(originalRequest.nextPageToken) : undefined;
     if (!reverse && originalRequest.nextPageToken?.byteLength && !forwardToken) {
       throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
     }
+    if (reverse && originalRequest.nextPageToken?.byteLength && !reverseToken) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
+    }
+    const token = forwardToken ?? reverseToken;
+    const filterType = Number(originalRequest.historyEventFilterType ?? 0);
+    if (reverseToken && reverseToken.filterType !== filterType) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
+    }
     const requestedRunId = String(originalRequest.execution?.runId ?? originalRequest.workflowExecution?.runId ?? '');
-    if (forwardToken && requestedRunId && requestedRunId !== forwardToken.runId) {
+    if (token && requestedRunId && requestedRunId !== token.runId) {
       throw new RpcError(status.INVALID_ARGUMENT, 'RunId in the request does not match the NextPageToken.');
     }
-    const request = forwardToken && !requestedRunId
-      ? { ...originalRequest, execution: { ...(originalRequest.execution ?? originalRequest.workflowExecution), runId: forwardToken.runId } }
+    const request = token && !requestedRunId
+      ? { ...originalRequest, execution: { ...(originalRequest.execution ?? originalRequest.workflowExecution), runId: token.runId } }
       : originalRequest;
     let namespace: NamespaceRecord;
     let initialRecord: WorkflowRecord;
@@ -106,13 +150,10 @@ export class HistoryReads {
     }
     const key = this.host.key(initialRecord);
     let record = initialRecord;
-    const filterType = Number(request.historyEventFilterType ?? 0);
-    if (forwardToken && (forwardToken.namespaceId !== key.namespaceId || forwardToken.workflowId !== key.workflowId)) {
+    if (token && (token.namespaceId !== key.namespaceId || token.workflowId !== key.workflowId)) {
       throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
     }
-    const reverseCursorBeforeEventId = reverse && !forwardToken
-      ? decodeReverseHistoryPageToken(request.nextPageToken, key, filterType)
-      : undefined;
+    const reverseCursorBeforeEventId = reverseToken?.beforeEventId;
     const offset = forwardToken?.offset ?? 0;
     const pageSize = boundedPageSize(request.maximumPageSize, 1_000, 10_000, 'maximumPageSize');
     const storagePaged = !reverse && filterType !== 2;
@@ -196,12 +237,42 @@ export class HistoryReads {
         await readHistoryPage();
       }
     }
-    const page = pageData.map(data => remapHistoryEventSearchAttributes(
+    if (storagePaged && !archivedHistoryArchiver && !hasMore) {
+      // History can advance while the final page is being read. Refresh before adding transient tasks so a
+      // committed event cannot be replaced by an older transient event with the same ID.
+      const refreshRecord = async (): Promise<void> => {
+        const refreshed = await this.host.asyncStore.getWorkflow(key);
+        if (!refreshed) throw new RpcError(status.NOT_FOUND, 'Workflow execution was deleted while reading history');
+        record = refreshed;
+      };
+      await refreshRecord();
+      if (record.nextEventId > offset + pageData.length + 1) {
+        await readHistoryPage();
+        if (!hasMore) {
+          await refreshRecord();
+          // A transient task can advance the execution's event ID without persisting those events.
+          // Only issue a continuation token when the next event is present in storage.
+          const nextEventId = offset + pageData.length + 1;
+          if (record.nextEventId > nextEventId) {
+            const nextEvent = await this.host.asyncStore.getHistoryEvent(key, nextEventId);
+            if (nextEvent && pageData.length > 0) hasMore = true;
+            else if (nextEvent) await readHistoryPage();
+          }
+        }
+      }
+    }
+    // Transient events are included only on the last page and do not advance the persisted-history cursor.
+    const suffix = includeTransient && !reverse && filterType !== 2 && !hasMore && !archivedHistoryArchiver
+      ? await this.transientTaskHistory(record, pageData.at(-1)) : [];
+    const expectedSuffixId = offset + pageData.length + 1;
+    const validSuffix = suffix.length > 0 && historyEventId(suffix[0]!) === expectedSuffixId &&
+      suffix.every((event, index) => historyEventId(event) === expectedSuffixId + index);
+    const page = [...pageData, ...(validSuffix ? suffix : [])].map(data => remapHistoryEventSearchAttributes(
       decodeHistoryEvent(data) as unknown as Record<string, unknown>,
       namespace.customSearchAttributeAliases,
       'to-alias',
     ));
-    const next = offset + page.length;
+    const next = offset + pageData.length;
     let nextPageToken: Uint8Array<ArrayBufferLike> = new Uint8Array();
     if (hasMore && reverse && pageData.length > 0) {
       nextPageToken = encodeReverseHistoryPageToken(key, filterType, historyEventId(pageData.at(-1)!));

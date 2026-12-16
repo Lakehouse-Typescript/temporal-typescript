@@ -14,35 +14,84 @@ import type { temporal as Temporal } from '@temporalio/proto';
 import { randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
 import { temporal } from '../../temporal-proto.js';
-import type { LeasedTask } from '../../domain.js';
+import type { LeasedTask, WorkflowRecord } from '../../domain.js';
 import type { WorkflowQueryCompletion } from '../../persistence/store.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import { required, taskTokenString } from '../workflow-service-helpers.js';
-import { workflowStatus } from './workflow-service-support.js';
+import {
+  workflowNotReady,
+  workflowPayloadMessageSize,
+  workflowPayloadSizeExceedsLimit,
+  workflowStatus,
+  workflowTaskIsInFailedState,
+} from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { monotonicNow } from '../../timers.js';
 import { scheduleTimeout } from '../../timers.js';
+import { EventType, historyEventId, historyEventType } from '../events.js';
 
 /** Members of TemporalWorkflowService that WorkflowQueries uses; see WorkflowServiceHost. */
 export type WorkflowQueriesHost = Pick<WorkflowServiceHost,
   | 'assertRequestTaskNamespace' | 'asyncStore' | 'key' | 'pollTimeoutMs' | 'queryWaiters'
-  | 'resolveExecutionAsync' | 'workflowQueryTaskPolicySummary'
+  | 'resolveExecutionAsync' | 'workflowQueryTaskPolicySummary' | 'workflowTaskCompletionPaginationConfigProvider'
 >;
 
 export class WorkflowQueries {
   constructor(private readonly host: WorkflowQueriesHost) {}
 
+  private queryPayloadExceedsLimitForNamespace(namespaceName: string, payloads: unknown): boolean {
+    const limits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespaceName);
+    return workflowPayloadSizeExceedsLimit(workflowPayloadMessageSize(payloads),
+      limits.blobSizeLimitWarnBytes, limits.blobSizeLimitErrorBytes);
+  }
+
+  private async queryPayloadExceedsLimit(namespaceId: string, payloads: unknown): Promise<boolean> {
+    const namespace = await this.host.asyncStore.getNamespaceById(namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${namespaceId} was not found`);
+    return this.queryPayloadExceedsLimitForNamespace(namespace.name, payloads);
+  }
+
   async queryWorkflow(
     request: ApiRequest<Temporal.api.workflowservice.v1.IQueryWorkflowRequest>,
     signal?: AbortSignal,
-  ): Promise<unknown> {
-    const { record } = await this.host.resolveExecutionAsync(request);
-    if (signal?.aborted) throw new RpcError(status.CANCELLED, 'Request was cancelled');
+    deadline?: Date | number,
+  ): Promise<Record<string, unknown>> {
+    required(request.execution?.workflowId, 'execution.workflowId');
     const query = request.query;
     if (!query) throw new RpcError(status.INVALID_ARGUMENT, 'query is required');
     required(query.queryType, 'query.queryType');
+    const namespaceName = required(request.namespace, 'namespace');
+    const validatedNamespace = await this.host.asyncStore.getNamespaceByName(namespaceName);
+    if (!validatedNamespace) throw new RpcError(status.NOT_FOUND, `Namespace ${namespaceName} was not found`);
+    if (this.queryPayloadExceedsLimitForNamespace(validatedNamespace.name, query.queryArgs)) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'Blob data size exceeds limit.');
+    }
+
+    const { namespace, record } = await this.host.resolveExecutionAsync(request);
+    const response = await this.queryExecution(request, record, signal, deadline);
+    return {
+      ...response,
+      link: { workflow: {
+        namespace: namespace.name,
+        workflowId: record.workflowId,
+        runId: record.runId,
+        reason: response.queryRejected ? 'Query rejected' : 'Query processed',
+      } },
+    };
+  }
+
+  private async queryExecution(
+    request: ApiRequest<Temporal.api.workflowservice.v1.IQueryWorkflowRequest>,
+    record: WorkflowRecord,
+    signal?: AbortSignal,
+    deadline?: Date | number,
+  ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) throw new RpcError(status.CANCELLED, 'Request was cancelled');
+    const query = request.query;
+    if (!query) throw new RpcError(status.INVALID_ARGUMENT, 'query is required');
     const rejectCondition = Number(request.queryRejectCondition ?? 0);
-    if (record.status === 'paused' || record.status === 'terminated') {
+    if (record.status === 'paused') {
       return { queryRejected: { status: workflowStatus(record.status) } };
     }
     if (record.status !== 'running') {
@@ -52,13 +101,42 @@ export class WorkflowQueries {
     }
     const queryId = randomUUID();
     const key = this.host.key(record);
+    const requireCompletedTask = async (current: WorkflowRecord): Promise<void> => {
+      if (!await this.host.asyncStore.getPreviousWorkflowTaskStartedEventId(key, current.nextEventId)) {
+        throw new RpcError(status.FAILED_PRECONDITION,
+          'Workflow execution closed before WorkflowTaskStarted event');
+      }
+    };
+    if (record.status !== 'running') await requireCompletedTask(record);
+    const deadlineMs = deadline instanceof Date ? deadline.getTime() : deadline;
+    if (record.status === 'running' && record.executionTime !== undefined && record.executionTime > record.startTime &&
+      (deadlineMs === undefined || !Number.isFinite(deadlineMs) || deadlineMs < record.executionTime)) {
+      // A delayed first task can be bypassed by a signal. Check History before rejecting the query.
+      let afterEventId = 0;
+      let scheduled = false;
+      while (afterEventId < record.nextEventId - 1) {
+        const page = await this.host.asyncStore.listHistoryPage(key, afterEventId, 32);
+        if (!page.length) break;
+        if (page.some(event => historyEventType(event) === EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED)) {
+          scheduled = true;
+          break;
+        }
+        const lastEventId = historyEventId(page[page.length - 1]!);
+        if (lastEventId <= afterEventId) break;
+        afterEventId = lastEventId;
+      }
+      if (!scheduled) throw workflowNotReady('Workflow task is not scheduled yet.');
+    }
+    if (await workflowTaskIsInFailedState(record, key, this.host.asyncStore)) {
+      throw workflowNotReady('Unable to query workflow due to Workflow Task in failed state.');
+    }
     const queryData = temporal.api.query.v1.WorkflowQuery.encode(query).finish();
     const timeoutMs = Math.max(120_000, this.host.pollTimeoutMs * 2);
     const expiresAt = Date.now() + timeoutMs;
     let finishEnqueue!: () => void;
     let timedOut = false;
     const enqueueSettled = new Promise<void>(resolve => { finishEnqueue = resolve; });
-    return new Promise((resolve, reject) => {
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
       let settled = false;
       let enqueueStarted = false;
       let cancelling = false;
@@ -70,7 +148,7 @@ export class WorkflowQueries {
         if (pollTimer) clearTimeout(pollTimer);
         pollTimer = undefined;
       };
-      const resolveWaiter = (value: unknown): void => {
+      const resolveWaiter = (value: Record<string, unknown>): void => {
         if (settled) return;
         settled = true;
         timeout.clear();
@@ -97,6 +175,13 @@ export class WorkflowQueries {
               const stored = await this.host.asyncStore.getWorkflowQuery(queryId);
               if (stored?.state === 'completed' && stored.resultData) {
                 await this.resolveWorkflowQueryCompletions([{ queryId, resultData: stored.resultData }]);
+              } else if (stored?.state === 'expired') {
+                const current = await this.host.asyncStore.getWorkflow(key);
+                if (current?.status === 'terminated' &&
+                  !await this.host.asyncStore.getPreviousWorkflowTaskStartedEventId(key, current.nextEventId)) {
+                  rejectWaiter(new RpcError(status.FAILED_PRECONDITION,
+                    'Workflow execution closed before WorkflowTaskStarted event'));
+                }
               }
             } catch (error) {
               const now = monotonicNow();
@@ -143,11 +228,21 @@ export class WorkflowQueries {
       const queryTaskPolicySummary = record.status === 'running'
         ? this.host.workflowQueryTaskPolicySummary(key)
         : Promise.resolve(undefined);
-      void queryTaskPolicySummary.then(summary => {
+      void queryTaskPolicySummary.then(async summary => {
         if (timedOut || settled || cancelling) return undefined;
         enqueueStarted = true;
+        const result = await this.host.asyncStore.enqueueWorkflowQuery(
+          key, record.taskQueue, queryId, queryData, expiresAt, 'when-needed', summary, record.status === 'terminated',
+        );
+        if (result !== 'workflow-terminated') return result;
+        if (rejectCondition === 2 || rejectCondition === 3) return result;
+        // Termination may have raced the initial read. Check the final history before dispatching.
+        const current = await this.host.asyncStore.getWorkflow(key);
+        if (!current) throw new RpcError(status.NOT_FOUND, 'Workflow execution was not found');
+        await requireCompletedTask(current);
+        if (timedOut || settled || cancelling) return undefined;
         return this.host.asyncStore.enqueueWorkflowQuery(
-          key, record.taskQueue, queryId, queryData, expiresAt, 'when-needed', summary,
+          key, current.taskQueue, queryId, queryData, expiresAt, 'when-needed', undefined, true,
         );
       }).then(
         result => {
@@ -181,13 +276,16 @@ export class WorkflowQueries {
       throw new RpcError(status.NOT_FOUND, 'Query task token is unknown or expired');
     }
     await this.host.assertRequestTaskNamespace(request, task);
+    const resultTooLarge = await this.queryPayloadExceedsLimit(task.namespaceId, request.queryResult);
     const completion: WorkflowQueryCompletion = {
       queryId: task.queryId,
       resultData: temporal.api.query.v1.WorkflowQueryResult.encode({
-        resultType: Number(request.completedType ?? temporal.api.enums.v1.QueryResultType.QUERY_RESULT_TYPE_UNSPECIFIED),
-        answer: request.queryResult ?? null,
-        errorMessage: request.errorMessage ?? '',
-        failure: request.failure ?? null,
+        resultType: resultTooLarge
+          ? temporal.api.enums.v1.QueryResultType.QUERY_RESULT_TYPE_FAILED
+          : Number(request.completedType ?? temporal.api.enums.v1.QueryResultType.QUERY_RESULT_TYPE_UNSPECIFIED),
+        answer: resultTooLarge ? null : request.queryResult ?? null,
+        errorMessage: resultTooLarge ? 'Blob data size exceeds limit.' : request.errorMessage ?? '',
+        failure: resultTooLarge ? null : request.failure ?? null,
       }).finish(),
     };
     await this.completeQueryTask(token, task, completion);

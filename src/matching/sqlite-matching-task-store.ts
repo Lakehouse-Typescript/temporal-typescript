@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import Database from 'better-sqlite3';
 import { cacheStatements } from '../persistence/sqlite-statement-cache.js';
+import { assertSqliteRuntimeSupported } from '../persistence/sqlite-runtime.js';
 import type { LeasedTask, MatchingTaskKind, MatchingTaskSnapshot } from '../domain.js';
 import { compareStringsOrdinal } from '../string-order.js';
 import { chasmActivityTaskToken, parseChasmActivityTaskId } from './chasm-activity-task.js';
@@ -149,6 +150,7 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
     this.matchingHostName = (hostOptions.hostName ?? process.env.TEMPORAL_MATCHING_OWNER_HOSTNAME ?? hostname()).trim();
     this.matchingServiceAddress = (hostOptions.address ?? process.env.TEMPORAL_MATCHING_SERVICE_ADVERTISE_ADDRESS ??
       process.env.TEMPORAL_MATCHING_ADDRESS ?? '127.0.0.1:7235').trim();
+    assertSqliteRuntimeSupported();
     this.db = cacheStatements(new Database(filename));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('busy_timeout = 5000');

@@ -14,7 +14,8 @@ import type { google, temporal as Temporal } from '@temporalio/proto';
 import { randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
 import { temporal } from '../../temporal-proto.js';
-import type { NewTask, WorkflowRecord } from '../../domain.js';
+import { BufferedWorkflowSignalIndex } from '../buffered-workflow-signal-index.js';
+import type { NewTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
 import type { TaskInvalidation } from '../../persistence/store.js';
 import {
   decodeHistoryEvent,
@@ -38,11 +39,13 @@ import {
   effectiveWorkflowRunTimeout,
   historyState,
   validateTaskPriority,
+  validateWorkflowPayloadSize,
   workflowPriorityFromHistory,
   workflowRunTimeoutDeadline,
+  workflowClosingError,
+  workflowSignalLimitExceededError,
   workflowStartDelayTask,
   workflowTaskTimeoutForRun,
-  workflowStatus,
 } from './workflow-service-support.js';
 import type { ExecutionLookupRequest } from './execution-lookup.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
@@ -96,7 +99,21 @@ type WorkflowExecutionOptions = Temporal.api.workflow.v1.IWorkflowExecutionOptio
 };
 
 export class WorkflowControl {
+  private bufferedSignals: BufferedWorkflowSignalIndex | undefined;
+
   constructor(private readonly host: WorkflowControlHost) {}
+
+  private async hasPauseRequest(key: WorkflowKey, requestId: string, unpause: boolean): Promise<boolean> {
+    if (!requestId) return false;
+    const requestType = unpause ? 'workflow-unpause' : 'workflow-pause';
+    if (await this.host.asyncStore.hasActivityExecutionRequest(key, requestType, requestId)) return true;
+    const eventType = unpause ? EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED : EventType.EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED;
+    return (await this.host.asyncStore.listBufferedWorkflowEvents(key)).some(data => {
+      if (historyEventType(data) !== eventType) return false;
+      const event = decodeHistoryEvent(data);
+      return (unpause ? event.workflowExecutionUnpausedEventAttributes : event.workflowExecutionPausedEventAttributes)?.requestId === requestId;
+    });
+  }
 
   async signalWorkflowExecution(
     request: ApiRequest<Temporal.api.workflowservice.v1.ISignalWorkflowExecutionRequest> & ExecutionLookupRequest & {
@@ -104,6 +121,16 @@ export class WorkflowControl {
     },
     external?: ExternalWorkflowRequestSource,
   ): Promise<unknown> {
+    const namespaceName = required(request.namespace, 'namespace');
+    required(request.workflowExecution?.workflowId, 'workflowExecution.workflowId');
+    const signalName = required(request.signalName, 'signalName');
+    this.host.validateRequestLinks(request, namespaceName);
+    const signalNamespace = await this.host.getNamespaceAsync(namespaceName);
+    const executionLimits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(signalNamespace.name);
+    validateWorkflowPayloadSize(request.input, executionLimits.blobSizeLimitWarnBytes,
+      executionLimits.blobSizeLimitErrorBytes);
+
     const { namespace, record: resolvedRecord } = await this.host.resolveExecutionAsync(request);
     const key = this.host.key(resolvedRecord);
     const requestId = String(request.requestId ?? '');
@@ -118,10 +145,22 @@ export class WorkflowControl {
           `Workflow execution ${key.workflowId} was not found`);
         const historyState = await this.host.workflowControlHistoryState(key, requestId);
         if (historyState.hasSignalRequestId) return link ? { link } : {};
-        this.host.validateRequestLinks(request, namespace.name);
-        const signalName = required(request.signalName, 'signalName');
+        if (requestId && await (this.bufferedSignals ??= new BufferedWorkflowSignalIndex(this.host.asyncStore))
+          .has(key, requestId)) {
+          return link ? { link } : {};
+        }
         // As in Temporal (consts.ErrWorkflowCompleted).
         if (!isOpenWorkflow(record.status)) throw new RpcError(status.NOT_FOUND, 'workflow execution already completed');
+        if (executionLimits.maximumSignalsPerExecution > 0) {
+          const bufferedSignalCount = await (this.bufferedSignals ??= new BufferedWorkflowSignalIndex(this.host.asyncStore))
+            .count(key);
+          if (historyState.signalCount + bufferedSignalCount >= executionLimits.maximumSignalsPerExecution) {
+            throw workflowSignalLimitExceededError();
+          }
+        }
+        if (historyState.workflowCloseAttempted && historyState.workflowTaskState === 'started') {
+          throw workflowClosingError();
+        }
         const event = historyEvent(record.nextEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, 'workflowExecutionSignaledEventAttributes', {
           signalName,
           input: request.input,
@@ -147,11 +186,11 @@ export class WorkflowControl {
           events,
           tasks,
           undefined,
-          undefined,
+          requestId ? { requestType: 'workflow-signal', requestId } : undefined,
           undefined,
           startDelayPending && tasks.length > 0 ? { replaceWorkflowStartDelayTask: true } : undefined,
         );
-        if (result === 'appended') return link ? { link } : {};
+        if (result !== 'retry') return link ? { link } : {};
       }
       throw new RpcError(status.ABORTED, 'Workflow changed while the signal was being recorded');
     });
@@ -178,9 +217,25 @@ export class WorkflowControl {
         }
         if (requestId && await this.host.asyncStore.hasActivityExecutionRequest(key, 'workflow-cancel', requestId)) return {};
         this.host.validateRequestLinks(request, namespace.name);
-        if (!isOpenWorkflow(record.status)) return {};
+        if (!isOpenWorkflow(record.status)) {
+          if (!external) return {};
+          const history = await this.host.asyncStore.listHistory(key);
+          const delivered = history.some(data => {
+            if (historyEventType(data) !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED) return false;
+            const attrs = eventAttributes(data, 'workflowExecutionCancelRequestedEventAttributes');
+            return attrs?.externalWorkflowExecution?.workflowId === external.externalWorkflowExecution?.workflowId &&
+              attrs?.externalWorkflowExecution?.runId === external.externalWorkflowExecution?.runId &&
+              Number(attrs?.externalInitiatedEventId ?? 0) === Number(external.externalInitiatedEventId ?? 0);
+          });
+          if (delivered) return {};
+          throw new RpcError(status.FAILED_PRECONDITION, 'workflow execution already completed');
+        }
         // As in Temporal, cancellation is requested once per run; later requests are no-ops.
-        if (historyState.hasCancelRequested) return {};
+        if (historyState.hasCancelRequested || (await this.host.asyncStore.listBufferedWorkflowEvents(key)).some(data =>
+          historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)) {
+          if (requestId) await this.host.asyncStore.recordActivityExecutionRequest(key, 'workflow-cancel', requestId);
+          return {};
+        }
         const event = historyEvent(record.nextEventId,
           EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
           'workflowExecutionCancelRequestedEventAttributes', {
@@ -201,7 +256,7 @@ export class WorkflowControl {
           events,
           tasks,
           undefined,
-          requestId ? { requestType: 'workflow-cancel', requestId } : undefined,
+          { requestType: 'workflow-cancel-once', requestId: 'requested' },
         );
         if (result === 'retry') continue;
         return {};
@@ -225,8 +280,10 @@ export class WorkflowControl {
           const record = runId
             ? await this.host.asyncStore.getWorkflow({ namespaceId: namespace.id, workflowId, runId })
             : await this.host.asyncStore.getCurrentWorkflow(namespace.id, workflowId);
-          if (record && (await this.host.workflowControlHistoryState(this.host.key(record), requestId)).hasPauseRequestId) {
-            return {};
+          if (record) {
+            const key = this.host.key(record);
+            if ((await this.host.workflowControlHistoryState(key, requestId)).hasPauseRequestId ||
+              await this.hasPauseRequest(key, requestId, false)) return {};
           }
         } catch (error) {
           if (!(error instanceof RpcError) ||
@@ -248,7 +305,7 @@ export class WorkflowControl {
         const record = await this.host.asyncStore.getWorkflow(key);
         if (!record) throw new RpcError(status.NOT_FOUND, `Workflow execution ${workflowId} was not found`);
         const historyState = await this.host.workflowControlHistoryState(key, requestId);
-        if (historyState.hasPauseRequestId) return {};
+        if (historyState.hasPauseRequestId || await this.hasPauseRequest(key, requestId, false)) return {};
         if (record.status === 'paused') {
           throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution is already paused');
         }
@@ -259,7 +316,8 @@ export class WorkflowControl {
             reason: request.reason ?? '',
             requestId,
           });
-        const result = await this.host.asyncStore.appendSignalHistory(key, record.nextEventId, [event], [], 'paused');
+        const result = await this.host.asyncStore.appendSignalHistory(key, record.nextEventId, [event], [], 'paused',
+          requestId ? { requestType: 'workflow-pause', requestId } : undefined);
         if (result === 'retry') continue;
         return {};
       }
@@ -282,7 +340,7 @@ export class WorkflowControl {
         const record = await this.host.asyncStore.getWorkflow(key);
         if (!record) throw new RpcError(status.NOT_FOUND, `Workflow execution ${workflowId} was not found`);
         const historyState = await this.host.workflowControlHistoryState(key, requestId);
-        if (historyState.hasUnpauseRequestId) return {};
+        if (historyState.hasUnpauseRequestId || await this.hasPauseRequest(key, requestId, true)) return {};
         if (record.status !== 'paused') {
           const message = record.status === 'running'
             ? 'Workflow execution is not paused' : 'Workflow execution is closed';
@@ -314,7 +372,8 @@ export class WorkflowControl {
           }
         }
         const result = await this.host.asyncStore.appendSignalHistory(
-          key, record.nextEventId, events, tasks, 'running', undefined, undefined,
+          key, record.nextEventId, events, tasks, 'running',
+          requestId ? { requestType: 'workflow-unpause', requestId } : undefined, undefined,
           replaceWorkflowStartDelayTask ? { replaceWorkflowStartDelayTask: true } : undefined,
         );
         if (result === 'retry') continue;
@@ -1024,14 +1083,23 @@ export class WorkflowControl {
       ...this.host.parentCloseTasks(record, history),
     ];
     await this.host.asyncStore.appendHistory(this.host.key(record), events, tasks, 'terminated');
-    const pendingQueries = await this.host.asyncStore.listPendingWorkflowQueries(this.host.key(record));
+    const key = this.host.key(record);
+    const pendingQueries = await this.host.asyncStore.listPendingWorkflowQueries(key);
+    const completedTask = pendingQueries.length
+      ? await this.host.asyncStore.getPreviousWorkflowTaskStartedEventId(key, record.nextEventId) : 0;
     for (const query of pendingQueries) {
+      if (completedTask) {
+        await this.host.asyncStore.enqueueWorkflowQuery(
+          key, record.taskQueue, query.queryId, query.queryData, query.expiresAt, true, undefined, true,
+        );
+        continue;
+      }
       await this.host.asyncStore.expireWorkflowQuery(query.queryId);
       const waiter = this.host.queryWaiters.get(query.queryId);
       if (!waiter) continue;
       waiter.timeout.clear();
       this.host.queryWaiters.delete(query.queryId);
-      waiter.resolve({ queryRejected: { status: workflowStatus('terminated') } });
+      waiter.reject(new RpcError(status.FAILED_PRECONDITION, 'Workflow execution closed before WorkflowTaskStarted event'));
     }
     this.host.workflowTaskCompletionPagination.clearWorkflow(record.namespaceId, record.workflowId, record.runId);
     return {};

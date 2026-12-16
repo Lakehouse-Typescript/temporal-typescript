@@ -5,12 +5,44 @@ import { CassandraHistoryTaskLeaseStore } from '../src/persistence/cassandra-his
 import { CassandraHistoryTaskStore, type CassandraHistoryTaskInput } from '../src/persistence/cassandra-history-tasks.js';
 import { encodeCassandraWorkflowStartTask } from '../src/persistence/cassandra-history-task-codec.js';
 import { createFakeHistoryRuntime } from './support/cassandra-fake.js';
+import { markerEvent, workflowStart } from './support/history-contract-fixtures.js';
 
 function transferTask(taskId: bigint, key: { namespaceId: string; workflowId: string; runId: string }): CassandraHistoryTaskInput {
   return encodeCassandraWorkflowStartTask(
     { ...key, kind: 'workflow', taskQueue: 'q', scheduledEventId: 2 }, taskId, 0n, 0,
   );
 }
+
+test('a child-close task can append to its parent and completes the child-owned lease', async () => {
+  const { fake, runtime } = await createFakeHistoryRuntime();
+  try {
+    const namespace = await runtime.ensureNamespace({
+      id: randomUUID(), name: `child-close-${randomUUID()}`, description: '', ownerEmail: '',
+      retentionSeconds: 86_400, createdAt: Date.now(),
+    });
+    const parent = { namespaceId: namespace.id, workflowId: 'parent', runId: randomUUID() };
+    const child = { namespaceId: namespace.id, workflowId: 'child', runId: randomUUID() };
+    assert.equal(await runtime.startWorkflow(workflowStart(parent, { scheduleWorkflowTask: true })), true);
+    assert.equal(await runtime.startWorkflow(workflowStart(child, { scheduleWorkflowTask: true })), true);
+    const rangeId = (await runtime.shardCoordinator.ownedShardRangeId(1))!;
+    const tasks = new CassandraHistoryTaskStore(fake.connection);
+    await tasks.addTasks(1, rangeId, [encodeCassandraWorkflowStartTask({
+      ...child, kind: 'child-close', taskQueue: '', scheduledEventId: 1,
+    }, 5n, 0n, Date.now())]);
+
+    let completed = false;
+    const result = await runtime.processInternalTransferTasks(Date.now(), async task => {
+      assert.equal(task.kind, 'child-close');
+      completed = await runtime.completeTaskAndAppendHistory(task.taskToken, parent, [markerEvent(3)], { taskKey: child });
+    }, 10);
+    assert.equal(result.failures, 0);
+    assert.equal(completed, true);
+    assert.equal((await runtime.listHistory(parent)).length, 3);
+    assert.deepEqual(await runtime.listHistoryTasks({ shardId: 1, taskKinds: ['child-close'], useFireTime: false, limit: 10 }), []);
+  } finally {
+    await runtime.close();
+  }
+});
 
 test('Cassandra History task lease reads keep blob payloads as Buffers', async () => {
   const { fake, runtime } = await createFakeHistoryRuntime();

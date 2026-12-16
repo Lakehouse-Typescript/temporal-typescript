@@ -27,7 +27,7 @@ import {
   timestamp,
 } from '../events.js';
 import { type ApiRequest, RpcError, validateIdentifierLength } from '../../transport/grpc.js';
-import { normalizeScheduleSpec } from '../schedule-engine.js';
+import { validateWorkflowCronSchedule, workflowCronBackoff } from '../cron-workflow.js';
 import { validateWorkflowRequestLinks, type WorkflowRequestLinkFields } from '../workflow-links.js';
 import {
   durationSeconds,
@@ -61,6 +61,9 @@ import {
   workflowRunTimeoutDeadline,
   workflowTaskTimeoutForRun,
   workflowStatus,
+  validateWorkflowPayloadSize,
+  workflowMemoMessageSize,
+  workflowMemoSizeExceedsLimit,
   zeroProtoDuration,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
@@ -70,7 +73,7 @@ export type WorkflowStartsHost = Pick<WorkflowServiceHost,
   | 'asyncStore' | 'buildWorkflowTaskStartedEventAsync' | 'businessIdReuseLimiter' | 'callbacks'
   | 'canWorkerLeaseTaskAsync' | 'checkWorkflowUpdateAdmissionLimits' | 'childCloseTasks'
   | 'enableTestServiceTimeSkipping' | 'getNamespaceAsync' | 'inheritedSessionWorkerLossTimeout' | 'key'
-  | 'mapSearchAttributePayloads' | 'parentCloseTasks' | 'reactivateWorkerDeploymentVersionAsync' | 'schedules'
+  | 'mapSearchAttributePayloads' | 'parentCloseTasks' | 'reactivateWorkerDeploymentVersionAsync'
   | 'searchAttributeProjectionLimitsForNamespaceId' | 'signalWorkflowExecution' | 'timeSkipping'
   | 'updateWaitStage' | 'updateWorkflowExecution' | 'validateSearchAttributePayloads'
   | 'validateWorkerDeploymentVersionOverrideAsync' | 'workflowCloseActivityWorkerCommandTasks'
@@ -91,10 +94,29 @@ export interface WorkflowStartResponse {
 
 type UpdateWorkflowExecutionRequest = ApiRequest<Temporal.api.workflowservice.v1.IUpdateWorkflowExecutionRequest>;
 
+function normalizeStartDuration(value: unknown, field: string): ReturnType<typeof normalizeProtoDuration> {
+  try {
+    return normalizeProtoDuration(value, field);
+  } catch (error) {
+    if (error instanceof RpcError && error.code === status.INVALID_ARGUMENT) {
+      const cause = error.message === `${field} cannot be negative` ? 'negative duration'
+        : error.message === `${field} seconds and nanos must have matching signs`
+          ? 'duration has seconds and nanos with different signs' : undefined;
+      if (cause) throw new RpcError(status.INVALID_ARGUMENT,
+        `An invalid ${field[0]!.toUpperCase()}${field.slice(1)}Seconds is set on request. cause: ${cause}`);
+    }
+    throw error;
+  }
+}
+
 export class WorkflowStarts {
   constructor(private readonly host: WorkflowStartsHost) {}
 
-  async executeMultiOperation(request: ApiRequest<Temporal.api.workflowservice.v1.IExecuteMultiOperationRequest>): Promise<unknown> {
+  async executeMultiOperation(
+    request: ApiRequest<Temporal.api.workflowservice.v1.IExecuteMultiOperationRequest>,
+    isCancelled: () => boolean = () => false,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     const namespace = required(request.namespace, 'namespace');
     const namespaceRecord = await this.host.getNamespaceAsync(namespace);
     const operations = request.operations;
@@ -172,7 +194,7 @@ export class WorkflowStarts {
         request: updateBody,
         waitPolicy: updateRequest.waitPolicy,
         identity: startRequest.identity ?? '',
-      });
+      }, isCancelled, signal);
     } catch (error) {
       if (error instanceof RpcError) throw this.multiOperationExecutionError(error, 1);
       throw error;
@@ -238,6 +260,14 @@ export class WorkflowStarts {
     initialUpdateRequest?: UpdateWorkflowExecutionRequest,
   ): Promise<WorkflowStartResponse> {
     const namespace = await this.host.getNamespaceAsync(request.namespace);
+    const executionLimits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespace.name);
+    validateWorkflowPayloadSize(request.input, executionLimits.blobSizeLimitWarnBytes,
+      executionLimits.blobSizeLimitErrorBytes);
+    if (workflowMemoSizeExceedsLimit(workflowMemoMessageSize(request.memo),
+      executionLimits.memoSizeLimitWarnBytes, executionLimits.memoSizeLimitErrorBytes)) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'Memo size exceeds limit.');
+    }
     const conflictPolicies = temporal.api.enums.v1.WorkflowIdConflictPolicy;
     const reusePolicies = temporal.api.enums.v1.WorkflowIdReusePolicy;
     const conflictPolicy = validatePolicyValue(
@@ -281,24 +311,30 @@ export class WorkflowStarts {
     const timeSkippingConfig = this.host.enableTestServiceTimeSkipping
       ? { ...(validatedTimeSkippingConfig ?? {}), enabled: validatedTimeSkippingConfig?.enabled ?? true }
       : validatedTimeSkippingConfig;
-    if (request.cronSchedule) normalizeScheduleSpec({ cronString: [String(request.cronSchedule)] });
+    const publicStart = !parent && !initialSignal && !initialUpdateRequest;
+    if (publicStart && !request.workflowType?.name) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'WorkflowType is not set on request.');
+    }
+    if (publicStart && !request.taskQueue?.name) throw new RpcError(status.INVALID_ARGUMENT, 'missing task queue name');
+    const normalizeDuration = publicStart ? normalizeStartDuration : normalizeProtoDuration;
     const workflowExecutionTimeout = parent
       ? request.workflowExecutionTimeout
-      : normalizeProtoDuration(request.workflowExecutionTimeout, 'workflowExecutionTimeout');
+      : normalizeDuration(request.workflowExecutionTimeout, 'workflowExecutionTimeout');
     const workflowRunTimeoutInput = parent
       ? request.workflowRunTimeout
-      : normalizeProtoDuration(request.workflowRunTimeout, 'workflowRunTimeout');
+      : normalizeDuration(request.workflowRunTimeout, 'workflowRunTimeout');
     const workflowTaskTimeoutInput = parent
       ? request.workflowTaskTimeout
-      : normalizeProtoDuration(request.workflowTaskTimeout, 'workflowTaskTimeout');
+      : normalizeDuration(request.workflowTaskTimeout, 'workflowTaskTimeout');
     const workflowStartDelay = parent
       ? request.workflowStartDelay
-      : normalizeProtoDuration(request.workflowStartDelay, 'workflowStartDelay');
+      : normalizeDuration(request.workflowStartDelay, 'workflowStartDelay');
     if (!parent) {
       if (request.cronSchedule && request.workflowStartDelay != null) {
-        throw new RpcError(status.INVALID_ARGUMENT, 'cronSchedule and workflowStartDelay cannot both be set');
+        throw new RpcError(status.INVALID_ARGUMENT, 'CronSchedule and WorkflowStartDelay may not be used together.');
       }
     }
+    if (request.cronSchedule) validateWorkflowCronSchedule(String(request.cronSchedule));
     const timeSkippingStatePropagation = request.timeSkippingStatePropagation;
     if (timeSkippingStatePropagation != null &&
       (typeof timeSkippingStatePropagation !== 'object' || Array.isArray(timeSkippingStatePropagation))) {
@@ -338,9 +374,11 @@ export class WorkflowStarts {
     const workflowRunTimeout = effectiveWorkflowRunTimeout(workflowRunTimeoutInput, workflowExecutionTimeout);
     // A Signal-With-Start that creates a run records its signal with the requested start delay;
     // Update-With-Start rejects a start delay.
+    const cronBackoff = request.cronSchedule
+      ? workflowCronBackoff(String(request.cronSchedule), startedAt, startedAt) ?? 0 : 0;
     const startDelayMs = initialUpdateRequest
       ? 0
-      : Math.max(0, durationMilliseconds(workflowStartDelay));
+      : Math.max(cronBackoff, durationMilliseconds(workflowStartDelay));
     // As in Temporal (overrideWorkflowTaskTimeout): default 10s, capped at 120s and at the run timeout.
     const workflowTaskTimeout = workflowTaskTimeoutForRun(workflowTaskTimeoutInput, workflowRunTimeout);
     const key = { namespaceId: namespace.id, workflowId, runId };
@@ -371,7 +409,9 @@ export class WorkflowStarts {
       retryPolicy,
       priority: request.priority,
       cronSchedule: request.cronSchedule ?? '',
-      firstWorkflowTaskBackoff: startDelayMs > 0 ? workflowStartDelay : durationSeconds(0),
+      ...(request.cronSchedule ? { initiator: ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE } : {}),
+      firstWorkflowTaskBackoff: startDelayMs > 0
+        ? (cronBackoff > 0 ? durationSeconds(startDelayMs) : workflowStartDelay) : durationSeconds(0),
       memo: request.memo,
       searchAttributes: request.searchAttributes,
       header: request.header,
@@ -460,6 +500,7 @@ export class WorkflowStarts {
         key,
         updateId: initialUpdateId,
         request: initialUpdateBody,
+        requestPayloadInRegistry: true,
         admittedAt: initialUpdateAdmittedAt,
         stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
         waiters: 1,
@@ -484,7 +525,7 @@ export class WorkflowStarts {
               try {
                 await this.host.signalWorkflowExecution({
                   namespace: namespace.name,
-                  execution: { workflowId, runId: current.runId },
+                  workflowExecution: { workflowId, runId: current.runId },
                   signalName: initialSignal.name,
                   input: initialSignal.input,
                   header: initialSignal.header,
@@ -510,6 +551,7 @@ export class WorkflowStarts {
 
           const currentKey = this.host.key(current);
           const currentHistory = await this.host.asyncStore.listHistory(currentKey);
+          this.validateInitialSignal(namespace.name, initialSignal);
           const terminated = historyEvent(
             current.nextEventId,
             EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
@@ -575,6 +617,7 @@ export class WorkflowStarts {
           namespace.id, namespace.name, workflowId, 'workflow',
         );
 
+        this.validateInitialSignal(namespace.name, initialSignal);
         preRegisterInitialUpdate();
         try {
           created = await this.host.asyncStore.startWorkflow(startInput);
@@ -710,6 +753,13 @@ export class WorkflowStarts {
     };
   }
 
+  private validateInitialSignal(namespaceName: string, initialSignal: { input: unknown } | undefined): void {
+    if (!initialSignal) return;
+    const limits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespaceName);
+    validateWorkflowPayloadSize(initialSignal.input, limits.blobSizeLimitWarnBytes, limits.blobSizeLimitErrorBytes);
+  }
+
   private async workflowStartResponse(
     record: WorkflowRecord,
     started: boolean,
@@ -828,17 +878,13 @@ export class WorkflowStarts {
   ): Promise<WorkflowStart | undefined> {
     const firstEvent = history.find(data => historyEventId(data) === 1);
     const started = firstEvent ? eventAttributes(firstEvent, 'workflowExecutionStartedEventAttributes') : undefined;
-    const cronSchedule = String(started?.cronSchedule ?? '').trim();
+    const cronSchedule = String(started?.cronSchedule ?? '');
     if (!cronSchedule) return undefined;
-    const latestEventTime = history.length > 0
-      ? timestampMilliseconds(decodeHistoryEvent(history[history.length - 1]!).eventTime)
-      : record.startTime;
-    const after = Math.max(Date.now(), record.startTime, latestEventTime);
-    const schedule = normalizeScheduleSpec({ cronString: [cronSchedule] });
-    const scheduledAt = this.host.schedules.nextScheduleTime(schedule, after);
-    if (scheduledAt === undefined) return undefined;
     const timeSkipping = workflowTimeSkippingStartState(record, history, true);
-    const workflowStartTime = Math.max(scheduledAt, timeSkipping.startedAt);
+    const workflowStartTime = timeSkipping.startedAt;
+    const executionTime = record.executionTime ?? record.startTime + durationMilliseconds(started?.firstWorkflowTaskBackoff);
+    const delay = workflowCronBackoff(cronSchedule, executionTime, workflowStartTime);
+    if (delay === undefined) return undefined;
     const executionTimeout = started?.workflowExecutionTimeout;
     const workflowRunTimeout = effectiveWorkflowRunTimeout(started?.workflowRunTimeout, executionTimeout);
     let expiration = started?.workflowExecutionExpirationTime
@@ -851,7 +897,6 @@ export class WorkflowStarts {
         : await this.host.asyncStore.getWorkflow({ ...this.host.key(record), runId: firstRunId });
       expiration = (firstRun?.startTime ?? record.startTime) + durationMilliseconds(executionTimeout);
     }
-    if (expiration > 0 && workflowStartTime >= expiration) return undefined;
 
     let priority = started?.priority;
     for (const data of history) {
@@ -890,7 +935,7 @@ export class WorkflowStarts {
         ...(previousAutoResetPoints.length ? { prevAutoResetPoints: { points: previousAutoResetPoints } } : {}),
         initiator: ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE,
         continuedFailure: outcome.failure,
-        lastCompletionResult: outcome.lastCompletionResult,
+        lastCompletionResult: 'lastCompletionResult' in outcome ? outcome.lastCompletionResult : started?.lastCompletionResult,
         originalExecutionRunId: runId,
         firstExecutionRunId: started?.firstExecutionRunId ?? record.runId,
         ...(started?.parentWorkflowExecution ? {
@@ -905,7 +950,7 @@ export class WorkflowStarts {
         attempt: 1,
         ...(expiration > 0 ? { workflowExecutionExpirationTime: timestamp(expiration) } : {}),
         cronSchedule,
-        firstWorkflowTaskBackoff: durationSeconds(0),
+        firstWorkflowTaskBackoff: durationSeconds(delay),
         memo: workflowMemoFromHistory(history),
         searchAttributes: workflowSearchAttributesFromHistory(
           history, undefined, maximumSearchAttributeValueSizeBytes, maximumAutoResetPoints,
@@ -927,13 +972,15 @@ export class WorkflowStarts {
       stickyTaskQueue: '',
       stickyScheduleToStartTimeoutMs: 0,
       status: 'running',
-      nextEventId: 3,
+      nextEventId: delay > 0 ? 2 : 3,
       startTime: workflowStartTime,
       closeTime: null,
     };
-    const scheduledEvent = await this.host.workflowTaskScheduledEvent(2, nextRecord, 1, workflowTaskTimeout, workflowStartTime);
+    const scheduledEvent = delay > 0
+      ? undefined : await this.host.workflowTaskScheduledEvent(2, nextRecord, 1, workflowTaskTimeout, workflowStartTime);
     const additionalTasks: NewTask[] = [];
-    const runTimeoutDeadline = workflowRunTimeoutDeadline(workflowStartTime, workflowRunTimeout, 0, expiration);
+    if (delay > 0) additionalTasks.push(workflowStartDelayTask(key, workflowStartTime + delay));
+    const runTimeoutDeadline = workflowRunTimeoutDeadline(workflowStartTime, workflowRunTimeout, delay, expiration);
     if (runTimeoutDeadline !== undefined) additionalTasks.push({
       ...key,
       kind: 'timeout',
@@ -956,11 +1003,11 @@ export class WorkflowStarts {
       workflowType,
       taskQueue,
       startedAt: workflowStartTime,
-      events: [startEvent, scheduledEvent],
-      taskScheduledEventId: 2,
+      events: [startEvent, ...(scheduledEvent ? [scheduledEvent] : [])],
+      taskScheduledEventId: delay > 0 ? 1 : 2,
       versioningRevisionNumber,
       additionalTasks,
-      startTaskAvailableAt: workflowStartTime,
+      ...(delay > 0 ? { scheduleWorkflowTask: false } : {}),
     };
   }
 
@@ -1027,6 +1074,8 @@ export class WorkflowStarts {
     const workflowRunTimeout = effectiveWorkflowRunTimeout(started?.workflowRunTimeout, started?.workflowExecutionTimeout);
     const workflowTaskTimeout = workflowTaskTimeoutForRun(started?.workflowTaskTimeout, workflowRunTimeout);
     const executionKey = { namespaceId: record.namespaceId, workflowId: record.workflowId, runId };
+    const completionCallbacks = (await this.host.asyncStore.listCallbackDeliveries(this.host.key(record), 'workflow-closed'))
+      .map(delivery => delivery.callback);
     const versioningInheritance = this.host.workflowVersioningInheritance(record, history, taskQueue, 'retry');
     const { versioningRevisionNumber, ...versioningEventAttributes } = versioningInheritance;
     const startEvent = historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 'workflowExecutionStartedEventAttributes', {
@@ -1055,6 +1104,7 @@ export class WorkflowStarts {
       ...(expiration > 0 ? { workflowExecutionExpirationTime: timestamp(expiration) } : {}),
       cronSchedule: started?.cronSchedule ?? '',
       firstWorkflowTaskBackoff: durationSeconds(delay),
+      completionCallbacks,
       memo: workflowMemoFromHistory(history),
       searchAttributes: workflowSearchAttributesFromHistory(
         history, undefined, maximumSearchAttributeValueSizeBytes, maximumAutoResetPoints,

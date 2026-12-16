@@ -62,6 +62,7 @@ import {
   internalNexusHttpWorkflowPrefix,
   internalNexusHttpWorkflowType,
   nexusCancelRequested,
+  nexusCanceledFailure,
   nexusCircuitDestination,
   nexusCompletionToken,
   type NexusFailure,
@@ -81,6 +82,7 @@ import {
   nexusExternalAllowedAddressesFromEnvironment,
   nexusExternalExactHosts,
   nexusExternalFailureFromJson,
+  nexusProtoFailureToJson,
   nexusExternalHandlerFailure,
   nexusExternalRequestTimeout,
   nexusHttpDuration,
@@ -168,8 +170,9 @@ export type NexusStore = Pick<NativeAsyncEventStore,
 export interface NexusServiceDependencies {
   /** History store; the workflow service passes its observed store so append side effects still fire. */
   readonly store: NexusStore;
-  /** Dynamic configuration: retry backoff for NexusHandler completion-callback tasks. */
-  readonly config: Pick<WorkflowTaskCompletionPaginationConfigProvider, 'callbackRetryDelayMs'>;
+  /** Dynamic configuration for Nexus payload limits and completion-callback retry backoff. */
+  readonly config: Pick<WorkflowTaskCompletionPaginationConfigProvider,
+    'callbackRetryDelayMs' | 'workflowExecutionLimitsForNamespace'>;
   /** Matching client for direct (task-queue addressed) Nexus dispatch; undefined in single-process mode. */
   readonly matchingClient: Pick<MatchingPollClient,
     'dispatchNexusTask' | 'respondNexusTaskDispatch' | 'respondWorkerCommand'> | undefined;
@@ -258,6 +261,14 @@ export class NexusService {
 
   constructor(private readonly deps: NexusServiceDependencies) {
     this.nexusExternalAllowedAddresses = deps.nexusExternalAllowedAddresses ?? nexusExternalAllowedAddressesFromEnvironment();
+  }
+
+  private payloadExceedsBlobSizeLimit(
+    namespaceName: string,
+    payload: temporalProtoTypes.api.common.v1.IPayload,
+  ): boolean {
+    const { blobSizeLimitErrorBytes } = this.deps.config.workflowExecutionLimitsForNamespace(namespaceName);
+    return temporal.api.common.v1.Payload.encode(payload).finish().byteLength > blobSizeLimitErrorBytes;
   }
 
   /**
@@ -641,9 +652,11 @@ export class NexusService {
         return;
       }
       if (operationState === 'failed' || operationState === 'canceled') {
-        const failure = nexusOperationFailure(currentScheduled, task.scheduledEventId, {
+        const cause = {
           message: `Nexus operation reported state ${operationState}`,
-        });
+        };
+        const failure = nexusOperationFailure(currentScheduled, task.scheduledEventId,
+          operationState === 'canceled' ? nexusCanceledFailure(cause) : cause);
         const canceled = operationState === 'canceled';
         const event = historyEvent(currentRecord.nextEventId,
           canceled ? EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED : EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
@@ -703,7 +716,8 @@ export class NexusService {
     }
     if (response.status === 424) {
       const operationFailure = responseJson();
-      const operationState = String(operationFailure?.details?.state ?? response.headers.get('Nexus-Operation-State') ?? '').toLowerCase();
+      const operationDetails = operationFailure?.details as { state?: unknown } | null | undefined;
+      const operationState = String(operationDetails?.state ?? response.headers.get('Nexus-Operation-State') ?? '').toLowerCase();
       if (!['failed', 'canceled'].includes(operationState)) {
         const handlerFailure = nexusExternalHandlerFailure(424, operationFailure, false,
           responseText || 'Nexus endpoint returned HTTP 424 without a failed or canceled operation state');
@@ -716,9 +730,9 @@ export class NexusService {
         await this.appendNexusTaskResult(task, currentRecord, history, event, true);
         return;
       }
-      const failure = nexusOperationFailure(currentScheduled, task.scheduledEventId,
-        nexusExternalFailureFromJson(operationFailure ?? { message: `Nexus operation ${operationState}` }));
       const canceled = operationState === 'canceled';
+      const cause = nexusExternalFailureFromJson(operationFailure ?? { message: `Nexus operation ${operationState}` });
+      const failure = nexusOperationFailure(currentScheduled, task.scheduledEventId, canceled ? nexusCanceledFailure(cause) : cause);
       const event = historyEvent(currentRecord.nextEventId,
         canceled ? EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED : EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
         canceled ? 'nexusOperationCanceledEventAttributes' : 'nexusOperationFailedEventAttributes', {
@@ -930,6 +944,10 @@ export class NexusService {
           return nexusHttpError(400, 'BAD_REQUEST', error instanceof Error ? error.message : 'Invalid callback URL');
         }
       }
+      const payload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '');
+      if (this.payloadExceedsBlobSizeLimit(namespace.name, payload)) {
+        return nexusHttpError(400, 'BAD_REQUEST', 'input exceeds size limit');
+      }
       request = {
         header: JSON.stringify(nexusHeaders),
         scheduledTime: timestamp(Date.now()),
@@ -939,7 +957,7 @@ export class NexusService {
           operation,
           requestId,
           ...(callbackUrl ? { callback: callbackUrl } : {}),
-          payload: nexusHttpPayload(body, requestHeaders['content-type'] ?? ''),
+          payload,
           ...(requestLinks.length ? { links: requestLinks } : {}),
           ...(Object.keys(callbackHeaders).length ? { callbackHeader: JSON.stringify(callbackHeaders) } : {}),
         },
@@ -1022,6 +1040,11 @@ export class NexusService {
       return this.cancelNexusHttpOperation(endpointId, service, operation, requestUrl, requestHeaders, signal);
     }
 
+    const inputPayload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '');
+    if (this.payloadExceedsBlobSizeLimit(workerNamespace.name, inputPayload)) {
+      return nexusHttpError(400, 'BAD_REQUEST', 'input exceeds size limit');
+    }
+
     const runId = randomUUID();
     const workflowId = `${internalNexusHttpWorkflowPrefix}${randomUUID()}`;
     const requestId = requestHeaders['nexus-request-id'] || randomUUID();
@@ -1059,7 +1082,7 @@ export class NexusService {
       endpointId,
       service,
       operation,
-      input: nexusHttpPayload(body, requestHeaders['content-type'] ?? ''),
+      input: inputPayload,
       scheduleToStartTimeout,
       ...(scheduleToCloseTimeout ? { scheduleToCloseTimeout } : {}),
       nexusHeader,
@@ -1870,7 +1893,7 @@ export class NexusService {
           service: String(scheduled.service ?? ''),
           operation: String(scheduled.operation ?? ''),
           requestId: String(scheduled.requestId ?? ''),
-          callback: nexusCallbackUrl(callerNamespace.name),
+          callback: 'temporal://system',
           callbackHeader: {
             'Temporal-Callback-Token': nexusCompletionToken(task.taskToken, String(scheduled.requestId ?? '')),
           },
@@ -1916,6 +1939,10 @@ export class NexusService {
     if (!saved) throw new RpcError(status.NOT_FOUND, 'NexusHandler callback task was completed by another request');
   }
 
+  private assertNexusWorkerNamespace(request: NamespacedRequest, task: LeasedTask): Promise<void> {
+    return this.deps.assertRequestTaskNamespace(request, { namespaceId: task.taskQueueNamespaceId ?? task.namespaceId });
+  }
+
   async respondNexusTaskCompleted(request: ApiRequest<Temporal.api.workflowservice.v1.IRespondNexusTaskCompletedRequest>): Promise<unknown> {
     const nexusDispatch = parseNexusDispatchTaskToken(request.taskToken ?? new Uint8Array());
     if (nexusDispatch) {
@@ -1951,12 +1978,12 @@ export class NexusService {
     const task = await this.deps.store.getTaskByToken(token);
     if (!task) {
       const completed = await this.deps.store.getNexusTaskByToken(token);
-      if (completed) await this.deps.assertRequestTaskNamespace(request, completed);
+      if (completed) await this.assertNexusWorkerNamespace(request, completed);
       if (completed?.kind === 'nexus-handler-callback') return {};
       if (completed && nexusOperationClosed(await this.deps.store.listHistory(completed), completed.scheduledEventId)) return {};
       throw new RpcError(status.NOT_FOUND, 'Nexus task token is unknown or expired');
     }
-    await this.deps.assertRequestTaskNamespace(request, task);
+    await this.assertNexusWorkerNamespace(request, task);
     if (task.kind === 'nexus-handler-callback') {
       const start = request.response?.startOperation;
       if (start?.syncSuccess) {
@@ -2067,16 +2094,23 @@ export class NexusService {
       // The deprecated operationError carries a Nexus Failure, whose message, stack trace and cause are the Temporal
       // Failure fields of the same name. An operationError without one has none of a Failure's fields, so it is
       // recorded as an empty cause.
-      const suppliedFailure: NexusFailure = operationFailure ?? operationError?.failure ?? {};
+      let suppliedFailure: NexusFailure = operationFailure ?? {};
+      if (!operationFailure && operationError?.failure) {
+        try {
+          suppliedFailure = nexusExternalFailureFromJson(nexusProtoFailureToJson(operationError.failure));
+        } catch {
+          throw new RpcError(status.INVALID_ARGUMENT, 'Nexus operation failure is invalid');
+        }
+      }
       const retryable = Boolean(suppliedFailure.nexusHandlerFailureInfo) && nexusHandlerFailureIsRetryable(suppliedFailure);
       this.recordNexusTaskCircuitResult(task, retryable);
       if (retryable) {
         await this.retryNexusTask(task);
         return {};
       }
-      const failure = nexusOperationFailure(scheduled, task.scheduledEventId, suppliedFailure);
       const canceled = String(operationError?.operationState ?? '').toLowerCase() === 'canceled' ||
         Boolean(operationFailure?.canceledFailureInfo);
+      const failure = nexusOperationFailure(scheduled, task.scheduledEventId, canceled ? nexusCanceledFailure(suppliedFailure) : suppliedFailure);
       const event = historyEvent(record.nextEventId,
         canceled ? EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED : EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
         canceled ? 'nexusOperationCanceledEventAttributes' : 'nexusOperationFailedEventAttributes', {
@@ -2171,12 +2205,12 @@ export class NexusService {
     const task = await this.deps.store.getTaskByToken(token);
     if (!task) {
       const completed = await this.deps.store.getNexusTaskByToken(token);
-      if (completed) await this.deps.assertRequestTaskNamespace(request, completed);
+      if (completed) await this.assertNexusWorkerNamespace(request, completed);
       if (completed?.kind === 'nexus-handler-callback') return {};
       if (completed && nexusOperationClosed(await this.deps.store.listHistory(completed), completed.scheduledEventId)) return {};
       throw new RpcError(status.NOT_FOUND, 'Nexus task token is unknown or expired');
     }
-    await this.deps.assertRequestTaskNamespace(request, task);
+    await this.assertNexusWorkerNamespace(request, task);
     if (task.kind === 'nexus-handler-callback') {
       const failure: NexusFailure = request.failure ?? { message: 'NexusHandler callback operation failed' };
       await this.finishNexusHandlerCallbackTask(task, {
@@ -2258,6 +2292,7 @@ export class NexusService {
     contentType: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
+    internalCallback = false,
   ): Promise<void> {
     throwIfNexusRequestAborted(signal);
     if (!callbackToken) throw new RpcError(status.UNAUTHENTICATED, 'Temporal-Callback-Token is required');
@@ -2267,7 +2302,13 @@ export class NexusService {
     if (!task) throw new RpcError(status.NOT_FOUND, 'Nexus callback token was not found');
     const namespace = await this.deps.store.getNamespaceById(task.namespaceId);
     throwIfNexusRequestAborted(signal);
-    if (!namespace || namespace.name !== namespaceName) throw new RpcError(status.NOT_FOUND, 'Nexus callback token was not found');
+    if (!namespace) throw new RpcError(status.NOT_FOUND, 'Nexus callback token was not found');
+    if (namespace.name !== namespaceName) {
+      // A worker may run the backing workflow in a different namespace from its caller.
+      const target = internalCallback && task.taskQueueNamespaceId
+        ? await this.deps.store.getNamespaceById(task.taskQueueNamespaceId) : undefined;
+      if (!target || target.name !== namespaceName) throw new RpcError(status.NOT_FOUND, 'Nexus callback token was not found');
+    }
     const record = await this.deps.store.getWorkflow(task);
     throwIfNexusRequestAborted(signal);
     if (!record) throw new RpcError(status.NOT_FOUND, 'Workflow execution no longer exists');
@@ -2294,6 +2335,12 @@ export class NexusService {
     const state = (header('Nexus-Operation-State') || operationState).toLowerCase();
     if (!['succeeded', 'failed', 'canceled'].includes(state)) {
       throw new RpcError(status.INVALID_ARGUMENT, 'Nexus-Operation-State must be succeeded, failed, or canceled');
+    }
+    if (state === 'succeeded' && body.length) {
+      const result = nexusHttpPayload(body, contentType || 'application/octet-stream');
+      if (this.payloadExceedsBlobSizeLimit(namespace.name, result)) {
+        throw new RpcError(status.INVALID_ARGUMENT, 'result exceeds size limit');
+      }
     }
     const closeTimeHeader = header('Nexus-Operation-Close-Time');
     const parsedCloseTime = closeTimeHeader ? parseDateTimeString(closeTimeHeader) : Date.now();
@@ -2347,7 +2394,9 @@ export class NexusService {
       } catch {
         throw new RpcError(status.INVALID_ARGUMENT, 'Nexus failure callback body must be valid JSON');
       }
-      const wrappedFailure = nexusOperationFailure(scheduled, task.scheduledEventId, failure, effectiveStarted);
+      const wrappedFailure = nexusOperationFailure(
+        scheduled, task.scheduledEventId, state === 'canceled' ? nexusCanceledFailure(failure) : failure, effectiveStarted,
+      );
       const eventType = state === 'canceled'
         ? EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED
         : EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED;

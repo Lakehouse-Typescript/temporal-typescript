@@ -16,7 +16,8 @@ import {
   crashOnce,
   openStoreContractTarget,
   storeContractBackends,
-  storeContractTestOptions,
+  storeContractSuiteOptions,
+  storeContractTest,
   type StoreContractTarget,
 } from './support/worker-store-backends.js';
 
@@ -83,7 +84,8 @@ function decodedItems(items: readonly WorkerVersioningProjectionOutboxRecord[]):
 }
 
 for (const backend of storeContractBackends) {
-  describe(`worker versioning store contract on ${backend}`, storeContractTestOptions(backend), () => {
+  describe(`worker versioning store contract on ${backend}`, storeContractSuiteOptions(backend), () => {
+    const test = storeContractTest(backend);
     test('Build ID compatibility sets round-trip and a mutation starts from the stored sets', async t => {
       const target = await openStoreContractTarget(t, backend);
       const store = versioningStore(target);

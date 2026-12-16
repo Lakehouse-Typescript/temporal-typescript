@@ -382,7 +382,7 @@ export class WorkflowTaskRefresh {
                 triggerEventId: historyEventId(started),
                 triggerAttempt: attempt,
                 timeoutType: 'workflow-task',
-                availableAt: timestampMilliseconds(decodeHistoryEvent(started).eventTime) + timeoutMs,
+                availableAt: Math.ceil(timestampMilliseconds(decodeHistoryEvent(started).eventTime) + timeoutMs),
                 attempt: Math.max(0, attempt - 1),
               });
             }

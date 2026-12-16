@@ -128,7 +128,16 @@ function nexusService(store: NexusStore, overrides: Partial<NexusServiceDependen
   const circuit = fakeCircuitBreaker();
   const service = new NexusService({
     store,
-    config: { callbackRetryDelayMs: () => 1_000 },
+    config: {
+      callbackRetryDelayMs: () => 1_000,
+      workflowExecutionLimitsForNamespace: () => ({
+        maximumSignalsPerExecution: 10_000,
+        blobSizeLimitWarnBytes: 512 * 1024,
+        blobSizeLimitErrorBytes: 2 * 1024 * 1024,
+        memoSizeLimitWarnBytes: 2 * 1024,
+        memoSizeLimitErrorBytes: 2 * 1024 * 1024,
+      }),
+    },
     matchingClient: undefined,
     nexusCircuitBreaker: circuit.breaker,
     nexusRetryPolicyProvider: { get: () => ({ initialIntervalMs: 1_000, maximumIntervalMs: 10_000 }) },
@@ -304,6 +313,63 @@ test('an async completion callback must carry the operation request ID, and reco
   assert.equal(nexusOperationStarted(history, 2)?.operationToken, 'op-token');
   const completed = eventAttributes(writes[0]!.events[1]!, 'nexusOperationCompletedEventAttributes');
   assert.equal(Buffer.from(completed?.result?.data ?? []).toString('utf8'), '{"v":1}');
+});
+
+test('an internal worker callback can complete across its recorded target namespace', async () => {
+  const task = leasedTask({ taskQueueNamespaceId: 'target-id' });
+  const { store, writes } = fakeStore(startedHistory(), { tasks: [task] });
+  const getNamespace = store.getNamespaceById.bind(store);
+  store.getNamespaceById = async id => id === 'target-id'
+    ? { id, name: 'target' } as NamespaceRecord : getNamespace(id);
+  const { service } = nexusService(store);
+  const token = nexusCompletionToken(task.taskToken, 'request-1');
+  const headers = { 'Nexus-Operation-Token': 'op-token', 'Nexus-Operation-State': 'succeeded' };
+  for (const [name, internal] of [['target', false], ['unrelated', true]] as const) {
+    await assert.rejects(service.completeNexusOperationFromCallback(
+      name, token, 'succeeded', Buffer.from('{}'), 'application/json', headers, undefined, internal,
+    ), (error: RpcError) => error.code === status.NOT_FOUND);
+  }
+  assert.equal(writes.length, 0);
+  await service.completeNexusOperationFromCallback(
+    'target', token, 'succeeded', Buffer.from('{}'), 'application/json', headers, undefined, true,
+  );
+  assert.equal(writes.length, 1);
+});
+
+test('Nexus worker responses use the task queue namespace', async () => {
+  for (const response of ['completed', 'failed'] as const) {
+    const task = leasedTask({ taskQueueNamespaceId: 'target-id' });
+    const { store } = fakeStore(startedHistory(), { tasks: [task] });
+    const { service } = nexusService(store, {
+      async assertRequestTaskNamespace(request, expected) {
+        if (request.namespace !== 'target' || expected.namespaceId !== 'target-id') throw new Error('Wrong namespace');
+      },
+    });
+    const taskToken = Buffer.from(task.taskToken, 'base64url');
+    const respond = (name: string) => response === 'completed'
+      ? service.respondNexusTaskCompleted({ namespace: name, taskToken, response: {
+        startOperation: { syncSuccess: { payload: { data: Buffer.from('result') } } },
+      } })
+      : service.respondNexusTaskFailed({ namespace: name, taskToken, failure: { message: 'failed' } });
+    await assert.rejects(respond('default'), /Wrong namespace/);
+    await respond('target');
+  }
+});
+
+test('a legacy Nexus worker failure retains its Temporal failure details', async () => {
+  const task = leasedTask();
+  const { store, writes } = fakeStore(startedHistory(), { tasks: [task] });
+  const { service } = nexusService(store);
+  await service.respondNexusTaskCompleted({
+    taskToken: Buffer.from(task.taskToken, 'base64url'),
+    response: { startOperation: { operationError: { operationState: 'failed', failure: {
+      message: 'failed', metadata: { type: 'temporal.api.failure.v1.Failure' },
+      details: Buffer.from(JSON.stringify({ applicationFailureInfo: { type: 'Original', nonRetryable: true } })),
+    } } } },
+  });
+  const failure = eventAttributes(writes[0]!.events[0]!, 'nexusOperationFailedEventAttributes')?.failure;
+  assert.equal(failure?.cause?.applicationFailureInfo?.type, 'Original');
+  assert.equal(failure?.cause?.applicationFailureInfo?.nonRetryable, true);
 });
 
 test('an external endpoint task without a usable URL fails the operation with a non-retryable handler error', async () => {

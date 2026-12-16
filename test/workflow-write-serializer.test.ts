@@ -75,15 +75,16 @@ test('a burst of signals during a workflow task completion neither fails the com
       requestId: 'start-hot', identity: 'test',
     });
     const task = await harness.rpc('pollWorkflowTaskQueue', { namespace, taskQueue: { name: 'queue' }, identity: 'worker' });
+    const deadline = () => new Date(Date.now() + 30_000);
     // Without per-workflow serialization every signal appended between the completion's read and its commit makes
     // the commit conflict; forty of them exhaust the completion's retries.
     const signals = Array.from({ length: 40 }, (_, index) => sleep(index * 3).then(() => harness.rpc('signalWorkflowExecution', {
       namespace, workflowExecution: { workflowId: 'hot' }, signalName: `signal-${index}`,
       requestId: `signal-${index}`, identity: 'test',
-    })));
+    }, deadline())));
     const completion = harness.rpc('respondWorkflowTaskCompleted', {
       namespace, taskToken: task.taskToken, identity: 'worker', commands: [],
-    });
+    }, deadline());
     const results = await Promise.allSettled([completion, ...signals]);
     assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => String(result.reason)), []);
     const history = await harness.rpc('getWorkflowExecutionHistory', { namespace, execution: { workflowId: 'hot' } });
@@ -123,10 +124,11 @@ test('a timer that comes due during a burst of signals fires in that pass', asyn
     await sleep(300);
     const signals = Array.from({ length: 40 }, (_, index) => sleep(index * 3).then(() => harness.rpc('signalWorkflowExecution', {
       namespace, workflowExecution: { workflowId: 'hot' }, signalName: `signal-${index}`, identity: 'test',
-    })));
+    }, new Date(Date.now() + 30_000))));
     await sleep(5);
     await harness.service.processDueTimers();
-    await Promise.all(signals);
+    const results = await Promise.allSettled(signals);
+    assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => String(result.reason)), []);
     const history = await harness.rpc('getWorkflowExecutionHistory', { namespace, execution: { workflowId: 'hot' } });
     const types = (history.history.events as Array<{ eventType: number }>).map(event => Number(event.eventType));
     assert.equal(types.filter(type => type === EventType.EVENT_TYPE_TIMER_FIRED).length, 1, 'the timer fired in the pass');

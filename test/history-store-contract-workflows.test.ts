@@ -217,6 +217,43 @@ historyContract('appendSignalHistory is conditional on the next event ID and de-
     /Unknown workflow execution/);
 });
 
+historyContract('an empty history append can claim a durable request target once', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'target-claim');
+  await store.startWorkflow(workflowStart(key));
+  const claim = { requestType: 'external-workflow-target-claim', requestId: '5' };
+  const results = await Promise.all(['run-a', 'run-b'].map(runId => store.appendSignalHistory(
+    key, 2, [], [], undefined, claim, undefined, {
+      activityExecutionRequestDataUpdates: [{ requestType: 'external-workflow-target', requestId: '5', requestData: Buffer.from(runId) }],
+    },
+  )));
+  assert.deepEqual([...results].sort(), ['appended', 'duplicate']);
+  const target = await store.getActivityExecutionRequestData(key, 'external-workflow-target', '5');
+  assert.equal(Buffer.from(target ?? []).toString(), results[0] === 'appended' ? 'run-a' : 'run-b');
+  assert.equal((await store.getWorkflow(key))?.nextEventId, 2);
+  assert.deepEqual(eventIds(await store.listHistory(key)), [1]);
+});
+
+historyContract('buffered signals retain their request records until the workflow task completes', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'buffered-signal-request');
+  await store.startWorkflow(workflowStart(key, { scheduleWorkflowTask: true }));
+  const task = await store.leaseTaskAndAppendHistory(namespace.id, 'contract-queue', 'workflow', 'worker', 30_000,
+    (_task, _workflow, eventId) => workflowTaskStartedEvent(eventId, 2));
+  assert.ok(task);
+  const request = { requestType: 'workflow-signal', requestId: 'signal-1' };
+  assert.equal(await store.appendSignalHistory(key, 4, [signalEvent(4, 'first')], [], undefined, request), 'appended');
+  assert.equal(await store.hasActivityExecutionRequest(key, request.requestType, request.requestId), true);
+  assert.equal(await store.appendSignalHistory(key, 4, [signalEvent(4, 'retry')], [], undefined, request), 'duplicate');
+  assert.deepEqual(eventTypes(await store.listBufferedWorkflowEvents(key)), [EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED]);
+  if (store.listBufferedWorkflowEventsPage) {
+    const page = await store.listBufferedWorkflowEventsPage(key, 0, 1);
+    assert.deepEqual(page.map(row => row.sequenceId), [1]);
+    assert.deepEqual(eventTypes(page.map(row => row.eventData)), [EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED]);
+    assert.deepEqual(await store.listBufferedWorkflowEventsPage(key, 1, 1), []);
+    await assert.rejects(store.listBufferedWorkflowEventsPage(key, -1, 1), RangeError);
+    await assert.rejects(store.listBufferedWorkflowEventsPage(key, 0, 0), RangeError);
+  }
+});
+
 historyContract('terminateWorkflowAndStartSuccessor replaces the current run atomically and only once', async ({ store, namespace }) => {
   const current = workflowKey(namespace.id, 'replace');
   await store.startWorkflow(workflowStart(current, { requestId: 'start-1' }));
@@ -437,4 +474,34 @@ historyContract('workflow queries are queued per run, counted, expired and repor
   assert.equal(await store.countPendingWorkflowQueries(key), 1);
   assert.equal(await store.getWorkflowQuery(randomUUID()), undefined);
   assert.equal(await store.requeueWorkflowQuery('no-such-token'), false);
+});
+
+historyContract('workflow queries ignore a stale History summary at the same event count', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'stale-query-summary');
+  await store.startWorkflow(workflowStart(key));
+  const version = await store.getWorkflowHistoryReadVersion?.(key);
+  assert.ok(version);
+  await store.enqueueWorkflowQuery(key, 'contract-queue', 'stale-summary', new Uint8Array([1]), Date.now() + 60_000,
+    'when-needed', {
+      throughEventId: 1,
+      workflowTaskState: 'scheduled',
+      pendingFirstWorkflowTaskBackoff: false,
+      historyReadVersion: `deadbeef:1`,
+    });
+  const task = await store.leaseTask(namespace.id, 'contract-queue', 'workflow-query', 'worker', 30_000);
+  assert.equal(task?.queryId, 'stale-summary');
+});
+
+historyContract('a buffered workflow query can be dispatched once when its workflow closes', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'buffered-query');
+  await store.startWorkflow(workflowStart(key));
+  const data = new Uint8Array([1, 2, 3]);
+  const expiresAt = Date.now() + 60_000;
+  await store.enqueueWorkflowQuery(key, 'contract-queue', 'buffered', data, expiresAt, false);
+  await store.appendHistory(key, [], [], 'terminated');
+  assert.equal(await store.enqueueWorkflowQuery(key, 'contract-queue', 'buffered', data, expiresAt, true, undefined, true), 'enqueued');
+  assert.equal(await store.enqueueWorkflowQuery(key, 'contract-queue', 'buffered', data, expiresAt, true, undefined, true), 'enqueued');
+  const task = await store.leaseTask(namespace.id, 'contract-queue', 'workflow-query', 'worker', 30_000);
+  assert.equal(task?.queryId, 'buffered');
+  assert.equal(await store.leaseTask(namespace.id, 'contract-queue', 'workflow-query', 'other', 30_000), undefined);
 });

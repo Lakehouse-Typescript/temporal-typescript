@@ -26,7 +26,8 @@ import {
   type WorkflowTaskCompletionPaginationConfigProvider,
 } from '../workflow-task-completion-pagination.js';
 import type { NexusDestinationCircuitBreaker } from '../nexus-circuit-breaker.js';
-import { NEXUS_FAILURE_MAX_DEPTH, nexusOperationStarted } from '../nexus/nexus-history.js';
+import { nexusOperationStarted } from '../nexus/nexus-history.js';
+import { nexusTemporalFailureToJson } from '../nexus/nexus-http.js';
 
 /** The History-store operations the completion-callback subsystem uses. */
 export type CallbackStore = Pick<NativeAsyncEventStore,
@@ -163,21 +164,12 @@ function callbackTerminalAttributes(event: Temporal.api.history.v1.IHistoryEvent
 }
 
 function nexusCallbackFailure(failure: Failure | null | undefined, state: 'failed' | 'canceled'): Record<string, unknown> {
-  const toNode = (current: Failure | null | undefined): Record<string, unknown> => ({
-    metadata: { type: 'nexus.OperationError' },
-    message: String(current?.message ?? (state === 'canceled' ? 'Operation canceled' : 'Operation failed')),
-    ...(current?.stackTrace ? { stackTrace: current.stackTrace } : {}),
+  const root: Record<string, unknown> = {
+    metadata: { type: 'nexus.OperationError', 'unwrap-error': 'true' },
+    message: String(failure?.message ?? (state === 'canceled' ? 'Operation canceled' : 'Operation failed')),
     details: { state },
-  });
-  const root = toNode(failure);
-  let target = root;
-  let current = failure?.cause;
-  for (let depth = 1; current && depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
-    const next = toNode(current);
-    target.cause = next;
-    target = next;
-    current = current.cause;
-  }
+  };
+  if (failure) root.cause = nexusTemporalFailureToJson(failure);
   return root;
 }
 
@@ -773,14 +765,16 @@ export class CallbackService {
         payload = terminalEvent.workflowExecutionCompletedEventAttributes?.result?.payloads?.[0];
       } else if (terminalEvent.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED) {
         operationState = 'canceled';
-        failure = { message: 'Workflow canceled' };
+        failure = { message: 'operation canceled', canceledFailureInfo: {
+          details: terminalEvent.workflowExecutionCanceledEventAttributes?.details ?? null,
+        } };
       } else if (terminalEvent.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED) {
         failure = attributes.failure;
       } else if (terminalEvent.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT) {
         // WorkflowExecutionTimedOut carries no failure.
-        failure = { message: 'Workflow timed out' };
+        failure = { message: 'operation exceeded internal timeout', timeoutFailureInfo: {} };
       } else {
-        failure = { message: String(attributes.reason ?? 'Workflow terminated') };
+        failure = { message: 'operation terminated', terminatedFailureInfo: {} };
       }
     } else if (delivery.trigger === 'activity-closed') {
       if (terminalEvent.eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED) {
@@ -788,7 +782,9 @@ export class CallbackService {
         payload = terminalEvent.activityTaskCompletedEventAttributes?.result?.payloads?.[0];
       } else if (terminalEvent.eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED) {
         operationState = 'canceled';
-        failure = { message: 'Activity canceled' };
+        failure = { message: 'Activity canceled', canceledFailureInfo: {
+          details: terminalEvent.activityTaskCanceledEventAttributes?.details ?? null,
+        } };
       } else {
         failure = attributes.failure;
       }

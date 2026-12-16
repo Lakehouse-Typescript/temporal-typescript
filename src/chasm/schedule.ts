@@ -440,6 +440,19 @@ export class ScheduleChasmCoordinator {
     throw new Error(`CHASM schedule ${record.namespaceId}/${record.scheduleId} could not be synchronized`);
   }
 
+  private async deleteProjectionForRun(namespaceId: string, scheduleId: string, runId: string): Promise<void> {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const current = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
+      if (current && current.runId !== runId) return;
+      const projection = await this.store.getSchedule(namespaceId, scheduleId);
+      if (!projection) return;
+      const latest = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
+      if (latest && latest.runId !== runId) return;
+      if (await this.store.deleteSchedule(namespaceId, scheduleId, projection.conflictToken)) return;
+    }
+    throw new Error(`CHASM schedule ${namespaceId}/${scheduleId} projection could not be deleted`);
+  }
+
   async project(namespaceId: string, scheduleId: string): Promise<void> {
     for (let attempt = 0; attempt < 16; attempt++) {
       const current = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
@@ -453,17 +466,23 @@ export class ScheduleChasmCoordinator {
       const state = await this.engine.readComponent<ChasmScheduleState>(key);
       const existing = await this.store.getSchedule(namespaceId, scheduleId);
       if (state.deleted) {
-        if (existing) await this.store.deleteSchedule(namespaceId, scheduleId);
+        await this.deleteProjectionForRun(namespaceId, scheduleId, current.runId);
+        const latest = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
+        if (latest && (latest.runId !== current.runId || latest.transitionCount !== current.transitionCount)) continue;
         return;
       }
 
       const record = state.record;
       if (existing && Buffer.from(existing.conflictToken).equals(Buffer.from(record.conflictToken))) {
         const latest = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
-        if (latest?.transitionCount === current.transitionCount && latest.state === current.state) return;
+        if (latest?.runId === current.runId && latest.transitionCount === current.transitionCount &&
+          latest.state === current.state) return;
         continue;
       }
 
+      const beforeWrite = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
+      if (beforeWrite?.runId !== current.runId || beforeWrite.transitionCount !== current.transitionCount ||
+        beforeWrite.state !== current.state) continue;
       const projected = existing
         ? await this.store.updateSchedule(record, existing.conflictToken)
         : await this.store.createSchedule(record);
@@ -471,7 +490,8 @@ export class ScheduleChasmCoordinator {
 
       const latest = await this.store.getCurrentChasmExecution(namespaceId, scheduleId, this.archetypeId);
       if (!latest) return;
-      if (latest.transitionCount === current.transitionCount && latest.state === current.state) return;
+      if (latest.runId === current.runId && latest.transitionCount === current.transitionCount &&
+        latest.state === current.state) return;
     }
     throw new Error(`CHASM schedule ${namespaceId}/${scheduleId} projection could not be synchronized`);
   }
@@ -596,6 +616,8 @@ export class ScheduleChasmCoordinator {
       },
       request: { identity: 'temporal-schedule', reason: 'Schedule deleted' },
     });
+    await this.deleteProjectionForRun(namespaceId, scheduleId, current.runId);
+    await this.project(namespaceId, scheduleId);
   }
 
   async handleTask(

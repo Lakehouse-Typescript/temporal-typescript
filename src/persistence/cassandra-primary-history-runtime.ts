@@ -245,6 +245,7 @@ import {
   eventAttributes,
   historyEvent,
   historyEventId,
+  historyEventType,
   historyEventsForWorkflowStart,
   historyEventVersion,
   historyEventWithId,
@@ -518,6 +519,7 @@ export type CassandraPrimaryHistoryRuntimeContract = Pick<NativeAsyncEventStore,
   | 'countChasmExecutions'
   | 'getChasmExecution'
   | 'getCurrentChasmExecution'
+  | 'getChasmExecutionByCreateRequest'
   | 'getChasmUpdateWithStartRequest'
   | 'listChasmNodes'
   | 'listChasmTasks'
@@ -1950,9 +1952,10 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: import('../history/events.js').WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): Promise<WorkflowQueryEnqueueResult> {
     return this.queryOutbox.enqueueWorkflowQuery(
-      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary,
+      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary, allowTerminated,
     );
   }
 
@@ -2315,7 +2318,8 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       const bufferEvents = !mutation?.workflowUpdateCallbacksCloseEvent && events.length > 0 &&
         (status === undefined || status === 'running' || status === 'paused') &&
         !workflowHistoryClosesExecution(events) &&
-        workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started';
+        (Boolean((await this.getWorkflow(key))?.transientWorkflowTask) ||
+          workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started');
       if (requestDeduplication && await this.activityMetadata.hasActivityExecutionRequest(
         key, requestDeduplication.requestType, requestDeduplication.requestId,
       )) return 'duplicate';
@@ -2370,6 +2374,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       }
       const invalidationMutations = await this.prepareTaskInvalidationMutations(key, invalidations);
       const matchingTaskSnapshots = [...invalidationMutations.matchingTaskSnapshots];
+      const activityPauseMutation = await this.prepareActivityPauseCompletionMutation(key, mutation);
       if (mutation?.queuedActivityTaskUpdate) {
         const update = mutation.queuedActivityTaskUpdate;
         if (!Number.isSafeInteger(update.scheduledEventId) || update.scheduledEventId < 1 ||
@@ -2411,6 +2416,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       if (requestDeduplication) additionalStatements.push(this.activityMetadata.activityExecutionRequestUpsertStatement(
         key, requestDeduplication.requestType, requestDeduplication.requestId,
       ));
+      additionalStatements.push(...(activityPauseMutation?.statements ?? []));
       if (mutation?.clearActivityExecutionRequestData) {
         additionalStatements.push(this.activityMetadata.clearActivityExecutionRequestDataStatement(
           key,
@@ -2418,8 +2424,18 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
           mutation.clearActivityExecutionRequestData.requestId,
         ));
       }
-      if (mutation?.activityPauseUpdate) {
-        additionalStatements.push(await this.activityMetadata.activityPauseStatement(mutation.activityPauseUpdate));
+      if (mutation?.activityHeartbeatUpdate) {
+        const update = mutation.activityHeartbeatUpdate;
+        if (!Number.isSafeInteger(update.scheduledEventId) || update.scheduledEventId < 1 ||
+          !(update.details instanceof Uint8Array) || !Number.isSafeInteger(update.updatedAt) || update.updatedAt < 0) {
+          throw new TypeError('Activity heartbeat update is invalid');
+        }
+        const previous = await this.activityMetadata.getActivityHeartbeat(key, update.scheduledEventId);
+        additionalStatements.push(this.activityMetadata.activityHeartbeatStatement(key, update.scheduledEventId, {
+          details: update.details,
+          updatedAt: update.updatedAt,
+          count: previous?.count ?? 0,
+        }));
       }
       if (mutation?.clearActivityHeartbeatScheduledEventId !== undefined) {
         const scheduledEventId = mutation.clearActivityHeartbeatScheduledEventId;
@@ -2468,7 +2484,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
         newTasks,
         status,
         BigInt(expectedNextEventId),
-        invalidationMutations.deleteTasks,
+        [...invalidationMutations.deleteTasks, ...(activityPauseMutation?.deleteTasks ?? [])],
         matchingTaskSnapshots,
         mutation?.activityExecutionStateUpdate,
         Object.keys(mutableStateUpdate).length ? mutableStateUpdate : undefined,
@@ -2505,7 +2521,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     if (!decodedRecord) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
     if (isWorkflowTaskBufferableHistoryBatch(events) &&
       (requestedStatus === undefined || requestedStatus === 'running' || requestedStatus === 'paused') &&
-      workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started') {
+      (decodedRecord.transientWorkflowTask || workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started')) {
       mutableStateUpdate = {
         ...mutableStateUpdate,
         bufferedWorkflowEventsAppend: [...(mutableStateUpdate?.bufferedWorkflowEventsAppend ?? []), ...events],
@@ -2520,7 +2536,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
         );
       }
     }
-    if (expectedNextEventId !== undefined && execution.nextEventId !== expectedNextEventId) return 'retry';
+    if (expectedNextEventId !== undefined && BigInt(decodedRecord.nextEventId) !== expectedNextEventId) return 'retry';
 
     const versionHistories = readCassandraWorkflowVersionHistories({
       ...execution,
@@ -2921,6 +2937,15 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       BigInt(normalizedEvents.reduce((size, eventData) => size + eventData.byteLength, 0));
     const nextStateTransitionCount = BigInt(decodedRecord.stateTransitionCount ?? 0) + 1n;
     const nextDatabaseRecordVersion = execution.databaseRecordVersion + 1n;
+    const scheduledWorkflowTask = effectiveNewTasks.find(task => task.kind === 'workflow');
+    const startedWorkflowTask = matchingTaskSnapshots.find(task =>
+      task.kind === 'workflow' && task.state === 'leased' && task.startedEventId !== undefined);
+    const workflowTaskCompleted = normalizedEvents.some(event =>
+      historyEventType(event) === temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED);
+    // Keep the current attempt in History's mutable state while Matching's outbox catches up.
+    const workflowTaskAttempt = scheduledWorkflowTask ? (scheduledWorkflowTask.attempt ?? 0) + 1
+      : startedWorkflowTask ? startedWorkflowTask.attempt ?? 1
+      : workflowTaskCompleted ? 1 : undefined;
     const snapshot = updateCassandraWorkflowRecordSnapshot({
       ...execution,
       workflowLastWriteVersion: previousWorkflowVersion,
@@ -2932,6 +2957,11 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       workflowLastWriteVersion: latestWorkflowVersion,
       historySizeBytes: nextHistorySizeBytes,
       stateTransitionCount: nextStateTransitionCount,
+      ...(workflowTaskAttempt === undefined ? {} : { workflowTaskAttempt }),
+      ...(isTerminal ? { transientWorkflowTaskHistory: null } :
+        effectiveMutableStateUpdate?.transientWorkflowTaskHistory === undefined ? {} : {
+          transientWorkflowTaskHistory: effectiveMutableStateUpdate.transientWorkflowTaskHistory,
+        }),
       ...(effectiveMutableStateUpdate?.stickyTaskQueueUpdate === undefined ? {} : {
         stickyTaskQueue: effectiveMutableStateUpdate.stickyTaskQueueUpdate?.taskQueue ?? '',
         stickyScheduleToStartTimeoutMs: effectiveMutableStateUpdate.stickyTaskQueueUpdate?.scheduleToStartTimeoutMs ?? 0,
@@ -3545,8 +3575,9 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     kind: NewTask['kind'],
     owner: string,
     leaseMs: number,
+    shouldStop?: () => boolean,
   ): Promise<LeasedTask | undefined> {
-    return this.historyTaskQueue.leaseTask(namespaceId, taskQueue, kind, owner, leaseMs);
+    return this.historyTaskQueue.leaseTask(namespaceId, taskQueue, kind, owner, leaseMs, shouldStop);
   }
 
   removeHistoryTask(query: HistoryTaskRemovalQuery): Promise<boolean> {
@@ -3993,8 +4024,9 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     return claimed;
   }
 
-  async deleteSchedule(namespaceId: string, scheduleId: string): Promise<boolean> {
-    return this.namespaceLifecycle.mutateNamespaceResource(namespaceId, () => this.schedules.deleteSchedule(namespaceId, scheduleId), changed => changed);
+  async deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): Promise<boolean> {
+    return this.namespaceLifecycle.mutateNamespaceResource(namespaceId,
+      () => this.schedules.deleteSchedule(namespaceId, scheduleId, expectedConflictToken), changed => changed);
   }
 
   createBatchOperation(
@@ -4700,6 +4732,13 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
   ): Promise<ChasmExecutionRecord | undefined> {
     return this.withNamespaceReadLock(namespaceId, () =>
       this.chasm.getCurrentChasmExecution(namespaceId, businessId, archetypeId));
+  }
+
+  getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): Promise<ChasmExecutionRecord | undefined> {
+    return this.withNamespaceReadLock(namespaceId, () =>
+      this.chasm.getChasmExecutionByCreateRequest(namespaceId, businessId, archetypeId, requestId));
   }
 
   getChasmUpdateWithStartRequest(

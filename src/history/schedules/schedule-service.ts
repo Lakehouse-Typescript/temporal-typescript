@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
+import type { temporal as TemporalProto } from '@temporalio/proto';
 import { temporal } from '../../temporal-proto.js';
 import type {
   NamespaceRecord,
@@ -11,6 +12,7 @@ import type {
   WorkflowStatus,
 } from '../../domain.js';
 import type { NativeAsyncEventStore } from '../../persistence/store.js';
+import { scheduleIsPaused } from '../../persistence/schedule-query.js';
 import {
   durationMilliseconds,
   eventAttributes,
@@ -47,6 +49,11 @@ import {
   workflowKey,
 } from '../workflow-service-helpers.js';
 import type { ScheduleChasmCoordinator } from '../../chasm/schedule.js';
+import {
+  workflowMemoMessageSize,
+  workflowPayloadMessageSize,
+  workflowPayloadSizeExceedsLimit,
+} from '../workflows/workflow-service-support.js';
 
 const scheduleListEntryReadConcurrency = 16;
 const namespaceNameCacheMaxSize = 10_000;
@@ -329,6 +336,73 @@ function scheduleTimestampSuffix(milliseconds: number): string {
   return new Date(wholeSecond).toISOString().replace('.000Z', 'Z');
 }
 
+function encodeVarint(value: bigint): Uint8Array {
+  let remaining = value;
+  const bytes: number[] = [];
+  while (remaining > 0x7fn) {
+    bytes.push(Number((remaining & 0x7fn) | 0x80n));
+    remaining >>= 7n;
+  }
+  bytes.push(Number(remaining));
+  return Uint8Array.from(bytes);
+}
+
+function concatenateBytes(parts: Uint8Array[]): Uint8Array {
+  const result = new Uint8Array(parts.reduce((size, part) => size + part.byteLength, 0));
+  let offset = 0;
+  for (const part of parts) {
+    result.set(part, offset);
+    offset += part.byteLength;
+  }
+  return result;
+}
+
+function encodeLengthDelimitedField(fieldNumber: number, value: Uint8Array): Uint8Array {
+  return concatenateBytes([
+    encodeVarint(BigInt(fieldNumber * 8 + 2)),
+    encodeVarint(BigInt(value.byteLength)),
+    value,
+  ]);
+}
+
+function protoPayloadsMessageSize(messageType: string, data: Uint8Array): number {
+  return temporal.api.common.v1.Payloads.encode({
+    payloads: [{
+      metadata: {
+        encoding: Buffer.from('binary/protobuf'),
+        messageType: Buffer.from(messageType),
+      },
+      data,
+    }],
+  }).finish().byteLength;
+}
+
+function scheduleFullUpdatePayloadsSize(
+  schedule: ScheduleMessage,
+  conflictToken: Uint8Array | null | undefined,
+  searchAttributes: SearchAttributesMessage | null | undefined,
+): number {
+  const scheduleBytes = temporal.api.schedule.v1.Schedule.encode(
+    schedule as unknown as TemporalProto.api.schedule.v1.ISchedule,
+  ).finish();
+  const fields = [encodeLengthDelimitedField(1, scheduleBytes)];
+  if (conflictToken && conflictToken.byteLength >= 8) {
+    let unsigned = 0n;
+    for (const byte of conflictToken.subarray(0, 8)) unsigned = (unsigned << 8n) | BigInt(byte);
+    const signed = BigInt.asIntN(64, unsigned);
+    if (signed !== 0n) fields.push(concatenateBytes([encodeVarint(16n), encodeVarint(BigInt.asUintN(64, signed))]));
+  }
+  if (searchAttributes != null) {
+    fields.push(encodeLengthDelimitedField(3, temporal.api.common.v1.SearchAttributes.encode(
+      searchAttributes as unknown as TemporalProto.api.common.v1.ISearchAttributes,
+    ).finish()));
+  }
+  return protoPayloadsMessageSize(
+    'temporal.server.api.schedule.v1.FullUpdateRequest',
+    concatenateBytes(fields),
+  );
+}
+
 function scheduleRequestTimestampMilliseconds(value: unknown, field: string): number {
   const timestampValue = validateProtobufTimestamp(value, field);
   if (!timestampValue) throw new RpcError(status.INVALID_ARGUMENT, `${field} is required`);
@@ -376,7 +450,7 @@ export interface ScheduleServiceDependencies {
   readonly store: ScheduleStore;
   /** Dynamic configuration read by schedule spec computation and time-skipping validation. */
   readonly config: Pick<WorkflowTaskCompletionPaginationConfigProvider,
-    | 'scheduleSpecMaxIterations'
+    | 'scheduleSpecMaxIterations' | 'workflowExecutionLimitsForNamespace'
     | 'chasmSchedulerTimeSkippingEnabledForNamespace'
     | 'workflowTimeSkippingMaxSessionSkipCountForNamespace'>;
   /** This cluster's name: schedules are only driven for namespaces that are active here. */
@@ -447,6 +521,22 @@ export class ScheduleService {
     return namespace.name;
   }
 
+  private validateSchedulePayloadSize(
+    namespaceName: string,
+    memo: unknown,
+    input: unknown,
+  ): void {
+    const size = workflowMemoMessageSize(memo) + workflowPayloadMessageSize(input);
+    this.validateBlobPayloadSize(namespaceName, size);
+  }
+
+  private validateBlobPayloadSize(namespaceName: string, size: number): void {
+    const limits = this.deps.config.workflowExecutionLimitsForNamespace(namespaceName);
+    if (workflowPayloadSizeExceedsLimit(size, limits.blobSizeLimitWarnBytes, limits.blobSizeLimitErrorBytes)) {
+      throw new RpcError(status.INVALID_ARGUMENT, 'Blob data size exceeds limit.');
+    }
+  }
+
   async migrateSchedulesToChasm(): Promise<void> {
     await this.reconcileSchedulesToChasm();
   }
@@ -486,6 +576,7 @@ export class ScheduleService {
   }
 
   private async persistScheduleUpdate(record: ScheduleRecord, expectedConflictToken: Uint8Array): Promise<boolean> {
+    record = { ...record, paused: scheduleIsPaused(record.scheduleData) };
     if (this.chasmCoordinator) {
       return this.chasmCoordinator.update(record, expectedConflictToken);
     }
@@ -1374,6 +1465,7 @@ export class ScheduleService {
     required(action.workflowId, 'schedule.action.startWorkflow.workflowId');
     required(action.workflowType?.name, 'schedule.action.startWorkflow.workflowType.name');
     required(action.taskQueue?.name, 'schedule.action.startWorkflow.taskQueue.name');
+    this.validateSchedulePayloadSize(namespace.name, request.memo, action.input);
     const now = Date.now();
     const schedule = {
       ...supplied,
@@ -1426,7 +1518,9 @@ export class ScheduleService {
       ? await this.chasmCoordinator.create(record)
       : await this.deps.store.createSchedule(record);
     if (!createdSchedule) throw new RpcError(status.ALREADY_EXISTS, `Schedule ${scheduleId} already exists`);
-    if (request.initialPatch) await this.patchSchedule({ ...request, scheduleId, patch: request.initialPatch });
+    if (request.initialPatch) {
+      await this.patchScheduleInternal({ ...request, scheduleId, patch: request.initialPatch }, false);
+    }
     const created = await this.scheduleRecordAsync(namespace.id, scheduleId);
     return { conflictToken: created.conflictToken };
   }
@@ -1467,6 +1561,8 @@ export class ScheduleService {
     }
     const supplied = request.schedule;
     if (!supplied?.action?.startWorkflow) throw new RpcError(status.INVALID_ARGUMENT, 'schedule.action.startWorkflow is required');
+    const requestedSearchAttributes = request.searchAttributes;
+    const requestedScheduleSearchAttributes = supplied.action.startWorkflow.searchAttributes;
     validateSchedulePolicies(supplied.policies);
     const action = supplied.action.startWorkflow;
     if (request.searchAttributes != null) {
@@ -1486,6 +1582,7 @@ export class ScheduleService {
     required(action.workflowId, 'schedule.action.startWorkflow.workflowId');
     required(action.workflowType?.name, 'schedule.action.startWorkflow.workflowType.name');
     required(action.taskQueue?.name, 'schedule.action.startWorkflow.taskQueue.name');
+    this.validateSchedulePayloadSize(namespace.name, request.memo, action.input);
     const now = Date.now();
     const schedule = {
       ...supplied,
@@ -1493,6 +1590,22 @@ export class ScheduleService {
       policies: normalizeSchedulePolicies(supplied.policies),
       state: { notes: '', paused: false, limitedActions: false, remainingActions: 0, ...(supplied.state ?? {}) },
     };
+    if (!this.chasmCoordinator) {
+      this.validateBlobPayloadSize(namespace.name, scheduleFullUpdatePayloadsSize(
+        {
+          ...schedule,
+          action: {
+            ...schedule.action,
+            startWorkflow: {
+              ...schedule.action?.startWorkflow,
+              searchAttributes: requestedScheduleSearchAttributes,
+            },
+          },
+        } as ScheduleMessage,
+        request.conflictToken,
+        requestedSearchAttributes,
+      ));
+    }
     const scheduleData = encodeMessage(temporal.api.schedule.v1.Schedule, schedule);
     const currentInfo = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
     const defaultMaxSessionSkipCount = this.deps.config
@@ -1555,14 +1668,29 @@ export class ScheduleService {
   }
 
   async patchSchedule(request: PatchScheduleRequest): Promise<unknown> {
+    return this.patchScheduleInternal(request, true);
+  }
+
+  private async patchScheduleInternal(
+    request: PatchScheduleRequest,
+    validatePayloadSize: boolean,
+  ): Promise<unknown> {
     const namespace = await this.deps.getNamespaceAsync(request.namespace);
+    const patch = request.patch;
+    if (!patch) throw new RpcError(status.INVALID_ARGUMENT, 'patch is required');
+    validateSchedulePatchOverlapPolicies(patch, 'patch');
+    if (validatePayloadSize) {
+      this.validateBlobPayloadSize(namespace.name, protoPayloadsMessageSize(
+        'temporal.api.schedule.v1.SchedulePatch',
+        temporal.api.schedule.v1.SchedulePatch.encode(
+          patch as unknown as TemporalProto.api.schedule.v1.ISchedulePatch,
+        ).finish(),
+      ));
+    }
     const record = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
     const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
     const info = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
     const manualActions = decodeManualScheduleActions(record.manualActionsData);
-    const patch = request.patch;
-    if (!patch) throw new RpcError(status.INVALID_ARGUMENT, 'patch is required');
-    validateSchedulePatchOverlapPolicies(patch, 'patch');
     let changed = false;
     if (patch.timeSkippingConfig != null) {
       const config = this.validateScheduleTimeSkippingConfig(
@@ -1751,6 +1879,12 @@ export class ScheduleService {
   async listScheduleMatchingTimes(request: ListScheduleMatchingTimesRequest): Promise<unknown> {
     const namespace = await this.deps.getNamespaceAsync(request.namespace);
     const scheduleId = required(request.scheduleId, 'scheduleId');
+    this.validateBlobPayloadSize(namespace.name, protoPayloadsMessageSize(
+      'temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest',
+      temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest.encode(
+        request as unknown as TemporalProto.api.workflowservice.v1.IListScheduleMatchingTimesRequest,
+      ).finish(),
+    ));
     const record = await this.scheduleRecordAsync(namespace.id, scheduleId);
     const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
     if (!request.startTime || !request.endTime) throw new RpcError(status.INVALID_ARGUMENT, 'startTime and endTime are required');
@@ -1782,7 +1916,6 @@ export class ScheduleService {
         throw new RpcError(status.NOT_FOUND, `Schedule ${request.scheduleId} was not found`);
       }
       await this.chasmCoordinator.remove(namespace.id, scheduleId);
-      await this.deps.store.deleteSchedule(namespace.id, scheduleId);
     } else {
       if (!await this.deps.store.deleteSchedule(namespace.id, scheduleId)) {
         throw new RpcError(status.NOT_FOUND, `Schedule ${request.scheduleId} was not found`);

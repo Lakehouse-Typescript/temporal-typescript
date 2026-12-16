@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import type { NamespaceRecord, RemoteClusterRecord, ReplicationOutboxRecord } from '../src/domain.js';
 import type { NativeAsyncEventStore } from '../src/persistence/store.js';
+import { HistoryReadCache } from '../src/history/history-read-cache.js';
 import {
   eventIds,
   markerEvent,
@@ -144,6 +145,34 @@ for (const backend of historyStoreBackends) {
       await active.appendHistory(key, [markerEvent(4)]);
       assert.deepEqual(await deliver(active, standby, await drainOutbox(active)), ['workflow:applied']);
       assert.deepEqual(eventIds(await standby.listHistory(key)), [1, 2, 3, 4]);
+    });
+
+  test(`${backend}: replacing a replicated History invalidates cached events at the same length`,
+    historyStoreTestOptions(backend), async t => {
+      const { active, standby, namespace } = await activeAndStandby(t, backend);
+      const key = workflowKey(namespace.id, 'replicated-cache');
+      assert.equal(await active.startWorkflow(workflowStart(key)), true);
+      await active.appendHistory(key, [markerEvent(2), markerEvent(3)]);
+      const rows = await drainOutbox(active);
+      assert.equal(rows.length, 1);
+      assert.deepEqual(await deliver(active, standby, rows), ['workflow:applied']);
+
+      const cache = new HistoryReadCache(standby);
+      const original = await cache.listHistory(key);
+      const originalVersion = await standby.getWorkflowHistoryReadVersion?.(key);
+      const replacement = JSON.parse(rows[0]!.snapshotJson) as {
+        events: Array<{ event_data: { __temporalBase64: string } }>;
+      };
+      const changedEvent = markerEvent(2, 1_700_000_000_000, 'replacement');
+      replacement.events[1]!.event_data.__temporalBase64 = Buffer.from(changedEvent).toString('base64');
+      assert.equal(await standby.applyReplicationSnapshot(HISTORY_STORE_TEST_CLUSTER, replacement,
+        rows[0]!.snapshotSequence + 1), 'applied');
+
+      assert.notEqual(await standby.getWorkflowHistoryReadVersion?.(key), originalVersion);
+      const current = await cache.listHistory(key);
+      assert.equal(current.length, original.length);
+      assert.deepEqual(Buffer.from(current[1]!), Buffer.from(changedEvent));
+      assert.deepEqual(current.map(event => Buffer.from(event)), (await standby.listHistory(key)).map(event => Buffer.from(event)));
     });
 
   test(`${backend}: replication snapshots from an unknown sender or of unknown shape are rejected`,

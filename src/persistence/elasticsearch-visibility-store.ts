@@ -22,7 +22,7 @@ const maximumListPageSize = 1_001;
 const defaultMaxResponseBytes = 64 * 1024 * 1024;
 
 class VisibilityHttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly errorType?: string) {
     super(message);
     this.name = 'VisibilityHttpError';
   }
@@ -162,10 +162,17 @@ export class ElasticsearchVisibilityStore implements WorkflowVisibilityReader {
       },
     };
     if (head.status === 404) {
-      await this.request(`/${this.indexPath}`, 'PUT', { mappings: mapping });
-      return;
+      try {
+        await this.request(`/${this.indexPath}`, 'PUT', { mappings: mapping });
+        return;
+      } catch (error) {
+        // Another History host may have created the index after our HEAD request.
+        if (!(error instanceof VisibilityHttpError) || ![400, 409].includes(error.status) ||
+          error.errorType !== 'resource_already_exists_exception') throw error;
+      }
+    } else if (!head.ok) {
+      throw new Error(`Visibility index check returned HTTP ${head.status}`);
     }
-    if (!head.ok) throw new Error(`Visibility index check returned HTTP ${head.status}`);
     await this.request(`/${this.indexPath}/_mapping`, 'PUT', mapping);
   }
 
@@ -587,10 +594,13 @@ export class ElasticsearchVisibilityStore implements WorkflowVisibilityReader {
       catch { if (response.ok) throw new Error(`Visibility endpoint returned invalid JSON (HTTP ${response.status})`); }
     }
     if (!response.ok) {
-      const detail = typeof parsed === 'object' && parsed !== null && 'error' in parsed
-        ? JSON.stringify((parsed as { error: unknown }).error) : responseText;
+      const error = typeof parsed === 'object' && parsed !== null && 'error' in parsed
+        ? (parsed as { error: unknown }).error : undefined;
+      const errorType = typeof error === 'object' && error !== null && 'type' in error && typeof error.type === 'string'
+        ? error.type : undefined;
+      const detail = error === undefined ? responseText : JSON.stringify(error);
       throw new VisibilityHttpError(response.status,
-        `Visibility endpoint returned HTTP ${response.status}: ${detail.slice(0, 1000)}`);
+        `Visibility endpoint returned HTTP ${response.status}: ${detail.slice(0, 1000)}`, errorType);
     }
     return parsed;
   }

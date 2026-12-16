@@ -19,7 +19,8 @@ import {
   crashOnce,
   openStoreContractTarget,
   storeContractBackends,
-  storeContractTestOptions,
+  storeContractSuiteOptions,
+  storeContractTest,
   type StoreContractTarget,
 } from './support/worker-store-backends.js';
 
@@ -122,7 +123,8 @@ function bucketInvertedRuleIds(namespaceId: string): { early: string; late: stri
 }
 
 for (const backend of storeContractBackends) {
-  describe(`workflow rule store contract on ${backend}`, storeContractTestOptions(backend), () => {
+  describe(`workflow rule store contract on ${backend}`, storeContractSuiteOptions(backend), () => {
+    const test = storeContractTest(backend);
     test('a rule is created once per rule ID and per request ID and is read back by either', async t => {
       const target = await openStoreContractTarget(t, backend);
       const store = ruleStore(target);

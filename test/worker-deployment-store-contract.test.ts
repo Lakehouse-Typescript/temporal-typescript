@@ -21,7 +21,8 @@ import {
   crashOnce,
   openStoreContractTarget,
   storeContractBackends,
-  storeContractTestOptions,
+  storeContractSuiteOptions,
+  storeContractTest,
   type StoreContractTarget,
 } from './support/worker-store-backends.js';
 
@@ -107,7 +108,8 @@ function pollerKeys(pollers: readonly WorkerDeploymentPollerRecord[]): string[] 
 }
 
 for (const backend of storeContractBackends) {
-  describe(`worker deployment store contract on ${backend}`, storeContractTestOptions(backend), () => {
+  describe(`worker deployment store contract on ${backend}`, storeContractSuiteOptions(backend), () => {
+    const test = storeContractTest(backend);
     test('deployments are created once, paged by name, updated against their conflict version and deleted', async t => {
       const target = await openStoreContractTarget(t, backend);
       const store = deploymentStore(target);

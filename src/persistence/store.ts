@@ -526,6 +526,9 @@ export interface EventStore {
   countChasmExecutions(filter: ChasmExecutionFilter): number;
   getChasmExecution(key: ChasmExecutionKey): ChasmExecutionRecord | undefined;
   getCurrentChasmExecution(namespaceId: string, businessId: string, archetypeId: number): ChasmExecutionRecord | undefined;
+  getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): ChasmExecutionRecord | undefined;
   getChasmUpdateWithStartRequest(
     namespaceId: string,
     businessId: string,
@@ -613,7 +616,7 @@ export interface EventStore {
   countSchedulesByPaused(namespaceId: string, paused: boolean): number;
   updateSchedule(schedule: ScheduleRecord, expectedConflictToken: Uint8Array): boolean;
   claimDueSchedules(now: number, pageSize: number): ScheduleRecord[];
-  deleteSchedule(namespaceId: string, scheduleId: string): boolean;
+  deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): boolean;
   createBatchOperation(operation: BatchOperationRecord, maxConcurrent?: number): BatchOperationCreationResult;
   getBatchOperation(namespaceId: string, jobId: string): BatchOperationRecord | undefined;
   listBatchOperations(namespaceId: string, pageSize: number, offset: number): BatchOperationRecord[];
@@ -954,6 +957,7 @@ export interface EventStore {
     expiresAt: number,
     createQueryTask?: WorkflowQueryTaskCreation,
     historySummary?: WorkflowQueryTaskPolicySummary,
+    allowTerminated?: boolean,
   ): WorkflowQueryEnqueueResult;
   listPendingWorkflowQueries(key: WorkflowKey): WorkflowQueryRecord[];
   countPendingWorkflowQueries(key: WorkflowKey): number;
@@ -990,6 +994,10 @@ export interface EventStore {
   forceDeleteWorkflow(key: WorkflowKey): boolean;
   listHistory(key: WorkflowKey): Uint8Array[];
   listBufferedWorkflowEvents(key: WorkflowKey): Uint8Array[];
+  /** Reads the ordered tail of the buffer using its durable sequence IDs. */
+  listBufferedWorkflowEventsPage?(key: WorkflowKey, afterSequenceId: number, limit: number):
+    Array<{ sequenceId: number; eventData: Uint8Array }>;
+  getBufferedWorkflowEventsReadVersion?(key: WorkflowKey): string | undefined;
   listWorkflowHistoryBatchesPage(
     key: WorkflowKey,
     afterEventId: number,
@@ -1052,7 +1060,8 @@ export interface EventStore {
   clearActivityExecutionRequestData(key: WorkflowKey, requestType: string, requestId: string): void;
   updateQueuedActivityTask(key: WorkflowKey, scheduledEventId: number, taskQueue?: string, availableAt?: number, attempt?: number): void;
   enqueueTask(task: NewTask): string;
-  leaseTask(namespaceId: string, taskQueue: string, kind: NewTask['kind'], owner: string, leaseMs: number): LeasedTask | undefined;
+  leaseTask(namespaceId: string, taskQueue: string, kind: NewTask['kind'], owner: string, leaseMs: number,
+    shouldStop?: () => boolean): LeasedTask | undefined;
   leaseTaskAndAppendHistory(
     namespaceId: string,
     taskQueue: string,
@@ -1184,6 +1193,8 @@ export type AsyncTaskLeaseDuration = number | ((
  */
 export type NativeAsyncEventStore = Omit<AsyncEventStore,
   | 'listChasmReplicationBusinessKeys'
+  | 'listBufferedWorkflowEventsPage'
+  | 'getBufferedWorkflowEventsReadVersion'
   | 'getWorkflowHistoryReadVersion'
   | 'getTaskQueueStatsByPriority'
   | 'leaseTaskAndAppendHistory'
@@ -1194,6 +1205,9 @@ export type NativeAsyncEventStore = Omit<AsyncEventStore,
   | 'completeMatchingTaskOutbox'
   | 'retryMatchingTaskOutbox'
 > & {
+  listBufferedWorkflowEventsPage?(key: WorkflowKey, afterSequenceId: number, limit: number):
+    Promise<Array<{ sequenceId: number; eventData: Uint8Array }>>;
+  getBufferedWorkflowEventsReadVersion?(key: WorkflowKey): Promise<string | undefined>;
   getTaskQueueStatsByPriority(
     namespaceId: string,
     taskQueue: string,

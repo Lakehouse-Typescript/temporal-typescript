@@ -7,9 +7,11 @@ import {
   ServerCredentials,
   type ServiceError,
 } from '@grpc/grpc-js';
+import type { temporal as Temporal } from '@temporalio/proto';
 import { TemporalWorkflowService } from '../src/history/workflow-service.js';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../src/persistence/sqlite-store.js';
-import { temporal } from '../src/temporal-proto.js';
+import { temporal, temporalProtoRoot } from '../src/temporal-proto.js';
+import { defaultWorkflowUpdateLimits, type WorkflowUpdateLimitProvider } from '../src/history/workflow-update-limits.js';
 import { workflowServiceDefinition } from '../src/transport/proto-service.js';
 import type { InProcessService } from './support/in-process-service.js';
 import {
@@ -44,9 +46,16 @@ type UnaryMethod = (
  * timeout) before a worker can answer. Tests where the caller must still be waiting when the worker
  * responds use this copy of the harness with a longer long-poll; they never poll an empty queue.
  */
-async function startLongPollHarness(pollTimeoutMs = 4_000): Promise<InProcessService> {
+async function startLongPollHarness(
+  pollTimeoutMs = 4_000,
+  workflowUpdateLimitProvider?: WorkflowUpdateLimitProvider,
+): Promise<InProcessService> {
   const store = new SQLiteEventStore(':memory:', 'test-cluster');
-  const service = new TemporalWorkflowService(asyncifySQLiteEventStore(store), { pollTimeoutMs, clusterName: 'test-cluster' });
+  const service = new TemporalWorkflowService(asyncifySQLiteEventStore(store), {
+    pollTimeoutMs,
+    clusterName: 'test-cluster',
+    ...(workflowUpdateLimitProvider ? { workflowUpdateLimitProvider } : {}),
+  });
   await service.initialize();
   const server = new Server();
   server.addService(workflowServiceDefinition, service.handlers());
@@ -87,8 +96,9 @@ async function startLongPollHarness(pollTimeoutMs = 4_000): Promise<InProcessSer
 async function withLongPollDriver(
   namespace: string,
   body: (driver: WorkflowDriver, track: <T>(promise: Promise<T>) => Promise<T>) => Promise<void>,
+  workflowUpdateLimitProvider?: WorkflowUpdateLimitProvider,
 ): Promise<void> {
-  const harness = await startLongPollHarness();
+  const harness = await startLongPollHarness(4_000, workflowUpdateLimitProvider);
   const pending: Promise<unknown>[] = [];
   const track = <T>(promise: Promise<T>): Promise<T> => {
     promise.catch(() => undefined);
@@ -170,6 +180,131 @@ function attributesOf(events: RpcResponse[], eventId: number, field: string): Rp
 const IDLE_HISTORY = ['WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED'];
 const UPDATE_TASK_COMPLETED = ['WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED'];
 
+test('an Update at the in-flight payload limit is rejected', async () => {
+  const workflowId = 'wf-payload-limit';
+  const id = 'payload-limit';
+  const request = updateRequest(workflowId, id, ADMITTED);
+  const payloadLimit = temporal.api.update.v1.Request.encode(request.request as Temporal.api.update.v1.IRequest)
+    .finish().byteLength + Buffer.byteLength(id, 'utf8') * 2;
+  const limitProvider: WorkflowUpdateLimitProvider = () => ({
+    ...defaultWorkflowUpdateLimits,
+    maxInFlightUpdatePayloads: payloadLimit,
+  });
+
+  await withLongPollDriver('updates-payload-limit', async driver => {
+    await driver.startAndComplete(workflowId, []);
+    await expectRpcError(
+      driver.rpc('updateWorkflowExecution', request),
+      status.RESOURCE_EXHAUSTED,
+      /limit on total payload size of in-flight updates/,
+    );
+    assert.deepEqual(await driver.historyNames(workflowId), IDLE_HISTORY,
+      'an Update rejected at the payload limit is not admitted');
+  }, limitProvider);
+});
+
+test('a new Update fails fast while repeated Workflow Task failures leave the workflow unready', async () => {
+  await withDriver('updates-task-failures', async driver => {
+    const workflowId = 'wf-task-failures';
+    const taskQueue = `${workflowId}-queue`;
+    await driver.start(workflowId);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const task = await driver.pollWorkflowTask(taskQueue);
+      assert.equal(task.attempt, attempt);
+      await driver.rpc('respondWorkflowTaskFailed', {
+        taskToken: task.taskToken, identity: 'workflow-worker', cause: 1,
+      });
+    }
+
+    const historyBefore = await driver.historyNames(workflowId);
+    await expectRpcError(
+      driver.rpc('updateWorkflowExecution', updateRequest(workflowId, 'not-ready', ADMITTED)),
+      status.FAILED_PRECONDITION,
+      /Workflow Task in failed state/,
+    );
+    assert.deepEqual(await driver.historyNames(workflowId), historyBefore,
+      'an Update rejected while its workflow is unready is not admitted');
+  });
+});
+
+test('the in-flight payload limit counts resident Any-wrapped requests', async () => {
+  const workflowId = 'wf-payload-resident';
+  const existingId = 'existing-update';
+  const candidateId = 'candidate-update';
+  const existingRequest = updateRequest(workflowId, existingId, ADMITTED);
+  const candidateRequest = updateRequest(workflowId, candidateId, ADMITTED);
+  const requestTypeUrl = 'type.googleapis.com/temporal.api.update.v1.Request';
+  const existingRequestBytes = temporal.api.update.v1.Request.encode(
+    existingRequest.request as Temporal.api.update.v1.IRequest,
+  ).finish();
+  const residentRequestBytes = temporalProtoRoot.google.protobuf.Any.encode({
+    type_url: requestTypeUrl,
+    value: existingRequestBytes,
+  }).finish().byteLength;
+  const existingUsage = Buffer.byteLength(existingId, 'utf8') * 2 + residentRequestBytes;
+  const candidateUsage = temporal.api.update.v1.Request.encode(
+    candidateRequest.request as Temporal.api.update.v1.IRequest,
+  ).finish().byteLength + Buffer.byteLength(candidateId, 'utf8') * 2;
+  const limitProvider: WorkflowUpdateLimitProvider = () => ({
+    ...defaultWorkflowUpdateLimits,
+    maxInFlightUpdatePayloads: existingUsage + candidateUsage,
+  });
+
+  await withLongPollDriver('updates-payload-resident', async driver => {
+    await driver.startAndComplete(workflowId, []);
+    assert.equal((await driver.rpc('updateWorkflowExecution', existingRequest)).stage, ADMITTED);
+    await expectRpcError(
+      driver.rpc('updateWorkflowExecution', candidateRequest),
+      status.RESOURCE_EXHAUSTED,
+      /limit on total payload size of in-flight updates/,
+    );
+  }, limitProvider);
+});
+
+test('Update payload usage follows whether the registry retains the request after a history read', async () => {
+  const workflowId = 'wf-payload-recovered';
+  const recoveredId = 'recovered-update';
+  const request = updateRequest(workflowId, recoveredId, ADMITTED).request as Temporal.api.update.v1.IRequest;
+  const requestBytes = temporal.api.update.v1.Request.encode(request).finish();
+  const requestPayloadBytes = requestBytes.byteLength;
+  const idBytes = Buffer.byteLength(recoveredId, 'utf8');
+  const state = {
+    key: { namespaceId: 'test-namespace', workflowId, runId: 'test-run' },
+    updateId: recoveredId,
+    request,
+    stage: ADMITTED,
+  };
+  const summary = {
+    usage: { total: 1, inFlight: 1, payloadBytes: idBytes * 2 + requestPayloadBytes },
+    trackedUpdateStates: new Map([[recoveredId, {
+      stage: 'admitted' as const,
+      rejected: false,
+      requestPayloadBytes,
+    }]]),
+    localStates: [state],
+  };
+
+  await withLongPollDriver('updates-payload-recovered', async driver => {
+    const updateService = (driver.harness.service as unknown as {
+      updates: { workflowUpdateUsageFromSummary: (value: unknown) => { payloadBytes: number } };
+    }).updates;
+    assert.equal(updateService.workflowUpdateUsageFromSummary(summary).payloadBytes, idBytes * 2,
+      'a request restored from durable history does not consume registry payload bytes');
+
+    const residentSummary = {
+      ...summary,
+      localStates: [{ ...state, requestPayloadInRegistry: true }],
+    };
+    const wrappedRequestBytes = temporalProtoRoot.google.protobuf.Any.encode({
+      type_url: 'type.googleapis.com/temporal.api.update.v1.Request',
+      value: requestBytes,
+    }).finish().byteLength;
+    assert.equal(updateService.workflowUpdateUsageFromSummary(residentSummary).payloadBytes,
+      idBytes * 2 + wrappedRequestBytes,
+      'a request retained by the live registry includes its Any envelope');
+  });
+});
+
 test('an update the worker accepts and completes records ACCEPTED/COMPLETED events and returns the outcome to the waiting caller', async () => {
   await withLongPollDriver('updates-happy', async (driver, track) => {
     const { runId, taskQueue } = await driver.startAndComplete('wf-update', []);
@@ -183,6 +318,9 @@ test('an update the worker accepts and completes records ACCEPTED/COMPLETED even
     assert.equal(requests.length, 1);
     const request = requests[0]!;
     assert.equal(request.protocolInstanceId, 'set-1');
+    assert.equal(Number(request.eventId), Number(task.startedEventId) - 1,
+      'the update is sequenced immediately before the workflow task starts');
+    assert.equal(request.id, 'set-1/request');
     const decoded = decodeRequest(request);
     assert.equal(decoded.meta.updateId, 'set-1');
     assert.equal(decoded.input.name, 'setValue');
@@ -239,6 +377,9 @@ test('waitPolicy ACCEPTED returns at acceptance; the update completes in a later
     const polled = await driver.rpc('pollWorkflowExecutionUpdate', { updateRef });
     assert.equal(polled.stage, ACCEPTED, 'polling without a wait policy reports the current stage');
     assert.equal(polled.outcome, null);
+    assert.equal(polled.updateRef.updateId, 'two-step');
+    assert.equal(polled.updateRef.workflowExecution.workflowId, 'wf-accept');
+    assert.equal(polled.updateRef.workflowExecution.runId, runId);
 
     await driver.rpc('signalWorkflowExecution', {
       workflowExecution: { workflowId: 'wf-accept' }, signalName: 'finish', identity: 'client', requestId: 'signal-1',
@@ -285,6 +426,47 @@ test('a rejected update returns its failure outcome and its speculative workflow
     await expectRpcError(driver.rpc('pollWorkflowExecutionUpdate', {
       updateRef: { workflowExecution: { workflowId: 'wf-reject', runId }, updateId: 'bad-value' },
     }), status.NOT_FOUND);
+  });
+});
+
+test('an update can complete after the task delivery state is lost', async () => {
+  for (const useCommands of [true, false]) {
+    await withLongPollDriver(`updates-recovered-${useCommands}`, async (driver, track) => {
+      const { taskQueue } = await driver.startAndComplete('wf-recovered', []);
+      const update = track(driver.rpc('updateWorkflowExecution', updateRequest('wf-recovered', 'recovered', COMPLETED)));
+      const task = await driver.pollWorkflowTask(taskQueue);
+      const request = requestMessages(task)[0]!;
+      const states = (driver.harness.service as unknown as {
+        workflowUpdates: Map<string, { sentSequencingEventId?: number }>;
+      }).workflowUpdates;
+      for (const [key, state] of states) {
+        const { sentSequencingEventId: _sequence, ...recovered } = state;
+        states.set(key, recovered);
+      }
+      const messages = [acceptance(request), success('recovered', 'done')];
+      await driver.completeWorkflowTask(task, useCommands ? protocolCommands(...messages) : [], { messages });
+      assert.equal((await update).stage, COMPLETED);
+    });
+  }
+});
+
+test('polling an admitted update resolves the execution reference', async () => {
+  await withLongPollDriver('updates-poll-admitted', async (driver, track) => {
+    const { runId, taskQueue } = await driver.startAndComplete('wf-admitted', []);
+    const admitted = await driver.rpc('updateWorkflowExecution', updateRequest('wf-admitted', 'pending', ADMITTED));
+    const polled = await driver.rpc('pollWorkflowExecutionUpdate', {
+      updateRef: { workflowExecution: { workflowId: 'wf-admitted' }, updateId: 'pending' },
+    });
+    assert.equal(admitted.stage, ADMITTED);
+    assert.equal(polled.stage, ADMITTED);
+    assert.equal(polled.updateRef.workflowExecution.runId, runId);
+    const completion = track(driver.rpc('pollWorkflowExecutionUpdate', {
+      updateRef: admitted.updateRef, waitPolicy: { lifecycleStage: COMPLETED },
+    }));
+    const task = await driver.pollWorkflowTask(taskQueue);
+    const messages = [acceptance(requestMessages(task)[0]!), success('pending', 'done')];
+    await driver.completeWorkflowTask(task, protocolCommands(...messages), { messages });
+    assert.equal((await completion).stage, COMPLETED);
   });
 });
 
@@ -440,6 +622,7 @@ test('update-with-start starts the workflow and delivers the update on its first
       ['WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED']);
     const requests = requestMessages(task);
     assert.deepEqual(requests.map(message => message.protocolInstanceId), ['add-item']);
+    assert.equal(Number(requests[0]!.eventId), Number(task.startedEventId) - 1);
     const decoded = decodeRequest(requests[0]!);
     assert.equal(decoded.input.name, 'addItem');
     assert.deepEqual(decodePayloads(decoded.input.args), ['apple']);

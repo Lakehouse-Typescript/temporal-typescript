@@ -114,6 +114,8 @@ const transferTaskLeaseMs = 30_000;
 const timerLeaseOwner = `cassandra-timer-${randomUUID()}`;
 const timerLeaseMs = 30_000;
 const maxHistoryTaskPagesPerPass = 64;
+// Bound empty-shard reads so one queue cannot delay the other processors.
+const maxHistoryShardsPerPass = 32;
 
 interface CassandraHistoryTaskPageCursor {
   pageToken: string;
@@ -240,9 +242,11 @@ export class CassandraPrimaryTaskProcessing {
     const ownedShards = await this.host.shardCoordinator.ownedShardIds();
     if (ownedShards.length === 0) return result;
     const firstShard = this.matchingOutboxShardCursor % ownedShards.length;
-    this.matchingOutboxShardCursor = (firstShard + 1) % ownedShards.length;
-    for (let offset = 0; offset < ownedShards.length && result.scanned < limit; offset += 1) {
-      const shardId = ownedShards[(firstShard + offset) % ownedShards.length]!;
+    const shardScanLimit = Math.min(maxHistoryShardsPerPass, ownedShards.length);
+    for (let offset = 0; offset < shardScanLimit && result.scanned < limit; offset += 1) {
+      const shardIndex = (firstShard + offset) % ownedShards.length;
+      const shardId = ownedShards[shardIndex]!;
+      this.matchingOutboxShardCursor = (shardIndex + 1) % ownedShards.length;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       const afterTaskId = this.matchingOutboxTaskCursors.get(shardId) ?? 0n;
       const batch = await this.host.matchingOutbox.processShard(
@@ -297,11 +301,13 @@ export class CassandraPrimaryTaskProcessing {
     const ownedShards = await this.host.shardCoordinator.ownedShardIds();
     if (ownedShards.length === 0) return result;
     const firstShard = this.transferTaskShardCursor % ownedShards.length;
-    this.transferTaskShardCursor = (firstShard + 1) % ownedShards.length;
+    const shardScanLimit = Math.min(maxHistoryShardsPerPass, ownedShards.length);
     let pagesRead = 0;
-    for (let shardOffset = 0; shardOffset < ownedShards.length && result.scanned < limit &&
+    for (let shardOffset = 0; shardOffset < shardScanLimit && result.scanned < limit &&
       pagesRead < maxHistoryTaskPagesPerPass; shardOffset += 1) {
-      const shardId = ownedShards[(firstShard + shardOffset) % ownedShards.length]!;
+      const shardIndex = (firstShard + shardOffset) % ownedShards.length;
+      const shardId = ownedShards[shardIndex]!;
+      this.transferTaskShardCursor = (shardIndex + 1) % ownedShards.length;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       let dueIndexComplete: boolean;
       try {

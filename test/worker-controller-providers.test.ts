@@ -16,7 +16,7 @@ const context: WorkerControllerRequestContext = {
 const lambdaConfig = {
   arn: 'arn:aws:lambda:us-east-1:123456789012:function:worker',
   role: 'arn:aws:iam::123456789012:role/worker-controller',
-  role_external_id: 'external-id',
+  role_external_id: context.namespaceId,
 };
 
 async function withPatchedSends<T>(
@@ -44,7 +44,7 @@ test('Lambda configuration is rejected when the role can be assumed without the 
   try {
     const { assumeRoleInputs } = await withPatchedSends(
       async () => ({ Credentials: {} }),
-      () => assert.rejects(provider.validateConfig(lambdaConfig), /does not require an external ID/),
+      () => assert.rejects(provider.validateConfig(lambdaConfig, context), /does not require an external ID/),
     );
     assert.equal(assumeRoleInputs.length, 1);
     assert.equal(assumeRoleInputs[0]!.ExternalId, undefined, 'the probe must not present the external ID');
@@ -58,7 +58,7 @@ test('Lambda configuration is accepted when the trust policy demands the externa
   try {
     await withPatchedSends(
       async () => { throw Object.assign(new Error('not authorized'), { name: 'AccessDenied' }); },
-      () => provider.validateConfig(lambdaConfig),
+      () => provider.validateConfig(lambdaConfig, context),
     );
   } finally {
     provider.close();
@@ -70,7 +70,7 @@ test('Lambda configuration fails closed when external ID enforcement cannot be v
   try {
     await withPatchedSends(
       async () => { throw Object.assign(new Error('throttled'), { name: 'Throttling' }); },
-      () => assert.rejects(provider.validateConfig(lambdaConfig), /Unable to verify external ID enforcement/),
+      () => assert.rejects(provider.validateConfig(lambdaConfig, context), /Unable to verify external ID enforcement/),
     );
   } finally {
     provider.close();

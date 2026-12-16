@@ -73,6 +73,13 @@ function scheduleService(store: ScheduleStore) {
     store,
     config: {
       scheduleSpecMaxIterations: () => 10_000,
+      workflowExecutionLimitsForNamespace: () => ({
+        maximumSignalsPerExecution: 10_000,
+        blobSizeLimitWarnBytes: 512 * 1024,
+        blobSizeLimitErrorBytes: 2 * 1024 * 1024,
+        memoSizeLimitWarnBytes: 2 * 1024,
+        memoSizeLimitErrorBytes: 2 * 1024 * 1024,
+      }),
       chasmSchedulerTimeSkippingEnabledForNamespace: () => false,
       workflowTimeSkippingMaxSessionSkipCountForNamespace: () => 100,
     },
@@ -121,6 +128,23 @@ test('a created schedule is persisted through the store and described back', asy
     service.createSchedule({ namespace: 'default', scheduleId: 'nightly', schedule: structuredClone(hourly) }),
     (error: { code?: number }) => error.code === status.ALREADY_EXISTS,
   );
+});
+
+test('an empty schedule can be triggered without an automatic occurrence', async () => {
+  const { store, schedules } = fakeStore();
+  const { service, started } = scheduleService(store);
+  await service.createSchedule({
+    namespace: 'default', scheduleId: 'manual', schedule: { ...structuredClone(hourly), spec: {} },
+  });
+  assert.equal(schedules.get('manual')!.nextActionTime, null);
+  await service.patchSchedule({
+    namespace: 'default', scheduleId: 'manual', requestId: 'trigger', patch: { triggerImmediately: {} },
+  });
+  const due = schedules.get('manual')!;
+  assert.ok(due.nextActionTime !== null);
+  assert.equal(await service.processDueScheduleFromChasm(due, due.nextActionTime), 1);
+  assert.equal(started.length, 1);
+  assert.equal(schedules.get('manual')!.nextActionTime, null);
 });
 
 test('a due schedule starts its workflow through the processor callback and advances its record', async () => {

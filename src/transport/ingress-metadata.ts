@@ -2,6 +2,7 @@ import { ServerInterceptingCall, type Metadata, type ServerInterceptor } from '@
 import {
   internalRequestIdMetadataKey,
   internalWorkflowRuleScanJobIdMetadataKey,
+  internalWorkflowSourceMetadataKey,
 } from './internal-request-fields.js';
 
 /**
@@ -14,6 +15,7 @@ const internalMetadataKeys = new Set([
   'temporal-history-shard-hop',
   internalRequestIdMetadataKey,
   internalWorkflowRuleScanJobIdMetadataKey,
+  internalWorkflowSourceMetadataKey,
 ]);
 
 export function isInternalOnlyMetadataKey(name: string): boolean {

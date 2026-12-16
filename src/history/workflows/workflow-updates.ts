@@ -9,15 +9,16 @@
  * Mutates the service's workflowUpdates, workflowUpdateAdmissionQueues and workflowUpdateRecoveredRanges
  * maps and writes workflowUpdateRecoveryCheck.
  *
- * Ordering: admission is serialized per workflow by withWorkflowUpdateAdmissionLock (a promise chain in
- * workflowUpdateAdmissionQueues); recovery runs at most once at a time (from initialize() and its timer) and only
- * for shards this host owns.
+ * Ordering: admission is serialized per workflow by workflowWrites with the workflow's history writes, then by
+ * withWorkflowUpdateAdmissionLock (a promise chain in workflowUpdateAdmissionQueues) with other admissions. The
+ * caller waits for the requested lifecycle stage only after releasing both locks. Recovery runs at most once at a
+ * time (from initialize() and its timer) and only for shards this host owns.
  */
 import type { InternalIdentityField } from '../../transport/internal-request-fields.js';
 import type { temporal as Temporal } from '@temporalio/proto';
 import { status } from '@grpc/grpc-js';
 import type { temporal as temporalProtoTypes } from '@temporalio/proto';
-import { temporal } from '../../temporal-proto.js';
+import { temporal, temporalProtoRoot } from '../../temporal-proto.js';
 import type {
   WorkflowKey,
   WorkflowRecord,
@@ -33,6 +34,7 @@ import {
   finalizeWorkflowUpdateState,
   restoreWorkflowUpdateStates,
   workflowUpdateEntriesForWorkflow,
+  workflowUpdateSerializationContextSize,
   workflowUpdateStateFromHistory,
   workflowUpdateValuesForWorkflow,
   type WorkflowUpdateSnapshot,
@@ -57,7 +59,14 @@ import type {
   WorkflowUpdateHistoryUsageState as CachedWorkflowUpdateHistoryUsageState,
 } from '../history-read-cache.js';
 import { workflowUpdateAdmissionsFromHistory } from '../../persistence/workflow-update-admissions.js';
-import { type WorkflowUpdateUsage, historyState, workflowUpdateNotAdmittedError } from './workflow-service-support.js';
+import {
+  type WorkflowUpdateUsage,
+  historyState,
+  workflowClosingError,
+  workflowNotReady,
+  workflowTaskIsInFailedState,
+  workflowUpdateNotAdmittedError,
+} from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { monotonicNow } from '../../timers.js';
 
@@ -69,7 +78,7 @@ export type WorkflowUpdatesHost = Pick<WorkflowServiceHost,
   | 'speculativeWorkflowTasks' | 'validateWorkflowUpdateCallbacks' | 'workflowExecutionKey'
   | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowUpdateAdmissionQueues'
   | 'workflowUpdateHistoryState' | 'workflowUpdateLimitProvider' | 'workflowUpdateRecoveredRanges' | 'workflowUpdateRecoveryCheck'
-  | 'workflowUpdateRecoveryClosed' | 'workflowUpdates'
+  | 'workflowUpdateRecoveryClosed' | 'workflowUpdates' | 'workflowWrites'
 >;
 
 export class WorkflowUpdates {
@@ -115,9 +124,18 @@ export class WorkflowUpdates {
       throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution does not belong to firstExecutionRunId');
     }
 
-    const initialHistory = updateHistory.hasUpdateId ? await this.host.asyncStore.listHistory(key) : [];
     let currentRecord = await this.host.asyncStore.getWorkflow(key) ?? record;
+    if (currentRecord.status === 'paused') {
+      throw new RpcError(status.FAILED_PRECONDITION, 'Workflow is paused. Cannot update the workflow.');
+    }
+    const initialHistory = updateHistory.hasUpdateId ? await this.host.asyncStore.listHistory(key) : [];
     let state = this.workflowUpdateState(initialHistory, updateId, key, true);
+    if (!state && await workflowTaskIsInFailedState(currentRecord, key, this.host.asyncStore)) {
+      throw workflowNotReady('Unable to perform workflow execution update due to Workflow Task in failed state.');
+    }
+    if (!state && updateHistory.workflowCloseAttempted && updateHistory.workflowTaskState === 'started') {
+      throw workflowClosingError();
+    }
     let registeredWaiter = false;
     const storageKey = this.workflowUpdateKey(key, updateId);
     const releaseRegisteredWaiter = (): void => {
@@ -135,7 +153,21 @@ export class WorkflowUpdates {
       throw workflowUpdateNotAdmittedError(currentRecord);
     }
     if (!state) {
-      const admission = await this.admitWorkflowUpdate(key, updateId, updateRequest, requestedStage);
+      let admission: { state: WorkflowUpdateState; registeredWaiter: boolean };
+      try {
+        admission = await this.host.workflowWrites.run(key,
+          () => this.admitWorkflowUpdate(key, updateId, updateRequest, requestedStage));
+      } catch (error) {
+        if (error instanceof RpcError && error.code === status.NOT_FOUND && !explicitRunId) {
+          const successorRunId = await this.successorRunIdFromHistory(key);
+          if (successorRunId) {
+            return this.retryUpdateOnSuccessor(
+              request, successorRunId, successorHops, deadlineMonotonicMs, isCancelled, signal,
+            );
+          }
+        }
+        throw error;
+      }
       state = admission.state;
       registeredWaiter = admission.registeredWaiter;
       try {
@@ -210,7 +242,7 @@ export class WorkflowUpdates {
             request, successorRunId, successorHops, deadlineMonotonicMs, isCancelled, signal,
           );
         }
-        throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution closed before the update reached the requested stage');
+        throw workflowUpdateNotAdmittedError(currentRecord);
       }
       if (state.stage >= temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED) {
         this.host.workflowUpdates.delete(storageKey);
@@ -291,6 +323,15 @@ export class WorkflowUpdates {
         this.host.workflowUpdates.set(storageKey, existing);
         return this.registerWorkflowUpdateWaiter(key, updateId, existing, requestedStage);
       }
+      if (currentRecord.status === 'paused') {
+        throw new RpcError(status.FAILED_PRECONDITION, 'Workflow is paused. Cannot update the workflow.');
+      }
+      if (await workflowTaskIsInFailedState(currentRecord, key, this.host.asyncStore)) {
+        throw workflowNotReady('Unable to perform workflow execution update due to Workflow Task in failed state.');
+      }
+      if (historyState.workflowCloseAttempted && historyState.workflowTaskState === 'started') {
+        throw workflowClosingError();
+      }
       if (currentRecord.status !== 'running') throw workflowUpdateNotAdmittedError(currentRecord);
       const namespace = await this.host.asyncStore.getNamespaceById(currentRecord.namespaceId);
       const namespaceName = namespace?.name ?? currentRecord.namespaceId;
@@ -311,6 +352,7 @@ export class WorkflowUpdates {
         key,
         updateId,
         request,
+        requestPayloadInRegistry: true,
         admittedAt,
         stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
         ...(historyState.workflowTaskState === 'started' && historyState.lastWorkflowTaskStartedEventId !== undefined
@@ -617,6 +659,7 @@ export class WorkflowUpdates {
     const updateId = required(updateRef.updateId, 'updateRef.updateId');
     const execution = updateRef.workflowExecution;
     const { record } = await this.host.resolveExecutionAsync({ namespace: request.namespace, execution });
+    await this.host.assertWorkflowShardOwnership(record);
     if (record.status === 'paused') throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution is paused');
     const key = this.host.key(record);
     const requestedStage = this.updateWaitStage(request.waitPolicy?.lifecycleStage, false);
@@ -642,10 +685,11 @@ export class WorkflowUpdates {
       temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED,
       requestedStage,
     )) {
-      throw new RpcError(status.FAILED_PRECONDITION, 'Workflow execution closed before the update reached the requested stage');
+      throw workflowUpdateNotAdmittedError(currentRecord);
     }
     return {
       stage: state.stage,
+      updateRef: { workflowExecution: { workflowId: record.workflowId, runId: record.runId }, updateId },
       ...(state.outcome ? { outcome: state.outcome } : {}),
       ...(state.request?.propagatedNexusSerializationContext
         ? { propagatedNexusSerializationContext: state.request.propagatedNexusSerializationContext } : {}),
@@ -732,6 +776,14 @@ export class WorkflowUpdates {
     excludeUpdateId = '',
   ): WorkflowUpdateUsage {
     const usage = { ...summary.usage };
+    // History preserves requests that a reconstructed registry no longer holds.
+    if (summary.historyRequestPayloadBytes !== undefined) {
+      usage.payloadBytes -= summary.historyRequestPayloadBytes;
+    } else {
+      for (const state of summary.trackedUpdateStates.values()) {
+        if (!state.rejected && state.stage === 'admitted') usage.payloadBytes -= state.requestPayloadBytes;
+      }
+    }
     const admittedStage = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
       .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED;
     const acceptedStage = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
@@ -753,13 +805,13 @@ export class WorkflowUpdates {
         stage: nextStage,
         ...(admissionOrigin === undefined ? {} : { admissionOrigin }),
         rejected: Boolean(committedState.rejection ?? previous?.rejected),
-        requestPayloadBytes: nextStage === 'admitted'
-          ? committedState.request
-            ? temporal.api.update.v1.Request.encode(committedState.request).finish().byteLength
-            : previous?.requestPayloadBytes ?? 0
+        requestPayloadBytes: nextStage === 'admitted' && committedState.requestPayloadInRegistry && committedState.request
+          ? workflowUpdateRequestRegistrySize(committedState.request)
           : 0,
+        serializationContextBytes: committedState.request
+          ? workflowUpdateSerializationContextSize(committedState.request) : previous?.serializationContextBytes ?? 0,
       };
-      if (previous) adjustWorkflowUpdateUsage(usage, state.updateId, previous, -1);
+      if (previous) adjustWorkflowUpdateUsage(usage, state.updateId, { ...previous, requestPayloadBytes: 0 }, -1);
       adjustWorkflowUpdateUsage(usage, state.updateId, next, 1);
     }
     return usage;
@@ -810,6 +862,7 @@ export class WorkflowUpdates {
           ...existing,
           key,
           updateId,
+          ...(existing?.request ? {} : attrs?.acceptedRequest ? { request: attrs.acceptedRequest } : {}),
           stage: Math.max(existing?.stage ?? admittedStage, acceptedStage),
           acceptedEventId: Number(event.eventId),
         });
@@ -858,8 +911,9 @@ export class WorkflowUpdates {
       }
       const updateIdBytes = Buffer.byteLength(state.updateId, 'utf8');
       payloadBytes += updateIdBytes * 2;
-      if (state.stage === admittedStage && state.request) {
-        payloadBytes += temporal.api.update.v1.Request.encode(state.request).finish().byteLength;
+      payloadBytes += workflowUpdateSerializationContextSize(state.request);
+      if (state.stage === admittedStage && state.requestPayloadInRegistry && state.request) {
+        payloadBytes += workflowUpdateRequestRegistrySize(state.request);
       }
     }
     return { total, inFlight, payloadBytes };
@@ -889,7 +943,7 @@ export class WorkflowUpdates {
         throw new RpcError(status.INVALID_ARGUMENT, `Workflow Update request could not be encoded: ${String(error)}`);
       }
       const updateIdBytes = Buffer.byteLength(updateId, 'utf8');
-      if (usage.payloadBytes + requestBytes + updateIdBytes * 2 > limits.maxInFlightUpdatePayloads) {
+      if (usage.payloadBytes + requestBytes + updateIdBytes * 2 >= limits.maxInFlightUpdatePayloads) {
         throw new RpcError(status.RESOURCE_EXHAUSTED,
           `limit on total payload size of in-flight updates has been reached (${limits.maxInFlightUpdatePayloads} bytes)`);
       }
@@ -948,10 +1002,11 @@ export class WorkflowUpdates {
   pendingWorkflowUpdateMessages(
     key: WorkflowKey,
     history: Uint8Array[],
-    taskToken?: string,
+    taskToken: string,
+    sequencingEventId: number,
     useRecoveredStateOnly = false,
   ): Array<ProtoMessage<Temporal.api.protocol.v1.IMessage>> {
-    return pendingWorkflowUpdateMessages(this.host.workflowUpdates, key, history, taskToken, useRecoveredStateOnly);
+    return pendingWorkflowUpdateMessages(this.host.workflowUpdates, key, history, taskToken, sequencingEventId, useRecoveredStateOnly);
   }
 
   applyWorkflowUpdateMessages(
@@ -960,9 +1015,10 @@ export class WorkflowUpdates {
     firstEventId: number,
     key: WorkflowKey,
     workflowUpdateHistoryIndex?: WorkflowUpdateHistoryIndex,
+    taskSequencingEventId?: number,
   ): { events: Uint8Array[]; rejectedUpdateIds: string[] } {
     return applyWorkflowUpdateMessages(
-      this.host.workflowUpdates, messages, history, firstEventId, key, workflowUpdateHistoryIndex,
+      this.host.workflowUpdates, messages, history, firstEventId, key, workflowUpdateHistoryIndex, taskSequencingEventId,
     );
   }
 
@@ -1010,6 +1066,14 @@ export class WorkflowUpdates {
   }
 }
 
+function workflowUpdateRequestRegistrySize(request: Temporal.api.update.v1.IRequest): number {
+  const value = temporal.api.update.v1.Request.encode(request).finish();
+  return temporalProtoRoot.google.protobuf.Any.encode({
+    type_url: 'type.googleapis.com/temporal.api.update.v1.Request',
+    value,
+  }).finish().byteLength;
+}
+
 function adjustWorkflowUpdateUsage(
   usage: WorkflowUpdateUsage,
   updateId: string,
@@ -1023,6 +1087,7 @@ function adjustWorkflowUpdateUsage(
       usage.inFlight += direction;
     }
     usage.payloadBytes += direction * Buffer.byteLength(updateId, 'utf8') * 2;
+    usage.payloadBytes += direction * (state.serializationContextBytes ?? 0);
   }
   if (state.stage === 'admitted') {
     usage.payloadBytes += direction * state.requestPayloadBytes;

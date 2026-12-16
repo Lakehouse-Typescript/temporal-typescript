@@ -151,6 +151,13 @@ export function nexusOperationFailure(
   };
 }
 
+/** A canceled operation always carries a cancellation failure as its cause. */
+export function nexusCanceledFailure(cause: NexusFailure | undefined): NexusFailure {
+  if (cause?.canceledFailureInfo) return cause;
+  const fields = Object.fromEntries(Object.entries(cause ?? {}).filter(([key]) => !key.endsWith('FailureInfo') && key !== 'failureInfo'));
+  return { ...fields, message: cause?.message ?? 'Nexus operation canceled', canceledFailureInfo: {} };
+}
+
 function nexusFailureAtMostDepth(failure: NexusFailure, maxDepth: number): NexusFailure {
   const { cause: firstCause, ...rootFields } = failure;
   const root: NexusFailure = { ...rootFields };

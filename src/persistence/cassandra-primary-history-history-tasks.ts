@@ -464,8 +464,9 @@ export class CassandraPrimaryHistoryTaskQueue {
     kind: NewTask['kind'],
     owner: string,
     leaseMs: number,
+    shouldStop: () => boolean = () => false,
   ): Promise<LeasedTask | undefined> {
-    if (!namespaceId || !owner || !Number.isFinite(leaseMs) || leaseMs <= 0 || isMatchingTaskKind(kind) ||
+    if (shouldStop() || !namespaceId || !owner || !Number.isFinite(leaseMs) || leaseMs <= 0 || isMatchingTaskKind(kind) ||
       !await this.host.isLocalActiveNamespace(namespaceId)) return undefined;
     const now = Date.now();
     const boundedLeaseMs = Math.max(1_000, Math.floor(leaseMs));
@@ -478,6 +479,8 @@ export class CassandraPrimaryHistoryTaskQueue {
     const pageSize = 128;
 
     for (let offset = 0; offset < ownedShards.length; offset += 1) {
+      // A scan may span hundreds of shards. Stop between reads during shutdown.
+      if (shouldStop()) return undefined;
       const shardId = ownedShards[(firstShard + offset) % ownedShards.length]!;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       const cursorKey = JSON.stringify([shardId, kind, namespaceId, taskQueue]);

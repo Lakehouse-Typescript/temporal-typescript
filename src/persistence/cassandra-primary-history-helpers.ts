@@ -42,6 +42,7 @@ export function replicationNumber(value: unknown, field: string, minimum = 0): n
 }
 
 export interface CassandraWorkflowHistoryMutableStateUpdate {
+  transientWorkflowTaskHistory?: { attempt: number; events: Uint8Array[] } | null;
   stickyTaskQueueUpdate?: WorkflowStickyQueueUpdate | null;
   versioningRevisionNumber?: number;
   versioningTransition?: WorkflowVersioningTransitionUpdate;

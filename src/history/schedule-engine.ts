@@ -16,6 +16,10 @@ import type {
 type CalendarFieldName = 'second' | 'minute' | 'hour' | 'dayOfMonth' | 'month' | 'year' | 'dayOfWeek';
 type CalendarFields = Record<CalendarFieldName, number[]>;
 type Calendar = { fields: CalendarFields; yearSet: Set<number>; comment?: string };
+type ExclusionCalendar = {
+  fields: Omit<CalendarFields, 'year'>;
+  matchesYear: (year: number) => boolean;
+};
 
 /** A calendar written as cron-style field strings: a `CalendarSpec`, or the fields of a parsed cron string. */
 type SimpleCalendarInput = Partial<Record<CalendarFieldName | 'comment', string | null | undefined>>;
@@ -58,7 +62,7 @@ export type NormalizedScheduleSpec = Omit<ScheduleSpecMessage,
 };
 
 const fieldBounds = {
-  second: [0, 59], minute: [0, 59], hour: [0, 23], dayOfMonth: [1, 31], month: [1, 12], year: [1, 9999], dayOfWeek: [0, 6],
+  second: [0, 59], minute: [0, 59], hour: [0, 23], dayOfMonth: [1, 31], month: [1, 12], year: [2000, 2100], dayOfWeek: [0, 6],
 } as const;
 const maximumScheduleTimeExclusive = Date.UTC(fieldBounds.year[1] + 1, 0, 1);
 const maximumCalendarCommentBytes = 200;
@@ -619,7 +623,7 @@ function decimalFractionNanoseconds(fraction: string, unitNanoseconds: bigint): 
   return carry;
 }
 
-function parseScheduleDurationNanoseconds(value: string): bigint {
+export function parseScheduleDurationNanoseconds(value: string): bigint {
   const invalidDuration = (): never => invalid(`Invalid @every duration ${JSON.stringify(value)}`);
   let source = value;
   let negative = false;
@@ -706,22 +710,20 @@ function parseField(
     if (field === 'year' && defaultValue === 'all') return [];
     return defaultValue === 'all' ? Array.from({ length: max - min + 1 }, (_, index) => min + index) : [0];
   }
+  if (field === 'year' && value.trim() === '*') return [];
   const result = new Set<number>();
-  let matchesAllYears = false;
+  const allowedMax = field === 'dayOfWeek' ? 7 : max;
   for (const item of value.trim().split(',')) {
     if (item.indexOf('/') !== item.lastIndexOf('/')) invalid(`${field} has too many slashes`);
     const [rangePart, stepPart] = item.split('/');
-    const step = stepPart === undefined ? 1 : decimalInteger(stepPart);
-    if (!Number.isInteger(step) || step < 1) invalid(`Invalid ${field} step ${stepPart}`);
+    const parsedStep = stepPart === undefined ? 1 : decimalInteger(stepPart);
+    if (!Number.isInteger(parsedStep) || parsedStep < 1) invalid(`Invalid ${field} step ${stepPart}`);
+    const step = stepPart === undefined ? 1n : BigInt(stepPart);
     let start: number;
     let end: number;
     if (rangePart === '*') {
-      if (field === 'year' && stepPart === undefined) {
-        matchesAllYears = true;
-        continue;
-      }
       start = min;
-      end = max;
+      end = allowedMax;
     } else if (rangePart?.includes('-')) {
       const parts = rangePart.split('-');
       if (parts.length !== 2) invalid(`Invalid ${field} range ${rangePart}`);
@@ -729,19 +731,24 @@ function parseField(
       end = namedValue(parts[1]!, field);
     } else {
       start = namedValue(rangePart ?? '', field);
-      end = stepPart === undefined ? start : max;
+      end = stepPart === undefined ? start : allowedMax;
     }
-    const allowedMax = field === 'dayOfWeek' ? 7 : max;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < min || start > allowedMax || end < min || end > allowedMax || end < start) {
       invalid(`Invalid ${field} range ${rangePart}`);
     }
-    for (let current = start; current <= end; current += step) result.add(current);
+    // The server stores parsed steps in an int32 range. Sunday is normalized
+    // before that conversion, including the special case of a lone seven.
+    if (field === 'dayOfWeek' && end === 7) {
+      if (BigInt(7 - start) % step === 0n && (step > 1n || start > 1)) {
+        result.add(0);
+        if (start === 7) continue;
+      }
+      end = 6;
+    }
+    const storedStep = Number(BigInt.asIntN(32, step));
+    if (storedStep < 0) invalid(`Invalid ${field} step ${stepPart}`);
+    for (let current = start; current <= end; current += storedStep || 1) result.add(current);
   }
-  if (field === 'dayOfWeek' && result.has(7)) {
-    result.delete(7);
-    result.add(0);
-  }
-  if (matchesAllYears) return [];
   if (result.size === 0) invalid(`${field} must match at least one value`);
   return [...result].sort((a, b) => a - b);
 }
@@ -751,12 +758,14 @@ function structuredField(ranges: RangeMessage[] | null | undefined, field: keyof
   const [min, max] = fieldBounds[field];
   const result = new Set<number>();
   for (const range of ranges) {
+    if (!range || typeof range !== 'object') invalid(`Invalid structured ${field} range`);
     const start = Number(range.start ?? 0);
-    const rawEnd = Number(range.end ?? start);
+    const rawEnd = Number(range.end ?? 0);
     const end = rawEnd < start ? start : rawEnd;
     const step = Number(range.step ?? 1) || 1;
     const allowedMax = max;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || !Number.isInteger(step) || start < min || start > allowedMax || end < start || end > allowedMax || step < 1) {
+    if (!Number.isInteger(start) || !Number.isInteger(rawEnd) || !Number.isInteger(step) ||
+      start < min || start > allowedMax || (rawEnd !== 0 && rawEnd < start) || end > allowedMax || step < 1) {
       invalid(`Invalid structured ${field} range`);
     }
     for (let current = start; current <= end; current += step) result.add(current);
@@ -782,6 +791,10 @@ function calendarFromSimple(spec: SimpleCalendarInput): Calendar {
 }
 
 function calendarFromStructured(spec: StructuredCalendarSpecMessage): Calendar {
+  if (!spec || typeof spec !== 'object') invalid('Invalid structured calendar');
+  if (Buffer.byteLength(spec.comment ?? '', 'utf8') > maximumCalendarCommentBytes) {
+    invalid('invalid calendar spec: comment is too long');
+  }
   const fields: CalendarFields = {
     second: structuredField(spec.second, 'second'),
     minute: structuredField(spec.minute, 'minute'),
@@ -795,6 +808,45 @@ function calendarFromStructured(spec: StructuredCalendarSpecMessage): Calendar {
     fields,
     yearSet: new Set(fields.year),
     ...(spec.comment ? { comment: spec.comment } : {}),
+  };
+}
+
+// Keep stored exclusion ranges compact and bound the work needed to match them.
+function cleanExclusionCalendar(spec: StructuredCalendarSpecMessage): StructuredCalendarValue {
+  const ranges = (values: RangeMessage[] | null | undefined): ScheduleRangeValue[] => (values ?? []).map(range => {
+    const start = Number(range?.start ?? 0);
+    const end = Number(range?.end ?? 0);
+    const step = Number(range?.step ?? 0);
+    if ([start, end, step].some(value => !Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff)) {
+      invalid('Invalid structured exclusion range');
+    }
+    return { start, end: Math.max(start, end), step: step === 0 ? 1 : step };
+  });
+  return {
+    second: ranges(spec.second), minute: ranges(spec.minute), hour: ranges(spec.hour),
+    dayOfMonth: ranges(spec.dayOfMonth), month: ranges(spec.month), year: ranges(spec.year),
+    dayOfWeek: ranges(spec.dayOfWeek), comment: spec.comment ?? '',
+  };
+}
+
+function exclusionCalendarFromStructured(spec: StructuredCalendarSpecMessage): ExclusionCalendar {
+  const cleaned = cleanExclusionCalendar(spec);
+  const values = (ranges: ScheduleRangeValue[]): number[] => {
+    const result = new Set<number>();
+    for (const range of ranges) {
+      const end = Math.min(range.end, 63);
+      const step = Math.max(range.step, 1);
+      for (let value = Math.max(range.start, 0); value <= end; value += step) result.add(value);
+    }
+    return [...result];
+  };
+  return {
+    fields: {
+      second: values(cleaned.second), minute: values(cleaned.minute), hour: values(cleaned.hour),
+      dayOfMonth: values(cleaned.dayOfMonth), month: values(cleaned.month), dayOfWeek: values(cleaned.dayOfWeek),
+    },
+    matchesYear: year => cleaned.year.length === 0 || cleaned.year.some(range =>
+      year >= range.start && year <= range.end && (year - range.start) % Math.max(range.step, 1) === 0),
   };
 }
 
@@ -836,20 +888,16 @@ function parseCron(
     const separator = source.indexOf(' ');
     if (separator < 0) invalid('CronString has time zone but missing fields');
     const timezone = source.slice(0, separator);
-    timezoneDirective = timezone.slice(timezone.indexOf('=') + 1);
-    timezoneName = timezoneDirective;
-    timezoneExplicit = true;
+    timezoneDirective = timezone.slice(timezone.indexOf('=') + 1) || undefined;
+    if (timezoneDirective !== undefined) {
+      timezoneName = timezoneDirective;
+      timezoneExplicit = true;
+    }
     source = source.slice(separator + 1);
-  }
-  if (timezoneDirective !== undefined && scheduleTimezoneExplicit && scheduleTimezoneName !== timezoneDirective) {
-    invalid('CRON_TZ and timezoneName must agree');
   }
   const commentIndex = source.indexOf('#');
   const comment = commentIndex >= 0 ? source.slice(commentIndex + 1).trim() : '';
   if (commentIndex >= 0) source = source.slice(0, commentIndex).trim();
-  if (source.startsWith('@every') && !/^@every(?: |$)/.test(source)) {
-    invalid(`Invalid @every expression ${expression}`);
-  }
   if (source.startsWith('@every')) {
     const separator = source.indexOf(' ');
     if (separator < 0) invalid(`Invalid @every expression ${expression}`);
@@ -859,19 +907,21 @@ function parseCron(
     const phase = phaseSeparator < 0 ? undefined : intervalAndPhase.slice(phaseSeparator + 1);
     intervals.push(normalizeScheduleInterval(
       durationNanosecondsToProto(parseScheduleDurationNanoseconds(interval)),
-      durationNanosecondsToProto(phase === undefined ? 0n : parseScheduleDurationNanoseconds(phase)),
+      durationNanosecondsToProto(!phase ? 0n : parseScheduleDurationNanoseconds(phase)),
     ));
     return {
-      timezoneName,
-      timezoneExplicit,
-      ...(timezoneDirective === undefined ? {} : { timezoneDirective }),
+      timezoneName: scheduleTimezoneName,
+      timezoneExplicit: scheduleTimezoneExplicit,
     };
+  }
+  if (timezoneDirective !== undefined && scheduleTimezoneExplicit && scheduleTimezoneName !== timezoneDirective) {
+    invalid('CRON_TZ and timezoneName must agree');
   }
   const shorthand: Record<string, string> = {
     '@yearly': '0 0 0 1 1 * *', '@annually': '0 0 0 1 1 * *', '@monthly': '0 0 0 1 * * *',
     '@weekly': '0 0 0 * * 0 *', '@daily': '0 0 0 * * * *', '@midnight': '0 0 0 * * * *', '@hourly': '0 0 * * * * *',
   };
-  source = shorthand[source.toLowerCase()] ?? source;
+  source = shorthand[source] ?? source;
   const fields: string[] = [];
   const fieldPattern = /\S+/g;
   let fieldMatch: RegExpExecArray | null;
@@ -894,7 +944,8 @@ function parseCron(
 }
 
 export function normalizeScheduleSpec(input: ScheduleSpecMessage | null | undefined): NormalizedScheduleSpec {
-  if (!input || typeof input !== 'object') invalid('schedule.spec is required');
+  input ??= {};
+  if (typeof input !== 'object' || Array.isArray(input)) invalid('schedule.spec must be an object');
   const suppliedTimezoneData = input.timezoneData;
   if (suppliedTimezoneData?.length && !(suppliedTimezoneData instanceof Uint8Array)) {
     invalid('schedule.spec.timezoneData must be a byte array');
@@ -932,10 +983,12 @@ export function normalizeScheduleSpec(input: ScheduleSpecMessage | null | undefi
     invalid('invalid calendar spec: comment is too long');
   }
   const exclusions = [
-    ...(input.excludeStructuredCalendar ?? []).map(spec => calendarFromStructured(spec)),
-    ...(input.excludeCalendar ?? []).map(spec => calendarFromSimple(spec)),
+    ...(input.excludeStructuredCalendar ?? []).map(spec => {
+      calendarFromStructured(spec);
+      return cleanExclusionCalendar(spec);
+    }),
+    ...(input.excludeCalendar ?? []).map(spec => toStructured(calendarFromSimple(spec))),
   ];
-  if (calendars.length === 0 && intervals.length === 0) invalid('Schedule spec must include an interval, calendar, or cron expression');
   if (!timezoneData.length) {
     try { new Intl.DateTimeFormat('en-US', { timeZone: timezoneName }).format(0); }
     catch { invalid(`Invalid schedule timezone ${timezoneName}`); }
@@ -950,7 +1003,7 @@ export function normalizeScheduleSpec(input: ScheduleSpecMessage | null | undefi
     structuredCalendar: calendars.map(toStructured),
     cronString: [],
     calendar: [],
-    excludeStructuredCalendar: exclusions.map(toStructured),
+    excludeStructuredCalendar: exclusions,
     excludeCalendar: [],
     timezoneName,
     timezoneData,
@@ -992,6 +1045,14 @@ function localParts(milliseconds: number, timezone: ScheduleTimeZone): { year: n
 const formatters = new Map<string, Intl.DateTimeFormat>();
 const maximumCachedFormatters = 128;
 
+function wallTimeMilliseconds(parts: ReturnType<typeof localParts>): number {
+  return utcMilliseconds(parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second);
+}
+
+function timezoneOffsetMilliseconds(instant: number, timezone: ScheduleTimeZone): number {
+  return wallTimeMilliseconds(localParts(instant, timezone)) - Math.floor(instant / 1000) * 1000;
+}
+
 function matchesDate(calendar: Calendar, year: number, month: number, day: number, weekday: number): boolean {
   const fields = calendar.fields;
   return (fields.year.length === 0 || calendar.yearSet.has(year)) && fields.month.includes(month) &&
@@ -1000,6 +1061,7 @@ function matchesDate(calendar: Calendar, year: number, month: number, day: numbe
 
 function resolveLocalTime(year: number, month: number, day: number, hour: number, minute: number, second: number, timezone: ScheduleTimeZone): number[] {
   const localAsUtc = utcMilliseconds(year, month, day, hour, minute, second);
+  if (!timezone.tzif && timezone.name === 'UTC') return [localAsUtc];
   const offsets = new Set<number>();
   if (timezone.tzif) {
     for (const type of timezone.tzif.types) offsets.add(type.offsetSeconds * 1000);
@@ -1038,7 +1100,7 @@ function resolveLocalTime(year: number, month: number, day: number, hour: number
 function excludedAt(
   milliseconds: number,
   timezone: ScheduleTimeZone,
-  excludeCalendars: Calendar[],
+  excludeCalendars: ExclusionCalendar[],
 ): boolean {
   if (excludeCalendars.length === 0) return false;
   const parts = localParts(milliseconds, timezone);
@@ -1046,26 +1108,42 @@ function excludedAt(
 }
 
 function matchesExcludedLocalTime(
-  calendar: Calendar,
+  calendar: ExclusionCalendar,
   parts: { year: number; month: number; day: number; weekday: number; hour: number; minute: number; second: number },
 ): boolean {
-  return matchesDate(calendar, parts.year, parts.month, parts.day, parts.weekday) &&
+  return calendar.matchesYear(parts.year) && calendar.fields.month.includes(parts.month) &&
+    calendar.fields.dayOfMonth.includes(parts.day) && calendar.fields.dayOfWeek.includes(parts.weekday) &&
     calendar.fields.hour.includes(parts.hour) && calendar.fields.minute.includes(parts.minute) &&
     calendar.fields.second.includes(parts.second);
 }
 
-function nextCalendarTime(
+function nextCalendarTimeFromLocal(
   spec: ScheduleSpecMessage,
   after: number,
   limit: number,
   budget: ScheduleComputeBudget,
-  excludeCalendars: Calendar[],
+  excludeCalendars: ExclusionCalendar[],
+  timezone: ScheduleTimeZone,
+  afterLocal: ReturnType<typeof localParts>,
+  segment?: { offset: number; end: number },
 ): number[] {
-  const timezone = scheduleTimeZone(spec);
-  const afterLocal = localParts(after, timezone);
   const endTime = spec.endTime ? timestampMilliseconds(spec.endTime) : undefined;
-  if (endTime !== undefined && after >= endTime) return [];
-  const endLocal = endTime === undefined ? undefined : localParts(endTime, timezone);
+  if ((endTime !== undefined && after >= endTime) || (segment && after >= segment.end)) return [];
+  // The local clock at the end can be earlier than a valid time before a fall-back.
+  // Use the greatest possible offset for pruning and check the actual instant below.
+  const maximumOffset = segment?.offset ?? (timezone.tzif
+    ? Math.max(...timezone.tzif.types.map(type => type.offsetSeconds),
+      timezone.tzif.posix?.standardOffsetSeconds ?? -Infinity,
+      timezone.tzif.posix?.daylightOffsetSeconds ?? -Infinity) * 1000
+    : timezone.name === 'UTC' || endTime === undefined ? 0 : Math.max(
+      timezoneOffsetMilliseconds(endTime, timezone),
+      timezoneOffsetMilliseconds(Math.max(-62_135_596_800_000, endTime - 48 * 3_600_000), timezone),
+    ));
+  const localEndBound = endTime === undefined ? undefined : new Date(endTime + maximumOffset);
+  const endLocal = localEndBound === undefined ? undefined : {
+    year: localEndBound.getUTCFullYear(), month: localEndBound.getUTCMonth() + 1, day: localEndBound.getUTCDate(),
+    hour: localEndBound.getUTCHours(), minute: localEndBound.getUTCMinutes(), second: localEndBound.getUTCSeconds(),
+  };
   const calendars = (spec.structuredCalendar ?? []).map(calendar => calendarFromStructured(calendar));
   if (calendars.length === 0) return [];
   const found: number[] = [];
@@ -1077,14 +1155,15 @@ function nextCalendarTime(
     return years.length === 0 ? [] : [years[years.length - 1]!];
   });
   const calendarYearLimit = Math.min(fieldBounds.year[1], Math.max(cycleLimit, ...explicitYearLimits));
-  const yearLimit = endLocal ? Math.min(calendarYearLimit, endLocal.year) : calendarYearLimit;
+  const segmentYear = segment ? new Date(segment.end + segment.offset).getUTCFullYear() : calendarYearLimit;
+  const yearLimit = Math.min(calendarYearLimit, endLocal?.year ?? calendarYearLimit, segmentYear);
   for (let year = earliestYear; year <= yearLimit; year++) {
     for (const calendar of calendars) {
       countScheduleComputeIteration(budget);
       const calendarMatches = new Set<number>();
       const fields = calendar.fields;
       if (fields.year.length > 0 && !calendar.yearSet.has(year)) continue;
-      for (const month of fields.month) {
+      calendarDates: for (const month of fields.month) {
         if (year === earliestYear && month < afterLocal.month) continue;
         if (endLocal && year === endLocal.year && month > endLocal.month) continue;
         const daysInMonth = new Date(utcMilliseconds(year, month + 1, 0)).getUTCDate();
@@ -1104,10 +1183,15 @@ function nextCalendarTime(
                 if (endLocal && year === endLocal.year && month === endLocal.month && day === endLocal.day &&
                   hour === endLocal.hour && minute === endLocal.minute && second > endLocal.second) continue;
                 countScheduleComputeIteration(budget);
+                const segmentInstant = segment
+                  ? utcMilliseconds(year, month, day, hour, minute, second) - segment.offset : undefined;
+                if (segment && segmentInstant! >= segment.end) break calendarDates;
                 if (excludeCalendars.some(calendar => matchesExcludedLocalTime(calendar, {
                   year, month, day, weekday, hour, minute, second,
                 }))) continue;
-                for (const instant of resolveLocalTime(year, month, day, hour, minute, second, timezone)) {
+                const instants = segmentInstant === undefined
+                  ? resolveLocalTime(year, month, day, hour, minute, second, timezone) : [segmentInstant];
+                for (const instant of instants) {
                   if (instant <= after || (spec.startTime && instant < timestampMilliseconds(spec.startTime)) ||
                     (endTime !== undefined && instant > endTime)) continue;
                   if (calendarMatches.has(instant)) continue;
@@ -1124,12 +1208,95 @@ function nextCalendarTime(
             }
             if (calendarMatches.size >= limit) break;
           }
+          if (calendarMatches.size >= limit) break calendarDates;
         }
       }
     }
     if (found.length) break;
   }
   return found.sort((a, b) => a - b).slice(0, limit);
+}
+
+function nextTzifTransition(zone: TzifTimeZone, after: number, before: number): number | undefined {
+  let low = 0;
+  let high = zone.transitionTimes.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (zone.transitionTimes[middle]! * 1000 <= after) low = middle + 1;
+    else high = middle;
+  }
+  const explicit = zone.transitionTimes[low];
+  let next = explicit === undefined ? Infinity : explicit * 1000;
+  const posix = zone.posix;
+  if (posix?.startRule && posix.endRule && posix.daylightOffsetSeconds !== undefined && !posix.allYearDaylight) {
+    const lastExplicit = (zone.transitionTimes.at(-1) ?? -Infinity) * 1000;
+    const year = new Date(after).getUTCFullYear();
+    for (let candidateYear = year - 2; candidateYear <= year + 2; candidateYear++) {
+      for (const candidate of [
+        posixTransitionMilliseconds(candidateYear, posix.startRule, posix.standardOffsetSeconds),
+        posixTransitionMilliseconds(candidateYear, posix.endRule, posix.daylightOffsetSeconds),
+      ]) {
+        if (candidate > after && candidate > lastExplicit && candidate < next) next = candidate;
+      }
+    }
+  }
+  return next < before ? next : undefined;
+}
+
+function nextCalendarTime(
+  spec: ScheduleSpecMessage,
+  after: number,
+  budget: ScheduleComputeBudget,
+  excludeCalendars: ExclusionCalendar[],
+): number[] {
+  if (!spec.structuredCalendar?.length) return [];
+  const timezone = scheduleTimeZone(spec);
+  const afterLocal = localParts(after, timezone);
+  const normal = (): number[] => nextCalendarTimeFromLocal(spec, after, 1, budget, excludeCalendars, timezone, afterLocal);
+  if (!timezone.tzif && timezone.name === 'UTC') return normal();
+
+  const probe = Math.floor(after / 1000) * 1000 + 48 * 3_600_000;
+  if (timezone.tzif) {
+    const zone = timezone.tzif;
+    let position = after;
+    let cursor = after;
+    let positionLocal = afterLocal;
+    while (cursor < probe) {
+      const transition = nextTzifTransition(zone, cursor, probe);
+      if (transition === undefined) break;
+      const offset = tzifOffsetAt(zone, cursor) * 1000;
+      const result = nextCalendarTimeFromLocal(spec, position, 1, budget, excludeCalendars, timezone,
+        positionLocal, { offset, end: transition });
+      if (result.length) return result;
+      if (spec.endTime && transition > timestampMilliseconds(spec.endTime)) return [];
+      countScheduleComputeIteration(budget);
+      position = transition - 1;
+      positionLocal = localParts(transition, timezone);
+      cursor = transition;
+    }
+    return nextCalendarTimeFromLocal(spec, position, 1, budget, excludeCalendars, timezone, positionLocal);
+  }
+
+  // Split a fall-back into chronological segments so both copies of a wall time
+  // are considered in UTC order.
+  const offsetAt = (instant: number): number => timezoneOffsetMilliseconds(instant, timezone);
+  const currentOffset = wallTimeMilliseconds(afterLocal) - Math.floor(after / 1000) * 1000;
+  const futureOffset = offsetAt(probe);
+  if (futureOffset >= currentOffset) return normal();
+  let low = Math.floor(after / 1000);
+  let high = probe / 1000;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (offsetAt(middle * 1000) === currentOffset) low = middle;
+    else high = middle;
+  }
+  const transition = high * 1000;
+  const first = nextCalendarTimeFromLocal(spec, after, 1, budget, excludeCalendars, timezone, afterLocal,
+    { offset: currentOffset, end: transition });
+  if (first.length) return first;
+  const second = nextCalendarTimeFromLocal(spec, after, 1, budget, excludeCalendars, timezone,
+    localParts(transition, timezone), { offset: futureOffset, end: probe });
+  return second.length ? second : normal();
 }
 
 interface ScheduleInterval {
@@ -1150,7 +1317,8 @@ function scheduleInterval(entry: IntervalSpecMessage): ScheduleInterval {
 function nextIntervalTime(interval: ScheduleInterval, after: number): bigint {
   const afterSeconds = BigInt(Math.floor(after / 1000));
   const deltaSeconds = afterSeconds - interval.phaseSeconds;
-  const steps = floorDivide(deltaSeconds, interval.intervalSeconds) + 1n;
+  // The server uses signed integer division, which truncates toward zero.
+  const steps = deltaSeconds / interval.intervalSeconds + 1n;
   return steps * interval.intervalSeconds + interval.phaseSeconds;
 }
 
@@ -1163,30 +1331,43 @@ export function nextScheduleTime(
   if (!spec) invalid('schedule.spec is required');
   validateScheduleSearchTime(after, 'Schedule time');
   const timezone = scheduleTimeZone(spec);
-  const excludeCalendars = (spec.excludeStructuredCalendar ?? []).map(calendar => calendarFromStructured(calendar));
-  const startTime = spec.startTime ? timestampMilliseconds(spec.startTime) : 0;
+  const excludeCalendars = (spec.excludeStructuredCalendar ?? []).map(exclusionCalendarFromStructured);
+  // The server treats an unset start time as the Unix epoch.
+  // Schedule matching has second resolution, including its start boundary.
+  const startTime = spec.startTime ? Math.floor(timestampMilliseconds(spec.startTime) / 1000) * 1000 : 0;
   const endTime = spec.endTime ? timestampMilliseconds(spec.endTime) : undefined;
   const cursor = Math.max(after, startTime - 1);
   if (endTime !== undefined && cursor >= endTime) return undefined;
-  const intervalCandidates = (spec.interval ?? []).map(entry => {
-    countScheduleComputeIteration(budget);
-    const interval = scheduleInterval(entry);
-    let nextSeconds = nextIntervalTime(interval, cursor);
-    let next = Number(nextSeconds) * 1000;
-    while (endTime === undefined || next <= endTime) {
+  const intervals = (spec.interval ?? []).map(scheduleInterval);
+  // With several calendars, compare their nominal times before applying exclusions.
+  // One calendar may be entirely excluded while another has a valid earlier match.
+  const calendarExclusions = (spec.structuredCalendar?.length ?? 0) > 1 ? [] : excludeCalendars;
+  let position = cursor;
+  while (true) {
+    let nextInterval: number | undefined;
+    for (const interval of intervals) {
       countScheduleComputeIteration(budget);
-      if (next >= startTime && !excludedAt(next, timezone, excludeCalendars)) break;
-      nextSeconds = nextIntervalTime(interval, next);
-      next = Number(nextSeconds) * 1000;
+      const candidate = Number(nextIntervalTime(interval, position)) * 1000;
+      if (candidate < startTime || candidate >= maximumScheduleTimeExclusive ||
+        (endTime !== undefined && candidate > endTime)) continue;
+      if (nextInterval === undefined || candidate < nextInterval) nextInterval = candidate;
     }
-    return next;
-  });
-  const candidates = [
-    ...nextCalendarTime(spec, cursor, 1, budget, excludeCalendars),
-    ...intervalCandidates,
-  ].filter(value => value < maximumScheduleTimeExclusive && value > after &&
-    value >= startTime && (endTime === undefined || value <= endTime));
-  return candidates.length ? Math.min(...candidates) : undefined;
+
+    // A calendar only needs to be searched through the next interval occurrence.
+    const calendarEnd = nextInterval !== undefined && (endTime === undefined || nextInterval < endTime)
+      ? { seconds: nextInterval / 1000 } : spec.endTime ?? null;
+    const calendarTime = nextCalendarTime({ ...spec, startTime: null, endTime: calendarEnd },
+      position, budget, calendarExclusions)[0];
+    if (calendarTime !== undefined) {
+      if (calendarTime >= maximumScheduleTimeExclusive) return undefined;
+      if (!excludedAt(calendarTime, timezone, excludeCalendars)) return calendarTime;
+      position = calendarTime;
+      continue;
+    }
+    if (nextInterval === undefined) return undefined;
+    if (!excludedAt(nextInterval, timezone, excludeCalendars)) return nextInterval;
+    position = nextInterval;
+  }
 }
 
 export function matchingScheduleTimes(
@@ -1210,8 +1391,18 @@ export function matchingScheduleTimes(
   return result;
 }
 
+function nextRawScheduleTime(spec: ScheduleSpecMessage, after: number): number | undefined {
+  const calendarTimes = nextCalendarTime({ ...spec, startTime: null, endTime: null }, after, createScheduleComputeBudget(), []);
+  let next = calendarTimes[0];
+  for (const entry of spec.interval ?? []) {
+    const candidate = Number(nextIntervalTime(scheduleInterval(entry), after)) * 1000;
+    if (Number.isFinite(candidate) && (next === undefined || candidate < next)) next = candidate;
+  }
+  return next;
+}
+
 export function jitteredScheduleTime(
-  spec: Pick<ScheduleSpecMessage, 'jitter'> | null | undefined,
+  spec: ScheduleSpecMessage | null | undefined,
   scheduledTime: number,
   nextScheduledTime?: number,
   seed = '',
@@ -1222,10 +1413,16 @@ export function jitteredScheduleTime(
   const jitterMilliseconds = Math.trunc(seconds * 1000 + nanos / 1_000_000);
   if (jitterMilliseconds <= 0) return scheduledTime;
 
+  // The next nominal time bounds jitter even when that time is excluded or
+  // falls beyond the schedule's end.
+  const following = spec && (spec.excludeStructuredCalendar?.length || spec.endTime || nextScheduledTime === undefined)
+    ? nextRawScheduleTime(spec, scheduledTime)
+    : nextScheduledTime;
+
   const maxJitterMilliseconds = Math.min(
     0xffff_ffff,
     jitterMilliseconds,
-    nextScheduledTime === undefined ? jitterMilliseconds : Math.max(0, nextScheduledTime - scheduledTime),
+    following === undefined ? jitterMilliseconds : Math.max(0, following - scheduledTime),
   );
   if (maxJitterMilliseconds <= 0) return scheduledTime;
 

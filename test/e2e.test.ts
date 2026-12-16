@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { status } from '@grpc/grpc-js';
 import { temporal } from '../src/temporal-proto.js';
 import {
+  adminClient,
   availableBackends,
   eventually,
   launchServer,
+  operatorClient,
   temporaryDataDirectory,
   workflowClient,
   type RpcResponse,
   type ServerProcess,
   type WorkflowClient,
 } from './support/server-process.js';
+import { jsonPayload } from './support/workflow-driver.js';
 
 const { CommandType, EventType, WorkflowExecutionStatus } = temporal.api.enums.v1;
 const POLL_TIMEOUT_MS = 70_000;
@@ -157,6 +161,90 @@ for (const backend of availableBackends()) {
       data.remove();
     });
 
+    test('exposes transient workflow task retries and completes them with contiguous history', async () => {
+      const runId = await harness.startWorkflow('task-retry', 'task-retry-queue');
+      const first = await harness.pollWorkflowTask('task-retry-queue');
+      await harness.client.call('respondWorkflowTaskFailed', {
+        namespace: harness.namespace, taskToken: first.taskToken, cause: 1, identity: 'e2e-worker',
+      });
+      const queued = await harness.history('task-retry', runId);
+      assert.equal(queued.at(-1)?.eventType, EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED);
+      assert.equal(queued.at(-1)?.workflowTaskScheduledEventAttributes?.attempt, 2);
+      const retry = await harness.pollWorkflowTask('task-retry-queue');
+      assert.equal(retry.attempt, 2);
+      const started = await harness.history('task-retry', runId);
+      assert.equal(started.at(-1)?.eventType, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED);
+      await harness.completeWorkflowTask(retry, [completeWorkflow]);
+      const closed = await harness.history('task-retry', runId);
+      assert.equal(closed.at(-1)?.eventType, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED);
+      assertEventReferences(closed);
+    });
+
+    test('persists delayed Cron Workflow runs and their successors', async () => {
+      const workflowId = 'cron-workflow';
+      const queue = 'cron-workflow-tq';
+      const runId = await harness.startWorkflow(workflowId, queue, { cronSchedule: '@every 1s' });
+      const initial = await harness.history(workflowId, runId);
+      assert.equal(initial[0]!.eventType, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
+      assert.equal(numeric(initial[0]!.workflowExecutionStartedEventAttributes.firstWorkflowTaskBackoff.seconds), 1);
+      const task = await harness.pollWorkflowTask(queue);
+      await harness.completeWorkflowTask(task, [completeWorkflow]);
+      const completed = eventsOfType(await harness.history(workflowId, runId),
+        EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)[0]!;
+      const nextRunId = String(completed.workflowExecutionCompletedEventAttributes.newExecutionRunId);
+      assert.ok(nextRunId);
+      try {
+        const next = (await harness.history(workflowId, nextRunId))[0]!.workflowExecutionStartedEventAttributes;
+        assert.equal(next.continuedExecutionRunId, runId);
+        assert.equal(next.cronSchedule, '@every 1s');
+        const info = (await harness.describe(workflowId, nextRunId)).workflowExecutionInfo;
+        assert.ok(info.executionTime);
+      } finally {
+        await harness.client.call('terminateWorkflowExecution', {
+          namespace: harness.namespace, workflowExecution: { workflowId, runId: nextRunId },
+        });
+      }
+    });
+
+    test('refreshes a workflow task with a fractional timeout', async () => {
+      const workflowId = 'fractional-task-timeout';
+      const runId = await harness.startWorkflow(workflowId, 'fractional-task-queue', {
+        workflowTaskTimeout: { seconds: 10, nanos: 500_000 },
+      });
+      await harness.pollWorkflowTask('fractional-task-queue');
+      const namespace = await harness.client.call('describeNamespace', { namespace: harness.namespace });
+      const admin = adminClient(server!.adminAddress);
+      try {
+        await admin.call('refreshWorkflowTasks', {
+          namespaceId: namespace.namespaceInfo.id, execution: { workflowId, runId },
+        });
+        await harness.client.call('terminateWorkflowExecution', {
+          namespace: harness.namespace, workflowExecution: { workflowId, runId },
+        });
+      } finally {
+        admin.close();
+      }
+    });
+
+    test('preserves a signal received while a transient workflow task is running', async () => {
+      const runId = await harness.startWorkflow('retry-signal', 'retry-signal-queue');
+      const first = await harness.pollWorkflowTask('retry-signal-queue');
+      await harness.client.call('respondWorkflowTaskFailed', {
+        namespace: harness.namespace, taskToken: first.taskToken, cause: 1,
+      });
+      const retry = await harness.pollWorkflowTask('retry-signal-queue');
+      await harness.client.call('signalWorkflowExecution', {
+        namespace: harness.namespace, workflowExecution: { workflowId: 'retry-signal', runId }, signalName: 'wake',
+      });
+      await harness.completeWorkflowTask(retry, []);
+      const followUp = await harness.pollWorkflowTask('retry-signal-queue');
+      await harness.completeWorkflowTask(followUp, [completeWorkflow]);
+      const closed = await harness.history('retry-signal', runId);
+      assert.equal(closed.filter(event => event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED).length, 1);
+      assert.equal(closed.at(-1)?.eventType, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED);
+      assertEventReferences(closed);
+    });
+
     test('runs an activity and records consistent event references', async () => {
       const runId = await harness.startWorkflow('activity-workflow', 'activity-wf');
       const first = await harness.pollWorkflowTask('activity-wf');
@@ -227,6 +315,121 @@ for (const backend of availableBackends()) {
       } while (nextPageToken?.length && pages < 10);
       assert.deepEqual([...seen].sort(), ids);
       assert.ok(pages >= ids.length, 'page size 1 needs one page per execution');
+    });
+
+    test('queries and orders custom search attributes', async () => {
+      const operator = operatorClient(server!.frontendAddress);
+      const types = temporal.api.enums.v1.IndexedValueType;
+      try {
+        await operator.call('addSearchAttributes', {
+          namespace: 'e2e',
+          searchAttributes: {
+            CustomerId: types.INDEXED_VALUE_TYPE_KEYWORD,
+            Priority: types.INDEXED_VALUE_TYPE_INT,
+            Vip: types.INDEXED_VALUE_TYPE_BOOL,
+            Tags: types.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+          },
+        });
+      } finally {
+        operator.close();
+      }
+      const attributes = (fields: Record<string, unknown>) => ({
+        indexedFields: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, jsonPayload(value)])),
+      });
+      await harness.startWorkflow('search-a', 'search-tq', {
+        searchAttributes: attributes({ CustomerId: 'c1', Priority: 1, Vip: true, Tags: ['x', 'y'] }),
+      });
+      await harness.startWorkflow('search-b', 'search-tq', {
+        searchAttributes: attributes({ CustomerId: 'c2', Priority: 5, Vip: false, Tags: ['y'] }),
+      });
+      await harness.startWorkflow('search-none', 'search-tq');
+      const count = await eventually(
+        () => harness.client.call('countWorkflowExecutions', { namespace: 'e2e', query: "TaskQueue = 'search-tq'" }),
+        response => numeric(response.count) === 3,
+        backend.name === 'cassandra' ? 60_000 : 20_000,
+      );
+      assert.equal(numeric(count.count), 3);
+      const matching = async (expression: string): Promise<string[]> => {
+        // Visibility requests share a per-namespace rate limit.
+        await new Promise(resolve => setTimeout(resolve, 120));
+        const page = await harness.client.call('listWorkflowExecutions', {
+          namespace: 'e2e', query: `TaskQueue = 'search-tq' AND ${expression}`,
+        });
+        return (page.executions ?? []).map((entry: RpcResponse) => entry.execution.workflowId as string).sort();
+      };
+      const cases: Array<[string, string[]]> = [
+        ["CustomerId = 'c1'", ['search-a']],
+        ["CustomerId != 'c1'", ['search-b', 'search-none']],
+        ["CustomerId NOT IN ('c1')", ['search-b', 'search-none']],
+        ["CustomerId NOT STARTS_WITH 'c1'", ['search-b', 'search-none']],
+        ['Priority BETWEEN 0 AND 4', ['search-a']],
+        ['Vip = true', ['search-a']],
+        ["Tags != 'y'", ['search-none']],
+        ["CustomerId != 'c1' AND Priority != 1", ['search-b', 'search-none']],
+      ];
+      for (const [expression, expected] of cases) assert.deepEqual(await matching(expression), expected, expression);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const ordered = await harness.client.call('listWorkflowExecutions', {
+        namespace: 'e2e', query: "TaskQueue = 'search-tq' AND Priority IS NOT NULL ORDER BY Priority DESC",
+      });
+      assert.deepEqual((ordered.executions ?? []).map((entry: RpcResponse) => entry.execution.workflowId),
+        ['search-b', 'search-a']);
+    });
+
+    test('queries a terminated execution after its first completed task', async () => {
+      const runId = await harness.startWorkflow('query-terminated', 'query-terminated-tq');
+      const first = await harness.pollWorkflowTask('query-terminated-tq');
+      await harness.completeWorkflowTask(first, []);
+      const terminate = async (workflowId: string) => harness.client.call('terminateWorkflowExecution', {
+        namespace: 'e2e', workflowExecution: { workflowId }, reason: 'test', identity: 'e2e',
+      });
+      await terminate('query-terminated');
+      const pending = harness.client.call('queryWorkflow', {
+        namespace: 'e2e', execution: { workflowId: 'query-terminated' }, query: { queryType: 'state' },
+        queryRejectCondition: temporal.api.enums.v1.QueryRejectCondition.QUERY_REJECT_CONDITION_NONE,
+      }, POLL_TIMEOUT_MS);
+      void pending.catch(() => undefined);
+      const task = await harness.client.call('pollWorkflowTaskQueue', {
+        namespace: 'e2e', taskQueue: { name: 'query-terminated-tq' }, identity: 'e2e-workflow-worker',
+      }, POLL_TIMEOUT_MS);
+      assert.equal(task.query?.queryType, 'state');
+      await harness.client.call('respondQueryTaskCompleted', {
+        namespace: 'e2e', taskToken: task.taskToken,
+        completedType: temporal.api.enums.v1.QueryResultType.QUERY_RESULT_TYPE_ANSWERED,
+        queryResult: { payloads: [jsonPayload('last state')] },
+      });
+      const response = await pending;
+      assert.equal(response.link?.workflow?.runId, runId);
+      assert.equal(response.link?.workflow?.reason, 'Query processed');
+
+      await harness.startWorkflow('query-early', 'query-early-tq');
+      await terminate('query-early');
+      await assert.rejects(harness.client.call('queryWorkflow', {
+        namespace: 'e2e', execution: { workflowId: 'query-early' }, query: { queryType: 'state' },
+      }), { code: status.FAILED_PRECONDITION });
+    });
+
+    test('queries report a delayed or repeatedly failing workflow task', async () => {
+      await harness.startWorkflow('query-delayed', 'query-delayed-tq', { workflowStartDelay: { seconds: 30 } });
+      const query = (workflowId: string) => harness.client.call('queryWorkflow', {
+        namespace: 'e2e', execution: { workflowId }, query: { queryType: 'state' },
+      }, 5_000);
+      await assert.rejects(query('query-delayed'), {
+        code: status.FAILED_PRECONDITION, details: 'Workflow task is not scheduled yet.',
+      });
+
+      await harness.startWorkflow('query-failing', 'query-failing-tq');
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const task = await harness.pollWorkflowTask('query-failing-tq');
+        assert.equal(task.attempt, attempt);
+        await harness.client.call('respondWorkflowTaskFailed', {
+          namespace: 'e2e', taskToken: task.taskToken, identity: 'e2e-workflow-worker', cause: 1,
+        });
+      }
+      await assert.rejects(query('query-failing'), {
+        code: status.FAILED_PRECONDITION, details: 'Unable to query workflow due to Workflow Task in failed state.',
+      });
+      await harness.completeWorkflowTask(await harness.pollWorkflowTask('query-failing-tq'), []);
     });
 
     test('fires a durable timer', async () => {

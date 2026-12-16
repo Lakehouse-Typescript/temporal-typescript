@@ -22,7 +22,7 @@ export interface WorkflowQueryRow {
 
 /** Members of the owning store that this component reads; see SQLiteEventStoreHost. */
 export type SQLiteWorkflowQueryStoreHost = Pick<SQLiteEventStoreHost,
-  'db' | 'statement' | 'assertNamespaceCanProgress' | 'insertTask' | 'getWorkflow' | 'listHistoryPageReverse' | 'statements'
+  'db' | 'statement' | 'assertNamespaceCanProgress' | 'insertTask' | 'getWorkflow' | 'listHistoryPageReverse' | 'statements' | 'eventStore'
 >;
 
 export class SQLiteWorkflowQueryStore {
@@ -36,19 +36,22 @@ export class SQLiteWorkflowQueryStore {
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): WorkflowQueryEnqueueResult {
     this.host.assertNamespaceCanProgress(key.namespaceId);
     return this.host.db.transaction((): WorkflowQueryEnqueueResult => {
       const workflow = this.host.getWorkflow(key);
       if (!workflow) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
-      if (workflow.status === 'terminated') return 'workflow-terminated';
+      if (workflow.status === 'terminated' && !allowTerminated) return 'workflow-terminated';
       let createStandaloneTask = createQueryTask === true;
       if (createQueryTask === 'when-needed') {
         if (workflow.status !== 'running') {
           createStandaloneTask = true;
         } else {
           const cachedSummaryIsCurrent = historySummary !== undefined &&
-            historySummary.throughEventId === workflow.nextEventId - 1;
+            historySummary.throughEventId === workflow.nextEventId - 1 &&
+            historySummary.historyReadVersion !== undefined &&
+            historySummary.historyReadVersion === this.host.eventStore.getWorkflowHistoryReadVersion(key);
           if (cachedSummaryIsCurrent) {
             createStandaloneTask = shouldCreateStandaloneWorkflowQueryTaskFromSummary(
               createQueryTask, workflow.status, historySummary,
@@ -68,11 +71,26 @@ export class SQLiteWorkflowQueryStore {
           }
         }
       }
-      this.host.db.prepare(`
-        INSERT INTO workflow_queries(query_id, namespace_id, workflow_id, run_id, query_data, expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(queryId, key.namespaceId, key.workflowId, key.runId, Buffer.from(queryData), expiresAt, Date.now());
-      if (createStandaloneTask) {
+      const existing = allowTerminated ? this.host.db.prepare(`SELECT namespace_id, workflow_id, run_id, query_data, state
+        FROM workflow_queries WHERE query_id = ?`).get(queryId) as {
+          namespace_id: string; workflow_id: string; run_id: string; query_data: Buffer; state: string;
+        } | undefined : undefined;
+      if (existing && (existing.namespace_id !== key.namespaceId || existing.workflow_id !== key.workflowId ||
+        existing.run_id !== key.runId || !existing.query_data.equals(Buffer.from(queryData)))) {
+        throw new Error(`Workflow Query ${queryId} already exists with different request data`);
+      }
+      if (existing && existing.state !== 'pending') return 'enqueued';
+      if (!existing) {
+        this.host.db.prepare(`
+          INSERT INTO workflow_queries(query_id, namespace_id, workflow_id, run_id, query_data, expires_at, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(queryId, key.namespaceId, key.workflowId, key.runId, Buffer.from(queryData), expiresAt, Date.now());
+      }
+      const queued = existing && createStandaloneTask && this.host.db.prepare(`SELECT 1 FROM tasks
+        WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?
+          AND task_kind = 'workflow-query' AND state IN ('queued', 'leased') LIMIT 1`)
+        .get(queryId, key.namespaceId, key.workflowId, key.runId);
+      if (createStandaloneTask && !queued) {
         this.host.insertTask({ ...key, kind: 'workflow-query', taskQueue, scheduledEventId: 0, queryId });
       }
       return 'enqueued';

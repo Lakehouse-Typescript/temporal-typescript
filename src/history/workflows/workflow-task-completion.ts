@@ -42,7 +42,6 @@ import {
   indexWorkflowUpdateHistory,
   workflowProtocolMessageTypeUrl,
   type WorkflowUpdateHistoryIndex,
-  type WorkflowUpdateHistoryIndexProvider,
 } from '../workflow-update-protocol.js';
 import {
   historyEventType,
@@ -56,6 +55,7 @@ import {
   WorkflowTaskCompletionBufferLostError,
   WorkflowTaskCompletionBufferSizeExceededError,
   WorkflowTaskCompletionInvalidPageError,
+  type WorkflowExecutionLimits,
   type WorkflowTaskCompletionPaginationSettings,
 } from '../workflow-task-completion-pagination.js';
 import {
@@ -71,6 +71,8 @@ import {
   workflowShouldWakeAfter,
   workflowTaskCommandFailure,
   workflowTaskFailedCauseEnumValues,
+  truncateWorkflowFailure,
+  workflowPayloadSizeExceedsLimit,
   WorkflowActivityHistoryIndex,
   type WorkerDeploymentTarget,
 } from './workflow-service-support.js';
@@ -125,6 +127,8 @@ export type WorkflowTaskCompletionHost = Pick<WorkflowServiceHost,
   | 'workflowTaskTimeoutFromHistory'
   | 'workflowVersioningState' | 'workflowWrites'
 >;
+
+class WorkflowTaskTerminatedByCommandError extends Error {}
 
 export class WorkflowTaskCompletion {
   constructor(private readonly host: WorkflowTaskCompletionHost) {}
@@ -294,8 +298,7 @@ export class WorkflowTaskCompletion {
 
   /**
    * Buffers an intermediate page of commands until the final page arrives. A page that overflows the buffer is
-   * INVALID_ARGUMENT; on a first attempt the overflow also fails the task and terminates the workflow
-   * (failWorkflowTaskForCompletionBufferOverflow).
+   * INVALID_ARGUMENT; on a first attempt the overflow also fails the task and terminates the workflow.
    */
   private async bufferIntermediateCompletionPage(
     request: RespondWorkflowTaskCompletedRequest,
@@ -308,7 +311,11 @@ export class WorkflowTaskCompletion {
     } catch (error) {
       if (error instanceof WorkflowTaskCompletionBufferSizeExceededError) {
         if (task.attempt > 1) throw new RpcError(status.INVALID_ARGUMENT, error.message);
-        await this.failWorkflowTaskForCompletionBufferOverflow(token, task, request, speculativeTask, record);
+        await this.failWorkflowTaskAndTerminate(
+          token, task, request, speculativeTask, record,
+          WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE,
+          'workflow task completion buffer size exceeds the per-workflow limit',
+        );
         throw new RpcError(status.INVALID_ARGUMENT, error.message);
       }
       throw this.workflowTaskCompletionPaginationRpcError(error);
@@ -361,6 +368,7 @@ export class WorkflowTaskCompletion {
     try {
       outcome = await this.applyAndCommitCompletion(ctx, draft, rollback);
     } catch (error) {
+      if (error instanceof WorkflowTaskTerminatedByCommandError) return {};
       if (!rollback.outcomePersisted) {
         this.host.restoreWorkflowUpdates(this.host.key(record), rollback.updateStateSnapshot);
         if (speculativeTask && rollback.speculativeTaskClaimed) {
@@ -711,15 +719,33 @@ export class WorkflowTaskCompletion {
         ...(executionState ? { executionState } : {}),
       };
     };
+    let workflowExecutionLimits: WorkflowExecutionLimits | undefined;
+    const getWorkflowExecutionLimits = async (): Promise<WorkflowExecutionLimits> => {
+      if (workflowExecutionLimits) return workflowExecutionLimits;
+      const namespace = await this.host.asyncStore.getNamespaceById(record.namespaceId);
+      if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${record.namespaceId} was not found`);
+      workflowExecutionLimits = this.host.workflowTaskCompletionPaginationConfigProvider
+        .workflowExecutionLimitsForNamespace(namespace.name);
+      return workflowExecutionLimits;
+    };
     let timerHistoryIndex: PendingTimerStartedEventIndex | undefined;
     const getPendingTimerStartedEventId = (timerId: string): number | undefined => {
       timerHistoryIndex ??= new PendingTimerStartedEventIndex(getProtocolHistory());
       return timerHistoryIndex.get(timerId);
     };
     const consumedProtocolMessageIds = new Set<string>();
+    const initiatedChildWorkflowIds = new Set<string>();
     let finalStatus: WorkflowStatus | undefined;
     let successorWorkflow: WorkflowStart | undefined;
     for (const command of ctx.commands) {
+      const closingStatus = command.commandType === CommandType.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION ? 'completed'
+        : command.commandType === CommandType.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION ? 'failed'
+          : command.commandType === CommandType.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION ? 'canceled'
+            : command.commandType === CommandType.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION
+              ? 'continued-as-new' : undefined;
+      if (closingStatus && this.closesWithUndeliveredInput(ctx, closingStatus)) {
+        throw await this.failTaskWithUnhandledCommand(ctx, rollback);
+      }
       const cancelledActivityId = cancelledActivityScheduledEventId(command);
       if (cancelledActivityId !== undefined) draft.eagerActivityCancelScheduledEventIds.add(cancelledActivityId);
       const eventId = ctx.completionEventIdBase + draft.events.length;
@@ -730,14 +756,21 @@ export class WorkflowTaskCompletion {
           consumedMessageIds: consumedProtocolMessageIds,
           get history() { return getProtocolHistory(); },
           identity: String(request.identity ?? ''),
+          getWorkflowExecutionLimits,
+          updateSequencingEventId: ctx.startedEventId - 1,
           getWorkflowUpdateHistoryIndex: () => this.workflowUpdateHistoryIndex(ctx),
           getPendingTimerStartedEventId,
           isActivityIdPending,
+          initiatedChildWorkflowIds,
           getActivityCancellationState,
           ...(sessionInfo ? { sessionInfo } : {}),
         });
       } catch (error) {
         throw await this.failTaskForRejectedCommand(ctx, command, error, rollback);
+      }
+      if (command.commandType === CommandType.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION) {
+        const workflowId = command.startChildWorkflowExecutionCommandAttributes?.workflowId;
+        if (workflowId) initiatedChildWorkflowIds.add(workflowId);
       }
       const eagerActivity = eagerActivitySchedule(command, applied.event, eventId, record);
       if (eagerActivity) draft.eagerActivitySchedules.push(eagerActivity);
@@ -810,6 +843,15 @@ export class WorkflowTaskCompletion {
     if (ctx.task.attempt > 1 && !unhandledCommand) {
       return new RpcError(status.INVALID_ARGUMENT, commandFailure.message);
     }
+    if (commandFailure.terminateWorkflow) {
+      const failureMessage = `${enumSymbolForValue(workflowTaskFailedCauseEnumValues, commandFailure.cause)}: ${commandFailure.message}`;
+      this.host.restoreWorkflowUpdates(this.host.key(ctx.record), rollback.updateStateSnapshot);
+      await this.failWorkflowTaskAndTerminate(
+        ctx.token, ctx.task, ctx.request, ctx.speculativeTask, ctx.record,
+        commandFailure.cause, failureMessage, rollback,
+      );
+      throw new WorkflowTaskTerminatedByCommandError();
+    }
     // As in Temporal, the worker learns that its completion was rejected.
     return this.failTaskOnWorkersBehalf(ctx, rollback, commandFailure.cause, {
       message: commandFailure.message,
@@ -867,6 +909,7 @@ export class WorkflowTaskCompletion {
         this.host.key(ctx.record),
         workflowProtocolMessageTypeUrl(message).includes('temporal.api.update.v1.')
           ? this.workflowUpdateHistoryIndex(ctx) : undefined,
+        ctx.startedEventId - 1,
       );
       draft.events.push(...updateApplication.events);
       protocolHistory.push(...updateApplication.events);
@@ -883,20 +926,15 @@ export class WorkflowTaskCompletion {
     finalStatus: WorkflowStatus | undefined,
   ): boolean {
     if (ctx.speculativeTask || !finalStatus) return false;
-    return ctx.bufferedWorkflowEvents.length > 0 ||
-      this.inputArrivedAfterTaskStarted(ctx, ctx.currentHistory, () => this.workflowUpdateHistoryIndex(ctx));
+    return ctx.bufferedWorkflowEvents.length > 0 || this.inputArrivedAfterTaskStarted(ctx, ctx.currentHistory);
   }
 
-  /** Whether the history has a wake-up event (a signal, say), or an update arrived, after the task started. */
+  /** Whether the history has a wake-up event (a signal, say) after the task started. */
   private inputArrivedAfterTaskStarted(
     ctx: WorkflowTaskCompletionContext,
     history: readonly Uint8Array[],
-    historyIndex?: WorkflowUpdateHistoryIndexProvider,
   ): boolean {
-    return ctx.bufferedWorkflowEvents.length > 0 || workflowShouldWakeAfter(history, ctx.startedEventId) ||
-      this.host.hasWorkflowUpdateAfterStartedTask(
-        this.host.key(ctx.record), ctx.startedEventId, ctx.token, history, historyIndex,
-      );
+    return ctx.bufferedWorkflowEvents.length > 0 || workflowShouldWakeAfter(history, ctx.startedEventId);
   }
 
   private workflowUpdateHistoryIndex(ctx: WorkflowTaskCompletionContext): WorkflowUpdateHistoryIndex {
@@ -1167,7 +1205,7 @@ export class WorkflowTaskCompletion {
 
   /**
    * After a closing commit lost to a concurrent append: whether the workflow is still open and the append brought
-   * input (a wake-up event or an update) that arrived after the task started.
+   * input (a wake-up event) that arrived after the task started.
    */
   private async inputArrivedDuringCommit(ctx: WorkflowTaskCompletionContext): Promise<boolean> {
     const latestRecord = await this.host.asyncStore.getWorkflow(this.host.key(ctx.record));
@@ -1230,12 +1268,15 @@ export class WorkflowTaskCompletion {
       : new RpcError(status.INTERNAL, 'workflow task completion pagination failed');
   }
 
-  private async failWorkflowTaskForCompletionBufferOverflow(
+  private async failWorkflowTaskAndTerminate(
     token: string,
     task: LeasedTask,
     request: RespondWorkflowTaskCompletedRequest,
     speculativeTask: LeasedTask | undefined,
     record: WorkflowRecord,
+    failedCause: number,
+    failureMessage: string,
+    rollback?: CompletionRollback,
   ): Promise<void> {
     const key = this.host.key(record);
     const history = await this.host.asyncStore.listHistory(task);
@@ -1246,7 +1287,6 @@ export class WorkflowTaskCompletion {
     const failedEventId = transientHistory.length > 0
       ? historyEventId(transientHistory[transientHistory.length - 1]!) + 1
       : record.nextEventId;
-    const failureMessage = 'workflow task completion buffer size exceeds the per-workflow limit';
     const failure = {
       message: failureMessage,
       source: 'Server',
@@ -1261,7 +1301,7 @@ export class WorkflowTaskCompletion {
       historyEvent(failedEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED, 'workflowTaskFailedEventAttributes', {
         scheduledEventId: task.scheduledEventId,
         startedEventId,
-        cause: temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE,
+        cause: failedCause,
         failure,
         identity: request.identity ?? '',
         binaryChecksum: request.binaryChecksum ?? '',
@@ -1287,7 +1327,7 @@ export class WorkflowTaskCompletion {
       'WorkflowTaskFailed',
       'WorkflowTaskFailedCause',
       workflowTaskFailedCauseEnumValues,
-      temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE,
+      failedCause,
     );
 
     if (speculativeTask) {
@@ -1320,6 +1360,7 @@ export class WorkflowTaskCompletion {
       if (!saved) throw new RpcError(status.NOT_FOUND, 'Workflow task token was completed by another worker');
     }
 
+    if (rollback) rollback.outcomePersisted = true;
     this.host.workflowTaskCompletionPagination.clearWorkflowTask(task);
     await this.host.rejectUnprocessedWorkflowUpdates(key, token);
     this.host.clearWorkflowUpdateDelivery(key, token);
@@ -1377,8 +1418,12 @@ export class WorkflowTaskCompletion {
       if (!await this.host.asyncStore.requeueWorkflowQuery(token)) throw new RpcError(status.NOT_FOUND, 'Query task token was completed by another worker');
       return {};
     }
+    const failure = request.failure
+      ? await this.normalizeWorkflowTaskFailure(task, request.failure)
+      : request.failure;
+    const normalizedRequest = failure === request.failure ? request : { ...request, failure };
     if (speculativeTask) {
-      await this.host.failSpeculativeWorkflowTask(token, speculativeTask, request);
+      await this.host.failSpeculativeWorkflowTask(token, speculativeTask, normalizedRequest);
       this.host.workflowTaskCompletionPagination.clearWorkflowTask(task);
       return {};
     }
@@ -1403,7 +1448,7 @@ export class WorkflowTaskCompletion {
         scheduledEventId: task.scheduledEventId,
         startedEventId,
         cause: request.cause ?? 0,
-        failure: request.failure,
+        failure,
         identity: request.identity ?? '',
         binaryChecksum: request.binaryChecksum ?? '',
         workerVersion: request.workerVersion,
@@ -1412,8 +1457,8 @@ export class WorkflowTaskCompletion {
       events.push(...historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId + events.length));
     }
     const tasks: NewTask[] = [];
-    // As in Temporal, input that arrived while the task ran (buffered events there) makes the next
-    // task a normal attempt-1 task with its own WORKFLOW_TASK_SCHEDULED rather than a transient retry.
+    // As in Temporal, buffered events that arrived while the task ran make the next task a normal
+    // attempt-1 task with its own WORKFLOW_TASK_SCHEDULED rather than a transient retry.
     const newInputArrived = !transientUnmaterialized && record.status === 'running' &&
       (bufferedWorkflowEvents.length > 0 || workflowShouldWakeAfter(history, startedEventId));
     let nextScheduledEventId = record.nextEventId + 1;
@@ -1463,6 +1508,28 @@ export class WorkflowTaskCompletion {
     this.host.workflowTaskCompletionPagination.clearWorkflowTask(task);
     this.host.clearWorkflowUpdateDelivery(this.host.key(record), token);
     return {};
+  }
+
+  private async normalizeWorkflowTaskFailure(
+    task: LeasedTask,
+    failure: Temporal.api.failure.v1.IFailure,
+  ): Promise<Temporal.api.failure.v1.IFailure> {
+    const namespace = await this.host.asyncStore.getNamespaceById(task.namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${task.namespaceId} was not found`);
+    const limits = this.host.workflowTaskCompletionPaginationConfigProvider
+      .workflowExecutionLimitsForNamespace(namespace.name);
+    const size = temporal.api.failure.v1.Failure.encode(failure).finish().byteLength;
+    if (!workflowPayloadSizeExceedsLimit(
+      size,
+      limits.blobSizeLimitWarnBytes,
+      limits.blobSizeLimitErrorBytes,
+    )) return failure;
+    return {
+      message: 'Failure exceeds size limit.',
+      serverFailureInfo: { nonRetryable: true },
+      failureInfo: 'serverFailureInfo',
+      cause: truncateWorkflowFailure(failure, limits.blobSizeLimitWarnBytes),
+    };
   }
 
   private async workflowTaskProblemThreshold(namespaceId: string): Promise<number> {

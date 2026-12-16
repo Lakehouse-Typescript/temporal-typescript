@@ -124,7 +124,7 @@ export function historyEventsWithIds(events: readonly Uint8Array[], firstEventId
       const startedEventId = startedEventIds.get(scheduledEventId);
       if (attributes && startedEventId !== undefined) attributes.startedEventId = startedEventId;
     }
-    event.eventId = eventId;
+    eventFields.eventId = eventId;
     return temporal.api.history.v1.HistoryEvent.encode(
       event as unknown as Parameters<typeof temporal.api.history.v1.HistoryEvent.encode>[0],
     ).finish();

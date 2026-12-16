@@ -5,6 +5,7 @@ import type {
   WorkflowStatus,
   WorkflowVersioningTransitionUpdate,
 } from '../domain.js';
+import { EventType, historyEventId, historyEventType } from '../history/events.js';
 import { workflowHistoryShardId, DEFAULT_HISTORY_SHARD_COUNT } from '../history/history-shards.js';
 import { temporal } from '../temporal-proto.js';
 import { cassandraInt64 } from './cassandra-int64.js';
@@ -29,6 +30,8 @@ interface CassandraProtoRoot {
 }
 
 const persistenceProtoRoot = temporal as unknown as CassandraProtoRoot;
+// Private execution-info field for the uncommitted Workflow Task history suffix.
+const transientWorkflowTaskHistoryField = 50_001;
 persistenceProtoRoot.resolveAll();
 
 const WorkflowExecutionInfoProto = persistenceProtoRoot.lookupType('server.api.persistence.v1.WorkflowExecutionInfo');
@@ -69,6 +72,7 @@ export interface CassandraWorkflowVersionHistory {
 }
 
 export interface CassandraDecodedWorkflowRecord extends WorkflowRecord {
+  transientWorkflowTaskHistory?: Uint8Array[];
   currentHistoryBranchToken?: Uint8Array;
   historyVersionHistories?: {
     currentVersionHistoryIndex: number;
@@ -778,8 +782,10 @@ export interface CassandraWorkflowRecordMutation {
   closeTime?: number | null;
   stickyTaskQueue?: string;
   stickyScheduleToStartTimeoutMs?: number;
+  workflowTaskAttempt?: number;
   workflowTaskAttemptsSinceLastSuccess?: number;
   workflowTaskHeartbeatStartedAt?: number | null;
+  transientWorkflowTaskHistory?: { attempt: number; events: Uint8Array[] } | null;
   versioningRevisionNumber?: number;
   versioningTransition?: WorkflowVersioningTransitionUpdate;
 }
@@ -868,8 +874,24 @@ export function updateCassandraWorkflowRecordSnapshot(
     }
     executionInfo = replaceVarintField(executionInfo, 111, BigInt(attempts));
   }
+  if (mutation.workflowTaskAttempt !== undefined) {
+    const attempt = mutation.workflowTaskAttempt;
+    if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 2_147_483_647) {
+      throw new RangeError('Workflow task attempt must be a positive int32');
+    }
+    executionInfo = replaceVarintField(executionInfo, 26, BigInt(attempt));
+  }
   if (mutation.workflowTaskHeartbeatStartedAt !== undefined) {
     executionInfo = replaceTimestampField(executionInfo, 200, mutation.workflowTaskHeartbeatStartedAt ?? undefined);
+  }
+  // Keep the uncommitted suffix with the execution so it survives a History process restart.
+  if (mutation.transientWorkflowTaskHistory !== undefined) {
+    executionInfo = removeProtobufField(executionInfo, transientWorkflowTaskHistoryField);
+    if (mutation.transientWorkflowTaskHistory) {
+      const { attempt, events } = mutation.transientWorkflowTaskHistory;
+      const data = Buffer.from(JSON.stringify({ attempt, events: events.map(event => Buffer.from(event).toString('base64')) }));
+      executionInfo = appendLengthDelimitedField(executionInfo, transientWorkflowTaskHistoryField, data);
+    }
   }
   executionInfo = updateWorkflowVersioningInfo(executionInfo, mutation);
   if (mutation.closeTime === null) {
@@ -910,6 +932,10 @@ export function encodeCassandraWorkflowRecord(
   if (!Number.isSafeInteger(workflowTaskAttemptsSinceLastSuccess) || workflowTaskAttemptsSinceLastSuccess < 0) {
     throw new RangeError('Workflow task attempts since last success must be a non-negative safe integer');
   }
+  if (record.workflowTaskAttempt !== undefined && (!Number.isSafeInteger(record.workflowTaskAttempt) ||
+    record.workflowTaskAttempt < 1 || record.workflowTaskAttempt > 2_147_483_647)) {
+    throw new RangeError('Workflow task attempt must be a positive int32');
+  }
 
   const info = WorkflowExecutionInfoProto.encode({
     namespaceId: record.namespaceId,
@@ -924,6 +950,7 @@ export function encodeCassandraWorkflowRecord(
     ...(record.executionTime === undefined ? {} : { executionTime: timestamp(record.executionTime) }),
     ...(record.closeTime === null ? {} : { closeTime: timestamp(record.closeTime) }),
     workflowTaskAttemptsSinceLastSuccess,
+    ...(record.workflowTaskAttempt === undefined ? {} : { workflowTaskAttempt: record.workflowTaskAttempt }),
     ...(record.workflowTaskHeartbeatStartedAt === undefined ? {} : {
       workflowTaskHeartbeatStartedAt: timestamp(record.workflowTaskHeartbeatStartedAt),
     }),
@@ -1017,8 +1044,28 @@ export function decodeCassandraWorkflowRecord(record: CassandraWorkflowExecution
     throw new RangeError('Cassandra workflow start failover version exceeds the safe integer range');
   }
   const stateTransitionCount = Number(cassandraInt64(info.stateTransitionCount ?? 0, 'state transition count'));
-  const nextEventId = Number(record.nextEventId);
+  const storedNextEventId = Number(record.nextEventId);
+  const transientData = lengthDelimitedField(record.executionInfo.data, transientWorkflowTaskHistoryField);
+  let transientWorkflowTaskHistory: Uint8Array[] | undefined;
+  let transientWorkflowTask: WorkflowRecord['transientWorkflowTask'];
+  if (transientData) {
+    const value = JSON.parse(Buffer.from(transientData).toString('utf8')) as { attempt: number; events: string[] };
+    if (!Number.isSafeInteger(value.attempt) || value.attempt < 2 || !Array.isArray(value.events) || value.events.length !== 2 ||
+      !value.events.every(event => typeof event === 'string')) {
+      throw new TypeError('Cassandra workflow transient task history is invalid');
+    }
+    const events = value.events.map(event => new Uint8Array(Buffer.from(event, 'base64')));
+    if (historyEventId(events[0]!) !== storedNextEventId || historyEventId(events[1]!) !== storedNextEventId + 1 ||
+      historyEventType(events[0]!) !== EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED ||
+      historyEventType(events[1]!) !== EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED) {
+      throw new TypeError('Cassandra workflow transient task history has invalid events');
+    }
+    transientWorkflowTaskHistory = events;
+    transientWorkflowTask = { scheduledEventId: storedNextEventId, startedEventId: storedNextEventId + 1, attempt: value.attempt };
+  }
+  const nextEventId = storedNextEventId + (transientWorkflowTask ? 2 : 0);
   const workflowTaskAttemptsSinceLastSuccess = Number(info.workflowTaskAttemptsSinceLastSuccess ?? 0);
+  const workflowTaskAttempt = Number(info.workflowTaskAttempt ?? 0);
   const workflowTaskHeartbeatStartedAt = milliseconds(
     info.workflowTaskHeartbeatStartedAt, 'workflow task heartbeat started at',
   );
@@ -1026,7 +1073,8 @@ export function decodeCassandraWorkflowRecord(record: CassandraWorkflowExecution
   if (!Number.isSafeInteger(historySizeBytes) || historySizeBytes < 0 ||
     !Number.isSafeInteger(stateTransitionCount) || stateTransitionCount < 0 ||
     !Number.isSafeInteger(stickyTimeoutMs) || !Number.isSafeInteger(nextEventId) || nextEventId < 1 ||
-    !Number.isSafeInteger(workflowTaskAttemptsSinceLastSuccess) || workflowTaskAttemptsSinceLastSuccess < 0) {
+    !Number.isSafeInteger(workflowTaskAttemptsSinceLastSuccess) || workflowTaskAttemptsSinceLastSuccess < 0 ||
+    !Number.isSafeInteger(workflowTaskAttempt) || workflowTaskAttempt < 0) {
     throw new RangeError('Cassandra workflow counters exceed safe integer range');
   }
 
@@ -1048,6 +1096,8 @@ export function decodeCassandraWorkflowRecord(record: CassandraWorkflowExecution
     historySizeBytes,
     stateTransitionCount,
     workflowTaskAttemptsSinceLastSuccess,
+    ...(workflowTaskAttempt === 0 ? {} : { workflowTaskAttempt }),
+    ...(transientWorkflowTask ? { transientWorkflowTask, transientWorkflowTaskHistory: transientWorkflowTaskHistory! } : {}),
     ...(workflowTaskHeartbeatStartedAt === undefined ? {} : { workflowTaskHeartbeatStartedAt }),
     versioningRevisionNumber: versioningInfo.revisionNumber,
     versioningTransitionActive: versioningInfo.transitionActive,

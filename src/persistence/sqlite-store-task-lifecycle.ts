@@ -338,8 +338,7 @@ export class SQLiteTaskLifecycleStore {
                 .run(row.id, now);
               continue;
             }
-            if (((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && candidateWorkflow.status === 'paused') ||
-              (kind === 'workflow-query' && candidateWorkflow.status === 'terminated')) continue;
+            if ((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && candidateWorkflow.status === 'paused') continue;
             if (kind === 'activity' && candidateWorkflow.versioningTransitionActive) continue;
             if ((kind === 'workflow' || kind === 'activity') &&
               candidateWorkflow.status !== 'running' && candidateWorkflow.status !== 'paused') {
@@ -1136,7 +1135,7 @@ export class SQLiteTaskLifecycleStore {
           workflowId: row.workflow_id,
           runId: row.run_id,
         });
-        if (!workflow || workflow.status === 'terminated') return undefined;
+        if (!workflow || workflow.status === 'paused') return undefined;
         const query = row.query_id ? this.host.db.prepare(`SELECT state, expires_at FROM workflow_queries
           WHERE query_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?`)
           .get(row.query_id, row.namespace_id, row.workflow_id, row.run_id) as
@@ -1347,7 +1346,7 @@ export class SQLiteTaskLifecycleStore {
       const activeQueryCompletions = queryCompletions.filter(query => activeQueryIds.has(query.queryId));
       if (task.task_kind === 'workflow-query' || activeQueryCompletions.length > 0) {
         const workflow = this.host.getWorkflow(key);
-        if (!workflow || workflow.status === 'terminated') return false;
+        if (!workflow) return false;
       }
       if (expectedBufferedWorkflowEvents !== undefined) {
         const bufferedRows = this.host.statement(`SELECT event_data FROM workflow_buffered_events

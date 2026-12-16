@@ -60,6 +60,7 @@ type ChasmStore = Pick<NativeAsyncEventStore,
   | 'getChasmExecution'
   | 'getChasmExecutionWithVisibility'
   | 'getCurrentChasmExecution'
+  | 'getChasmExecutionByCreateRequest'
   | 'getChasmUpdateWithStartRequest'
   | 'listChasmNodes'
   | 'listChasmTasks'
@@ -617,6 +618,31 @@ for (const backend of backends) {
       assert.deepEqual(plain(await h.store.getCurrentChasmExecution(h.namespaceId, 'cleanup', ARCHETYPE)), plain(reborn));
       assert.deepEqual(await businessIds(h, filterFor(h), 10, 0), ['cleanup', 'bystander']);
       assert.deepEqual(plain(await h.store.getChasmExecution(keyOf(bystander))), plain(bystander));
+    });
+
+  test(`${backend} CHASM keeps the active run current when start times tie or move backwards`,
+    backendOptions(backend), async t => {
+      const h = await harness(t, backend);
+      for (const [index, startTime] of [BASE, BASE - 1].entries()) {
+        const businessId = `clock-${index}`;
+        const first = await create(h, execution(h, businessId, {
+          runId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', startTime: BASE,
+        }));
+        const closedFirst = await close(h, first, BASE + 10);
+        const active = await create(h, execution(h, businessId, {
+          runId: '00000000-0000-4000-8000-000000000001', startTime,
+        }));
+        assert.deepEqual(plain(await h.store.getCurrentChasmExecution(h.namespaceId, businessId, ARCHETYPE)), plain(active));
+        assert.deepEqual(plain(await h.store.getChasmExecutionByCreateRequest(
+          h.namespaceId, businessId, ARCHETYPE, first.createRequestId,
+        )), plain(closedFirst), 'a retried create resolves to its original run');
+        assert.deepEqual(plain(await h.store.getChasmExecutionByCreateRequest(
+          h.namespaceId, businessId, ARCHETYPE, active.createRequestId,
+        )), plain(active));
+        assert.equal(await h.store.getChasmExecutionByCreateRequest(h.namespaceId, businessId, ARCHETYPE, 'missing'), undefined);
+        assert.equal(await h.store.createChasmExecution({ record: execution(h, businessId, { startTime: BASE + 20 }), nodes: [] }), false,
+          'a second active run cannot start');
+      }
     });
 
   test(`${backend} CHASM deleting the current run makes the newest remaining run current`,

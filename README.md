@@ -2,11 +2,11 @@
 
 A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
 
-> **v1.0.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
+> **v0.2.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
-Requires Node.js 22 or newer.
+Requires Node.js 22.14 or newer on 22.x, or 23.6 or newer.
 
 ```sh
 npm install --global temporal-typescript
@@ -58,7 +58,7 @@ The end-to-end suite (`test/e2e.test.ts`) starts the real server process and dri
 - Archival uses operator-approved locations by default to keep stored data within configured boundaries (see [security.md](docs/security.md#archival-destinations)).
 - Nexus HTTP forwarding sends only approved headers to handlers and external endpoints, keeping caller authorization, cookies, and proxy identity under the caller's control.
 - Visibility queries support up to 16,384 characters and 4,096 tokens, keeping query planning bounded across storage backends.
-- Workflow-issued child starts, external signals, and cancellation requests stay within the source workflow's namespace.
+- Cross-namespace workflow commands are disabled by default and can be enabled with the global dynamic setting documented in [dynamic configuration](docs/dynamic-config.md).
 
 ## Documentation
 
@@ -67,6 +67,7 @@ The end-to-end suite (`test/e2e.test.ts`) starts the real server process and dri
 | [docs/architecture.md](docs/architecture.md) | Components, request flow, History shard ownership, and source layout |
 | [docs/deployment.md](docs/deployment.md) | Process roles, backends, multi-process setups, Nexus, and replication |
 | [docs/configuration.md](docs/configuration.md) | Every environment variable |
+| [docs/cron-workflows.md](docs/cron-workflows.md) | Cron syntax, time zones, and recurring run lifecycle |
 | [docs/dynamic-config.md](docs/dynamic-config.md) | Runtime (dynamic) settings and the behavior they control |
 | [docs/security.md](docs/security.md) | Threat model, authentication and authorization, TLS, and network exposure |
 | [docs/operations.md](docs/operations.md) | Health checks, metrics, logs, shutdown, upgrades, and backups |
@@ -85,4 +86,4 @@ npm run build            # compile to dist/
 npm run bench            # throughput and history-length benchmark
 ```
 
-`npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL; see [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on Node.js 22 and 24 (with the coverage threshold and an `npm audit` of runtime dependencies on 24), plus `test:databases` against PostgreSQL 16 and MySQL 8.0 on Node.js 24. The on-demand [Optional integrations workflow](.github/workflows/integrations.yml) verifies Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
+`npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL; see [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on the minimum supported Node.js version and current 22 and 24 releases (with the coverage threshold and an `npm audit` of runtime dependencies on 24), plus `test:databases` against PostgreSQL 16 and MySQL 8.0 on Node.js 24. The on-demand [Optional integrations workflow](.github/workflows/integrations.yml) verifies Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.

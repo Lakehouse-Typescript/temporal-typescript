@@ -13,9 +13,10 @@
  */
 import { status } from '@grpc/grpc-js';
 import type { LeasedTask, NewTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
+import { HistoryShardOwnershipLostError, WorkflowHistoryConflictError } from '../../domain.js';
 import { decodeHistoryEvent, eventAttributes, EventType, historyEvent, historyEventId } from '../events.js';
 import { RpcError } from '../../transport/grpc.js';
-import { historyEventType, isOpenWorkflow } from '../workflow-service-helpers.js';
+import { historyEventType, isOpenWorkflow, timestampMilliseconds } from '../workflow-service-helpers.js';
 import {
   CancelExternalFailureCause,
   RetryState,
@@ -29,8 +30,8 @@ import { childCloseTasks, parentCloseTasks } from '../../persistence/workflow-cl
 
 /** Members of TemporalWorkflowService that ChildWorkflows uses; see WorkflowServiceHost. */
 export type ChildWorkflowsHost = Pick<WorkflowServiceHost,
-  | 'asyncStore' | 'key' | 'nextWorkflowTask' | 'requestCancelWorkflowExecution' | 'signalWorkflowExecution'
-  | 'startWorkflowExecution' | 'workerDeploymentVersionTargetFromOverride'
+  | 'asyncStore' | 'key' | 'nextWorkflowTask' | 'externalWorkflowFromProcessor' | 'startChildWorkflowFromProcessor'
+  | 'terminateWorkflowFromProcessor' | 'recordChildCompletionFromProcessor' | 'workerDeploymentVersionTargetFromOverride'
   | 'workflowCloseActivityWorkerCommandTasks' | 'workflowTaskScheduledEvent' | 'workflowVersioningInheritance'
 >;
 
@@ -80,20 +81,6 @@ export class ChildWorkflows {
         });
       return;
     }
-    if (childNamespace.id !== parent.namespaceId) {
-      await this.appendChildStartResolution(task, EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
-        'startChildWorkflowExecutionFailedEventAttributes', {
-          namespace: namespaceName,
-          namespaceId: '',
-          workflowId: initiated.workflowId ?? '',
-          workflowType: initiated.workflowType,
-          initiatedEventId: task.scheduledEventId,
-          cause: StartChildFailureCause.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND,
-          workflowTaskCompletedEventId: Number(initiated.workflowTaskCompletedEventId ?? 0),
-        });
-      return;
-    }
-
     const childTaskQueue = String(initiated.taskQueue?.name ?? parent.taskQueue);
     const recordChildStartFailure = (cause: number) => this.appendChildStartResolution(
       task,
@@ -132,7 +119,7 @@ export class ChildWorkflows {
           ? { versioningOverride: initiated.versioningOverride, versioningRevisionNumber: 0 }
           : this.host.workflowVersioningInheritance(parent, history, childTaskQueue, 'child', undefined, childNamespace.id);
         childHasVersioningOverride = childVersioning.versioningOverride != null;
-        const response = await this.host.startWorkflowExecution({
+        const response = await this.host.startChildWorkflowFromProcessor({
           namespace: childNamespace.name,
           workflowId: initiated.workflowId,
           workflowType: initiated.workflowType,
@@ -154,7 +141,7 @@ export class ChildWorkflows {
           workflowIdConflictPolicy: 1,
           requestId,
           identity: 'child-workflow',
-        }, undefined, {
+        }, {
           namespaceId: parent.namespaceId,
           namespace: parentNamespace.name,
           workflowId: parent.workflowId,
@@ -250,7 +237,7 @@ export class ChildWorkflows {
       runId: parentExecution.runId,
     };
     let parent = await this.host.asyncStore.getWorkflow(parentKey);
-    let parentHistory = parent ? await this.host.asyncStore.listHistory(parent) : [];
+    const parentHistory = parent ? await this.host.asyncStore.listHistory(parent) : [];
     const findStartedInParent = (history: Uint8Array[]): Uint8Array | undefined => history.find(data => {
       if (historyEventType(data) !== EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED) return false;
       const attributes = eventAttributes(data, 'childWorkflowExecutionStartedEventAttributes');
@@ -267,7 +254,6 @@ export class ChildWorkflows {
         const currentStarted = findStartedInParent(currentHistory);
         if (currentStarted) {
           parent = currentParent;
-          parentHistory = currentHistory;
           startedInParent = currentStarted;
         }
       }
@@ -287,47 +273,64 @@ export class ChildWorkflows {
       });
       return;
     }
-    const existingClose = parentHistory.some(data => {
-      const type = historyEventType(data);
-      if (![
+    await this.host.recordChildCompletionFromProcessor(
+      this.host.key(parent), this.host.key(child), initiatedEventId, firstExecutionRunId,
+    );
+    await this.host.asyncStore.completeTask(task.taskToken);
+  }
+
+  async recordChildCompletion(parentKey: WorkflowKey, source: {
+    child: WorkflowKey; initiatedEventId: number; firstExecutionRunId: string;
+  }): Promise<Record<string, never>> {
+    const child = await this.host.asyncStore.getWorkflow(source.child);
+    const namespace = child ? await this.host.asyncStore.getNamespaceById(child.namespaceId) : undefined;
+    if (!child || !namespace) throw new RpcError(status.NOT_FOUND, 'Child workflow was not found');
+    const childHistory = await this.host.asyncStore.listHistory(child);
+    if (!childHistory.length || isOpenWorkflow(child.status)) {
+      throw new RpcError(status.ABORTED, 'Child workflow has not closed');
+    }
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const parent = await this.host.asyncStore.getWorkflow(parentKey);
+      if (!parent || !isOpenWorkflow(parent.status)) throw new RpcError(status.ABORTED, 'Parent workflow changed');
+      const history = await this.host.asyncStore.listHistory(parent);
+      const started = history.find(data => {
+        if (historyEventType(data) !== EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED) return false;
+        const attributes = eventAttributes(data, 'childWorkflowExecutionStartedEventAttributes');
+        return Number(attributes?.initiatedEventId ?? 0) === source.initiatedEventId &&
+          (!attributes?.namespaceId || attributes.namespaceId === child.namespaceId) &&
+          attributes?.workflowExecution?.workflowId === child.workflowId &&
+          attributes.workflowExecution.runId === source.firstExecutionRunId;
+      });
+      if (!started) throw new RpcError(status.ABORTED, 'Parent workflow changed');
+      const closeTypes = [
         EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
         EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
         EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
         EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
         EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
-      ].includes(type)) return false;
-      const suffix = type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED ? 'Completed'
-        : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED ? 'Failed'
-          : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED ? 'Canceled'
-            : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT ? 'TimedOut' : 'Terminated';
-      return Number(eventAttributes(data, `childWorkflowExecution${suffix}EventAttributes`)?.initiatedEventId ?? 0) === initiatedEventId;
-    });
-    if (existingClose) {
-      await this.host.asyncStore.completeTask(task.taskToken);
-      return;
+      ];
+      const attributesByType = {
+        [closeTypes[0]!]: 'childWorkflowExecutionCompletedEventAttributes',
+        [closeTypes[1]!]: 'childWorkflowExecutionFailedEventAttributes',
+        [closeTypes[2]!]: 'childWorkflowExecutionCanceledEventAttributes',
+        [closeTypes[3]!]: 'childWorkflowExecutionTimedOutEventAttributes',
+        [closeTypes[4]!]: 'childWorkflowExecutionTerminatedEventAttributes',
+      } as const;
+      const names: Record<number, (typeof attributesByType)[keyof typeof attributesByType]> = attributesByType;
+      if (history.some(data => {
+        const name = names[historyEventType(data)];
+        return name && Number(eventAttributes(data, name)?.initiatedEventId ?? 0) === source.initiatedEventId;
+      })) return {};
+      const event = this.childCompletionEvent(child, childHistory, parent.nextEventId, source.initiatedEventId,
+        historyEventId(started), namespace.name, namespace.id);
+      const tasks = this.host.nextWorkflowTask(parent, history, parent);
+      const events = tasks.length
+        ? [event, await this.host.workflowTaskScheduledEvent(parent.nextEventId + 1, parent)]
+        : [event];
+      const result = await this.host.asyncStore.appendSignalHistory(parentKey, parent.nextEventId, events, tasks);
+      if (result !== 'retry') return {};
     }
-    const terminal = childHistory.at(-1);
-    if (!terminal) {
-      await this.host.asyncStore.completeTask(task.taskToken);
-      return;
-    }
-    const event = this.childCompletionEvent(
-      child,
-      childHistory,
-      parent.nextEventId,
-      initiatedEventId,
-      historyEventId(startedInParent),
-      String(started?.parentWorkflowNamespace ?? ''),
-      parentNamespaceId,
-    );
-    const tasks = this.host.nextWorkflowTask(parent, parentHistory, parent);
-    const events = tasks.length
-      ? [event, await this.host.workflowTaskScheduledEvent(parent.nextEventId + 1, parent)]
-      : [event];
-    await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, parent, events, {
-      newTasks: tasks,
-      taskKey: this.host.key(child),
-    });
+    throw new RpcError(status.ABORTED, 'Parent workflow changed');
   }
 
   private childCompletionEvent(
@@ -461,6 +464,15 @@ export class ChildWorkflows {
         return;
       }
       const history = await this.host.asyncStore.listHistory(childKey);
+      const append = async (...args: Parameters<typeof this.host.asyncStore.appendSignalHistory>) => {
+        try {
+          return await this.host.asyncStore.appendSignalHistory(...args);
+        } catch (error) {
+          if (!(error instanceof HistoryShardOwnershipLostError)) throw error;
+          await this.applyChildParentClosePolicyOnOwner(taskToken, currentChild, policy);
+          return 'routed' as const;
+        }
+      };
       if (policy === 3) {
         if (history.some(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)) {
           await this.host.asyncStore.completeTask(taskToken);
@@ -486,7 +498,8 @@ export class ChildWorkflows {
           })];
         const tasks = this.host.nextWorkflowTask(currentChild, history, currentChild);
         if (tasks.length) events.push(await this.host.workflowTaskScheduledEvent(currentChild.nextEventId + 1, currentChild));
-        const result = await this.host.asyncStore.appendSignalHistory(childKey, currentChild.nextEventId, events, tasks);
+        const result = await append(childKey, currentChild.nextEventId, events, tasks);
+        if (result === 'routed') return;
         if (result === 'retry') continue;
         await this.host.asyncStore.completeTask(taskToken);
         return;
@@ -497,7 +510,7 @@ export class ChildWorkflows {
           identity: 'parent-close',
           cause: 0,
         });
-      const result = await this.host.asyncStore.appendSignalHistory(
+      const result = await append(
         childKey,
         currentChild.nextEventId,
         [event],
@@ -508,11 +521,42 @@ export class ChildWorkflows {
         ],
         'terminated',
       );
+      if (result === 'routed') return;
       if (result === 'retry') continue;
       await this.host.asyncStore.completeTask(taskToken);
       return;
     }
     throw new Error(`Child workflow ${child.workflowId}/${child.runId} changed while applying its parent close policy`);
+  }
+
+  private async applyChildParentClosePolicyOnOwner(taskToken: string, child: WorkflowRecord, policy: number): Promise<void> {
+    const namespace = await this.host.asyncStore.getNamespaceById(child.namespaceId);
+    if (!namespace || !isOpenWorkflow(child.status) || policy === 2) {
+      await this.host.asyncStore.completeTask(taskToken);
+      return;
+    }
+    const request = {
+      namespace: namespace.name,
+      workflowExecution: { workflowId: child.workflowId, runId: child.runId },
+      identity: 'parent-close',
+    };
+    try {
+      if (policy === 3) {
+        const history = await this.host.asyncStore.listHistory(child);
+        const started = history.find(data => historyEventId(data) === 1);
+        const parent = started ? eventAttributes(started, 'workflowExecutionStartedEventAttributes')?.parentWorkflowExecution : undefined;
+        if (!parent?.workflowId || !parent.runId) throw new Error('Child workflow is missing its parent');
+        await this.host.externalWorkflowFromProcessor('requestCancelWorkflowExecution', {
+          ...request, requestId: `parent-close:${taskToken}`,
+        }, { externalWorkflowExecution: { workflowId: parent.workflowId, runId: parent.runId } });
+      } else {
+        await this.host.terminateWorkflowFromProcessor({ ...request, reason: 'Parent workflow closed' });
+      }
+    } catch (error) {
+      if (!(error instanceof RpcError) ||
+        (error.code !== status.NOT_FOUND && error.code !== status.FAILED_PRECONDITION)) throw error;
+    }
+    await this.host.asyncStore.completeTask(taskToken);
   }
 
   async processExternalWorkflowTask(task: LeasedTask): Promise<void> {
@@ -531,13 +575,16 @@ export class ChildWorkflows {
     }
     const namespaceName = String(initiated.namespace || sourceNamespace.name);
     const targetNamespace = await this.host.asyncStore.getNamespaceByName(namespaceName);
-    const targetNamespaceIsLocal = targetNamespace?.id === source.namespaceId;
     const execution = initiated.workflowExecution;
     const workflowId = String(execution?.workflowId ?? '');
-    const runId = String(execution?.runId ?? '');
+    const requestedRunId = String(execution?.runId ?? '');
+    const targetClaimId = String(task.scheduledEventId);
+    const storedTarget = requestedRunId ? undefined
+      : await this.host.asyncStore.getActivityExecutionRequestData(source, 'external-workflow-target', targetClaimId);
+    const runId = requestedRunId || (storedTarget ? Buffer.from(storedTarget).toString('utf8') : '');
     let target: WorkflowRecord | undefined;
     let failureCause: number | undefined;
-    if (!targetNamespace || targetNamespace.id !== source.namespaceId) {
+    if (!targetNamespace) {
       failureCause = signal
         ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND
         : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND;
@@ -556,27 +603,49 @@ export class ChildWorkflows {
       const startEvent = targetHistory.find(data => historyEventId(data) === 1);
       const started = startEvent ? eventAttributes(startEvent, 'workflowExecutionStartedEventAttributes') : undefined;
       const parent = started?.parentWorkflowExecution;
-      if (parent?.workflowId !== source.workflowId || parent?.runId !== source.runId) {
+      if (parent?.workflowId !== source.workflowId || parent?.runId !== source.runId ||
+        (started?.parentWorkflowNamespaceId && started.parentWorkflowNamespaceId !== source.namespaceId)) {
         target = undefined;
         failureCause = signal
           ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND
           : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND;
       }
     }
-    if (target && !isOpenWorkflow(target.status)) {
+    let delivered = false;
+    if (target && (!isOpenWorkflow(target.status) ||
+      (!runId && target.startTime > timestampMilliseconds(decodedInitiated?.eventTime)))) {
+      const previousDelivery = await this.externalWorkflowDeliveryTarget(target, source, task, signal,
+        runId !== '', timestampMilliseconds(decodedInitiated?.eventTime));
+      if (previousDelivery) {
+        target = previousDelivery;
+        delivered = true;
+      }
+    }
+    if (target && !delivered && !isOpenWorkflow(target.status)) {
       target = undefined;
       failureCause = signal
         ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND
         : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND;
     }
 
+    if (target && !delivered && !requestedRunId && !storedTarget) {
+      // Pin the chosen run before delivery so a retry cannot reach a later run with the same Workflow ID.
+      const claim = await this.host.asyncStore.appendSignalHistory(source, source.nextEventId, [], [], undefined,
+        { requestType: 'external-workflow-target-claim', requestId: targetClaimId }, undefined, {
+          activityExecutionRequestDataUpdates: [{
+            requestType: 'external-workflow-target', requestId: targetClaimId, requestData: Buffer.from(target.runId),
+          }],
+        });
+      if (claim !== 'appended') throw new WorkflowHistoryConflictError(source.nextEventId, source.nextEventId + 1);
+    }
+
     if (target && targetNamespace) {
       const requestId = `external:${source.runId}:${task.scheduledEventId}`;
       try {
         if (signal) {
-          await this.host.signalWorkflowExecution({
+          if (!delivered) await this.host.externalWorkflowFromProcessor('signalWorkflowExecution', {
             namespace: targetNamespace.name,
-            execution: { workflowId: target.workflowId, runId: target.runId },
+            workflowExecution: { workflowId: target.workflowId, runId: target.runId },
             signalName: signalInitiated?.signalName,
             input: signalInitiated?.input,
             header: signalInitiated?.header,
@@ -592,9 +661,9 @@ export class ChildWorkflows {
               control: initiated.control ?? '',
             });
         } else {
-          await this.host.requestCancelWorkflowExecution({
+          if (!delivered) await this.host.externalWorkflowFromProcessor('requestCancelWorkflowExecution', {
             namespace: targetNamespace.name,
-            execution: { workflowId: target.workflowId, runId: target.runId },
+            workflowExecution: { workflowId: target.workflowId, runId: target.runId },
             identity: 'external-workflow',
             reason: cancelInitiated?.reason ?? '',
             requestId,
@@ -632,11 +701,44 @@ export class ChildWorkflows {
       cause: failureCause ?? 0,
       workflowTaskCompletedEventId: Number(initiated.workflowTaskCompletedEventId ?? 0),
       namespace: namespaceName,
-      namespaceId: targetNamespaceIsLocal ? targetNamespace!.id : '',
-      workflowExecution: { workflowId, runId },
+      namespaceId: targetNamespace?.id ?? '',
+      workflowExecution: { workflowId, runId: requestedRunId },
       initiatedEventId: task.scheduledEventId,
       control: initiated.control ?? '',
     });
+  }
+
+  /** Finds a delivery committed before the sender could record its outcome. */
+  private async externalWorkflowDeliveryTarget(
+    target: WorkflowRecord, source: WorkflowRecord, task: LeasedTask, signal: boolean,
+    explicitRun: boolean, initiatedAt: number,
+  ): Promise<WorkflowRecord | undefined> {
+    const requestId = `external:${source.runId}:${task.scheduledEventId}`;
+    const visited = new Set<string>();
+    let candidate: WorkflowRecord | undefined = target;
+    while (candidate && !visited.has(candidate.runId)) {
+      visited.add(candidate.runId);
+      if (!signal && await this.host.asyncStore.hasActivityExecutionRequest(candidate, 'workflow-cancel', requestId)) return candidate;
+      const history = await this.host.asyncStore.listHistory(candidate);
+      const buffered = await this.host.asyncStore.listBufferedWorkflowEvents(candidate);
+      for (const data of [...history, ...buffered]) {
+        const type = historyEventType(data);
+        if (signal && type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED &&
+          eventAttributes(data, 'workflowExecutionSignaledEventAttributes')?.requestId === requestId) return candidate;
+        if (!signal && type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED) {
+          const attrs = eventAttributes(data, 'workflowExecutionCancelRequestedEventAttributes');
+          if (attrs?.externalWorkflowExecution?.workflowId === source.workflowId &&
+            attrs.externalWorkflowExecution.runId === source.runId &&
+            Number(attrs.externalInitiatedEventId) === task.scheduledEventId) return candidate;
+        }
+      }
+      if (explicitRun || candidate.startTime <= initiatedAt) break;
+      const start = history.find(data => historyEventId(data) === 1);
+      const previousRunId = start ? String(eventAttributes(start, 'workflowExecutionStartedEventAttributes')?.continuedExecutionRunId ?? '') : '';
+      if (!previousRunId) break;
+      candidate = await this.host.asyncStore.getWorkflow({ ...candidate, runId: previousRunId });
+    }
+    return undefined;
   }
 
   private async appendExternalWorkflowResolution(
@@ -658,6 +760,9 @@ export class ChildWorkflows {
       : [event];
     await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, source, events, {
       newTasks: tasks,
+      mutation: { clearActivityExecutionRequestData: {
+        requestType: 'external-workflow-target', requestId: String(task.scheduledEventId),
+      } },
     });
   }
 

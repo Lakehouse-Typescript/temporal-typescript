@@ -74,9 +74,7 @@ export function encodeReverseHistoryPageToken(key: WorkflowKey, filterType: numb
 
 export function decodeReverseHistoryPageToken(
   token: Uint8Array | null | undefined,
-  key: WorkflowKey,
-  filterType: number,
-): number | undefined {
+): (WorkflowKey & { filterType: number; beforeEventId: number }) | undefined {
   if (!token?.byteLength) return undefined;
   const tokenText = Buffer.from(token).toString('utf8');
   if (!tokenText.startsWith(reverseHistoryPageTokenPrefix)) return undefined;
@@ -92,10 +90,17 @@ export function decodeReverseHistoryPageToken(
     throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
   }
   const cursor = payload as Record<string, unknown>;
-  if (cursor.version !== 1 || cursor.namespaceId !== key.namespaceId || cursor.workflowId !== key.workflowId ||
-    cursor.runId !== key.runId || cursor.filterType !== filterType ||
+  if (cursor.version !== 1 || typeof cursor.namespaceId !== 'string' || !cursor.namespaceId ||
+    typeof cursor.workflowId !== 'string' || !cursor.workflowId || typeof cursor.runId !== 'string' || !cursor.runId ||
+    !Number.isSafeInteger(cursor.filterType) ||
     !Number.isSafeInteger(cursor.beforeEventId) || Number(cursor.beforeEventId) < 1) {
     throw new RpcError(status.INVALID_ARGUMENT, 'nextPageToken is invalid');
   }
-  return Number(cursor.beforeEventId);
+  return {
+    namespaceId: cursor.namespaceId,
+    workflowId: cursor.workflowId,
+    runId: cursor.runId,
+    filterType: Number(cursor.filterType),
+    beforeEventId: Number(cursor.beforeEventId),
+  };
 }

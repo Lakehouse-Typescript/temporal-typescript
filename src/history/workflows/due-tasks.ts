@@ -300,19 +300,25 @@ export class DueTaskProcessor {
   async processDueTimers(options: {
     skipInternalTransferTasks?: boolean;
     skipTimerAndTimeoutTasks?: boolean;
+    shouldStop?: () => boolean;
   } = {}): Promise<number> {
     let processed = 0;
+    const shouldStop = options.shouldStop ?? (() => false);
+    if (shouldStop()) return 0;
     const skippedTimes = new Map<string, Set<number>>();
     await this.host.timeSkipping.advanceDueWorkflows();
     for (const namespace of await this.host.asyncStore.listNamespaces()) {
+      if (shouldStop()) break;
       try {
         processed += await this.processDueNamespaceTasks(namespace, skippedTimes,
-          !options.skipInternalTransferTasks, !options.skipTimerAndTimeoutTasks);
+          !options.skipInternalTransferTasks, !options.skipTimerAndTimeoutTasks, shouldStop);
       } catch (error) {
         console.error(`Background task pass failed for namespace ${namespace.name}`, error);
       }
     }
-    if (await this.host.asyncStore.isHistoryClusterLeader()) await this.host.timeSkipping.advanceTestServiceSleepTargetIfIdle();
+    if (!shouldStop() && await this.host.asyncStore.isHistoryClusterLeader()) {
+      await this.host.timeSkipping.advanceTestServiceSleepTargetIfIdle();
+    }
     return processed;
   }
 
@@ -321,6 +327,7 @@ export class DueTaskProcessor {
     skippedTimes: Map<string, Set<number>>,
     processInternalTransferTasks = true,
     processTimerAndTimeoutTasks = true,
+    shouldStop: () => boolean = () => false,
   ): Promise<number> {
     let processed = 0;
     // Timers and timeouts change only their own workflow, so they take its turn in the process's per-workflow write
@@ -328,11 +335,13 @@ export class DueTaskProcessor {
     // act on a second workflow and stay outside it, so two workflows never wait on each other.
     if (processTimerAndTimeoutTasks) {
       processed += await this.drainDueTasks(namespace, 'timer', 'temporal-timer-processor', 30_000,
-        task => this.host.workflowWrites.run(task, () => this.fireTimerTask(task, skippedTimes)));
+        task => this.host.workflowWrites.run(task, () => this.fireTimerTask(task, skippedTimes)),
+        { shouldStop });
       processed += await this.drainDueTasks(namespace, 'timeout', 'temporal-timeout-processor', 30_000,
-        task => this.host.workflowWrites.run(task, () => this.host.processTimeoutTask(task)));
+        task => this.host.workflowWrites.run(task, () => this.host.processTimeoutTask(task)),
+        { shouldStop });
     }
-    processed += await this.processDueWorkerCommandTasks(namespace.id);
+    processed += await this.processDueWorkerCommandTasks(namespace.id, shouldStop);
     if (processInternalTransferTasks) {
       for (const kind of ['child-start', 'child-close', 'parent-close', 'external-signal', 'external-cancel'] as const) {
         processed += await this.drainDueTasks(namespace, kind, 'temporal-child-processor', 30_000, task => {
@@ -340,7 +349,7 @@ export class DueTaskProcessor {
           if (kind === 'child-close') return this.host.processChildCloseTask(task);
           if (kind === 'parent-close') return this.host.processParentCloseTask(task);
           return this.host.processExternalWorkflowTask(task);
-        });
+        }, { shouldStop });
       }
     }
     for (const kind of ['nexus-external', 'nexus-external-cancel', 'nexus-http-callback'] as const) {
@@ -348,13 +357,15 @@ export class DueTaskProcessor {
         async task => {
           if (kind === 'nexus-http-callback') await this.host.nexus.processNexusHttpCallbackTask(task);
           else await this.host.nexus.processExternalNexusTask(task);
-        },
-        () => this.host.nexusExternalDispatches < 8,
-        // A Nexus handler calls out over HTTP before it commits, so it is not re-run at once on a conflict.
-        false,
-        () => this.tryReserveNexusExternalDispatch());
+        }, {
+          canLease: () => this.host.nexusExternalDispatches < 8,
+          // A Nexus handler calls out over HTTP before it commits, so it is not re-run at once on a conflict.
+          retryConflicts: false,
+          reserveSlot: () => this.tryReserveNexusExternalDispatch(),
+          shouldStop,
+        });
     }
-    processed += await this.host.callbacks.processDueCallbackDeliveries(namespace, dueTaskBatchLimit);
+    if (!shouldStop()) processed += await this.host.callbacks.processDueCallbackDeliveries(namespace, dueTaskBatchLimit);
     return processed;
   }
 
@@ -370,16 +381,20 @@ export class DueTaskProcessor {
     owner: string,
     leaseMs: number,
     handle: (task: LeasedTask) => Promise<void>,
-    canLease: () => boolean = () => true,
-    retryConflicts = true,
-    reserveSlot?: () => (() => void) | undefined,
+    options: {
+      canLease?: () => boolean;
+      retryConflicts?: boolean;
+      reserveSlot?: () => (() => void) | undefined;
+      shouldStop?: () => boolean;
+    } = {},
   ): Promise<number> {
+    const { canLease = () => true, retryConflicts = true, reserveSlot, shouldStop = () => false } = options;
     let processed = 0;
-    while (processed < dueTaskBatchLimit && canLease()) {
+    while (processed < dueTaskBatchLimit && !shouldStop() && canLease()) {
       const releaseSlot = reserveSlot?.();
       if (reserveSlot && !releaseSlot) break;
       try {
-        const task = await this.host.asyncStore.leaseTask(namespace.id, '', kind, owner, leaseMs);
+        const task = await this.host.asyncStore.leaseTask(namespace.id, '', kind, owner, leaseMs, shouldStop);
         if (!task) break;
         processed++;
         await this.handleDueTask(namespace, kind, task, handle, retryConflicts ? dueTaskConflictRetries : 0);
@@ -526,15 +541,15 @@ export class DueTaskProcessor {
       task.kind === 'timer' ? this.fireTimerTask(task, new Map()) : this.host.processTimeoutTask(task)), dueTaskConflictRetries);
   }
 
-  private async processDueWorkerCommandTasks(namespaceId: string): Promise<number> {
+  private async processDueWorkerCommandTasks(namespaceId: string, shouldStop: () => boolean): Promise<number> {
     let processed = 0;
-    while (processed < dueTaskBatchLimit) {
+    while (processed < dueTaskBatchLimit && !shouldStop()) {
       let batchTaskQueue: string | undefined;
       const entries: Array<{ task: LeasedTask; command: Record<string, unknown> }> = [];
       let leasedCount = 0;
-      for (let index = 0; index < 50 && processed < dueTaskBatchLimit; index++) {
+      for (let index = 0; index < 50 && processed < dueTaskBatchLimit && !shouldStop(); index++) {
         const task = await this.host.asyncStore.leaseTask(namespaceId, batchTaskQueue ?? '', 'worker-command',
-          'temporal-worker-command-processor', 15_000);
+          'temporal-worker-command-processor', 15_000, shouldStop);
         if (!task) break;
         leasedCount++;
         processed++;

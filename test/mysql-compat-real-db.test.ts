@@ -35,6 +35,31 @@ describe('MySQL compatibility layer on a real server', { skip: sqlTestUrl('mysql
     await database?.drop();
   });
 
+  test('creates a usable CHASM listing index for matching column collations', async () => {
+    const [rows] = await mysqlPool.query(
+      "SHOW INDEX FROM chasm_executions WHERE Key_name = 'chasm_executions_active_list'",
+    );
+    const parts = (rows as Array<{ Seq_in_index: number; Column_name: string }>)
+      .sort((left, right) => left.Seq_in_index - right.Seq_in_index);
+    assert.deepEqual(parts.map(part => part.Column_name),
+      ['namespace_id', 'archetype_id', 'start_time', 'business_id', 'run_id']);
+  });
+
+  test('preserves an explicit index collation when the column uses a different one', async () => {
+    await mysqlPool.query('CREATE TABLE collation_index_test (name varchar(80) COLLATE utf8mb4_0900_ai_ci)');
+    try {
+      await compat.query('CREATE INDEX IF NOT EXISTS collation_index_name ON collation_index_test (name COLLATE "C")');
+      const [rows] = await mysqlPool.query(
+        "SHOW INDEX FROM collation_index_test WHERE Key_name = 'collation_index_name'",
+      );
+      const parts = rows as Array<{ Expression: string | null }>;
+      assert.equal(parts.length, 1);
+      assert.match(parts[0]!.Expression ?? '', /utf8mb4_0900_bin/i);
+    } finally {
+      await mysqlPool.query('DROP TABLE collation_index_test');
+    }
+  });
+
   test('places NULLs like PostgreSQL for each ORDER BY direction', async () => {
     const value = 'CASE WHEN shard_id % 2 = 0 THEN NULL ELSE shard_id END';
     const cases: Array<[string, number[]]> = [

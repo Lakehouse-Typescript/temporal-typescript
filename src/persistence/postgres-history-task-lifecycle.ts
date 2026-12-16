@@ -18,6 +18,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { postgresWorkflowHistoryReadVersion } from './relational-history-read-version.js';
 import {
   type ActivityExecutionStateRecord,
   type LeasedTask,
@@ -326,8 +327,7 @@ export class PostgresTaskLifecycleStore {
               continue;
             }
             const workflow = workflowRecord(workflowRow);
-            if (((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && workflow.status === 'paused') ||
-              (kind === 'workflow-query' && workflow.status === 'terminated')) continue;
+            if ((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && workflow.status === 'paused') continue;
             if (kind === 'activity' && workflow.versioningTransitionActive) continue;
             if ((kind === 'workflow' || kind === 'activity') &&
               workflow.status !== 'running' && workflow.status !== 'paused') {
@@ -453,8 +453,7 @@ export class PostgresTaskLifecycleStore {
         return undefined;
       }
       const workflow = workflowRecord(workflowRow);
-      if (((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && workflow.status === 'paused') ||
-        (kind === 'workflow-query' && workflow.status === 'terminated')) return undefined;
+      if ((kind === 'workflow' || kind === 'workflow-query' || kind === 'activity') && workflow.status === 'paused') return undefined;
       if (kind === 'activity' && workflow.versioningTransitionActive) return undefined;
       if ((kind === 'workflow' || kind === 'activity') &&
         workflow.status !== 'running' && workflow.status !== 'paused') {
@@ -794,8 +793,6 @@ export class PostgresTaskLifecycleStore {
       }
       const activeQueryCompletions = queryCompletions.filter(completion => lockedQueryRows.some(query =>
         query.query_id === completion.queryId && query.state === 'pending' && Number(query.expires_at) > Date.now()));
-      if ((taskInfo.task_kind === 'workflow-query' || activeQueryCompletions.length > 0) &&
-        workflow.status === 'terminated') return false;
       const lockedNow = Date.now();
       const locked = await client.query<TaskRow>(`SELECT * FROM tasks
         WHERE task_token = $1 AND state = 'leased'
@@ -1412,7 +1409,7 @@ export class PostgresTaskLifecycleStore {
         const workflow = await client.query<{ status: string }>(`SELECT status FROM workflow_executions
           WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
         [candidateRow.namespace_id, candidateRow.workflow_id, candidateRow.run_id]);
-        if (!workflow.rows[0] || workflow.rows[0].status === 'terminated') return undefined;
+        if (!workflow.rows[0] || workflow.rows[0].status === 'paused') return undefined;
         const query = candidateRow.query_id ? await client.query<{ state: string; expires_at: string | number }>(`SELECT state, expires_at
           FROM workflow_queries WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4 FOR UPDATE`,
         [candidateRow.query_id, candidateRow.namespace_id, candidateRow.workflow_id, candidateRow.run_id]) : undefined;
@@ -1513,13 +1510,7 @@ export class PostgresTaskLifecycleStore {
         [key.namespaceId, key.workflowId, key.runId, afterEventId, pageSize]);
         return result.rows.map(row => new Uint8Array(row.event_data));
       },
-      getWorkflowHistoryReadVersion: async key => {
-        const result = await client.query<{ next_event_id: string | number }>(`SELECT next_event_id
-          FROM workflow_executions WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
-        [key.namespaceId, key.workflowId, key.runId]);
-        const nextEventId = Number(result.rows[0]?.next_event_id);
-        return Number.isSafeInteger(nextEventId) && nextEventId > 0 ? String(nextEventId) : undefined;
-      },
+      getWorkflowHistoryReadVersion: key => postgresWorkflowHistoryReadVersion(client, key),
       getNamespaceById: async namespaceId => {
         const result = await client.query<NamespaceRow>(`SELECT * FROM namespaces WHERE id = $1`, [namespaceId]);
         return result.rows[0] ? namespaceRecord(result.rows[0]) : undefined;

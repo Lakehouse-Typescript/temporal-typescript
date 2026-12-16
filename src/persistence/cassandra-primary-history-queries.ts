@@ -22,6 +22,9 @@ import {
   WorkflowQueryTaskHistoryScanner,
 } from './workflow-query-task-policy.js';
 
+// Rotate through empty shards without blocking transfer delivery.
+const maxWorkflowQueryOutboxShardsPerPass = 32;
+
 /** Members of the owning store that this component reads; see CassandraPrimaryHistoryRuntimeHost. */
 export type CassandraPrimaryWorkflowQueriesHost = Pick<CassandraPrimaryHistoryRuntimeHost,
   'namespaces' | 'taskIds' | 'historyTasks' | 'workflowQueries' | 'matchingOutbox' | 'matchingTaskStartReader'
@@ -42,6 +45,7 @@ export class CassandraPrimaryWorkflowQueries {
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): Promise<WorkflowQueryEnqueueResult> {
     if (!taskQueue || !queryId || !(queryData instanceof Uint8Array) ||
       !Number.isSafeInteger(expiresAt) || expiresAt < 0) {
@@ -58,7 +62,7 @@ export class CassandraPrimaryWorkflowQueries {
       if (!workflow) {
         throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
       }
-      if (workflow.status === 'terminated') return 'workflow-terminated';
+      if (workflow.status === 'terminated' && !allowTerminated) return 'workflow-terminated';
       const currentHistory = workflow.historyVersionHistories?.histories[
         workflow.historyVersionHistories.currentVersionHistoryIndex
       ];
@@ -265,9 +269,11 @@ export class CassandraPrimaryWorkflowQueries {
     const ownedShards = await this.host.shardCoordinator.ownedShardIds();
     if (ownedShards.length === 0) return result;
     const firstShard = this.workflowQueryOutboxShardCursor % ownedShards.length;
-    this.workflowQueryOutboxShardCursor = (firstShard + 1) % ownedShards.length;
-    for (let offset = 0; offset < ownedShards.length && result.scanned < limit; offset += 1) {
-      const shardId = ownedShards[(firstShard + offset) % ownedShards.length]!;
+    const shardScanLimit = Math.min(maxWorkflowQueryOutboxShardsPerPass, ownedShards.length);
+    for (let offset = 0; offset < shardScanLimit && result.scanned < limit; offset += 1) {
+      const shardIndex = (firstShard + offset) % ownedShards.length;
+      const shardId = ownedShards[shardIndex]!;
+      this.workflowQueryOutboxShardCursor = (shardIndex + 1) % ownedShards.length;
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       const batch = await this.host.workflowQueries.processShard(shardId, rangeId, limit - result.scanned);
       result.processed += batch.processed;

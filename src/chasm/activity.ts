@@ -9,7 +9,7 @@ import {
 } from '../matching/chasm-activity-task.js';
 import { matchingTaskFairnessWeight } from '../matching/matching-task-store.js';
 import { temporal } from '../temporal-proto.js';
-import { maximumTemporalDurationMs } from '../temporal-duration.js';
+import { maximumGoDurationMs } from '../temporal-duration.js';
 import {
   ChasmConcurrentUpdateError,
   ChasmExecutionClosedError,
@@ -213,7 +213,7 @@ function retryDelayOverrideMilliseconds(value: unknown): number | undefined {
   const seconds = Number(value.seconds ?? 0);
   const nanos = Number(value.nanos ?? 0);
   const milliseconds = seconds * 1_000 + nanos / 1_000_000;
-  return Number.isFinite(milliseconds) && milliseconds >= 0 ? milliseconds : undefined;
+  return Number.isFinite(milliseconds) ? milliseconds : undefined;
 }
 
 function assertIdentity(state: ChasmActivityState, context: ChasmTransitionContext): void {
@@ -388,7 +388,7 @@ function retryDelay(state: ChasmActivityState, failure?: Record<string, unknown>
   const interval = initial * coefficient ** Math.max(0, state.attempt - 1);
   if (applicationFailure && isRecord(applicationFailure.nextRetryDelay)) {
     const override = retryDelayOverrideMilliseconds(applicationFailure.nextRetryDelay);
-    return override === undefined ? maximum : Math.min(override, maximumTemporalDurationMs);
+    return override === undefined ? maximum : Math.max(-maximumGoDurationMs, Math.min(override, maximumGoDurationMs));
   }
   return Number.isFinite(interval) ? Math.min(interval, maximum) : maximum;
 }
@@ -419,11 +419,12 @@ function activityRetryDecision(
 
   const applicationFailure = isRecord(failure.applicationFailureInfo) ? failure.applicationFailureInfo : undefined;
   const failureType = String(applicationFailure?.type ?? '');
-  if (applicationFailure?.nonRetryable === true || nonRetryableTypes.includes(failureType)) return {};
+  if (applicationFailure?.nonRetryable === true || applicationFailure && nonRetryableTypes.includes(failureType)) return {};
   const maximumAttempts = Number(policy.maximumAttempts ?? 0);
   if (maximumAttempts > 0 && state.attempt >= maximumAttempts) return {};
+  if (applicationFailure && retryDelayOverrideMilliseconds(applicationFailure.nextRetryDelay) === 0) return {};
   const delay = retryDelay(state, failure);
-  if (!Number.isFinite(delay) || delay < 0) return {};
+  if (!Number.isFinite(delay)) return {};
   const retryAt = now + delay;
   if (state.scheduleToCloseTime !== undefined && retryAt > state.scheduleToCloseTime) {
     return { scheduleToCloseExpired: true };
@@ -700,7 +701,7 @@ function transitionActivity(
       const resetRequested = state.status === 'reset-requested';
       const retryAt = state.status === 'cancel-requested' || resetRequested
         ? undefined : event.retryAt ?? canRetry(state, event.failure, event.now);
-      if (resetRequested || (retryAt !== undefined && retryAt >= event.now)) {
+      if (resetRequested || retryAt !== undefined) {
         next = resetRequested
           ? resetToFirstAttempt(
             state,

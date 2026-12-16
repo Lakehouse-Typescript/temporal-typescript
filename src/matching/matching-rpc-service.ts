@@ -1246,7 +1246,7 @@ export class TemporalMatchingRpcService {
     }
     const pollForwardAt = monotonicNow() + pollForwardingGraceMs;
     let matchingCandidateScanStartIndex = 0;
-    const emptyResponse = (): MatchingPollResponse => this.emptyPollResponse(pollKind, context.namespaceName);
+    const emptyResponse = (): MatchingPollResponse => this.emptyPollResponse(pollKind);
     const scalingDecision = (
       recordTargetPoller = true,
       taskDeliveredFromBacklog = false,
@@ -1614,10 +1614,8 @@ export class TemporalMatchingRpcService {
         }
       }
 
-      const response = emptyResponse();
-      if (pollCancelled()) return response;
-      const decision = await scalingDecision(true, false);
-      return this.withPollerScalingDecision(response, pollKind, decision);
+      if (!pollCancelled()) await scalingDecision(true, false);
+      return emptyResponse();
     } finally {
       if (pollerRegistration && pollerRegistered) {
         try {
@@ -1855,11 +1853,11 @@ export class TemporalMatchingRpcService {
     return JSON.stringify([task.namespaceId, task.workflowId, task.runId]);
   }
 
-  private emptyPollResponse(pollKind: PollKind, namespaceName: string): MatchingPollResponse {
+  private emptyPollResponse(pollKind: PollKind): MatchingPollResponse {
     return pollKind === 'workflow'
       ? toMatchingWorkflowTaskQueueResponse({})
       : pollKind === 'activity'
-        ? toMatchingActivityTaskQueueResponse({ workflowNamespace: namespaceName })
+        ? toMatchingActivityTaskQueueResponse({})
         : toMatchingNexusTaskQueueResponse({});
   }
 
@@ -1982,6 +1980,7 @@ export class TemporalMatchingRpcService {
       }
       const response = await this.history.recordNexusTaskStarted({
         ...startRequest,
+        namespaceId: task.namespaceId,
         taskKind: task.kind,
       });
       return toMatchingNexusTaskQueueResponse(response);

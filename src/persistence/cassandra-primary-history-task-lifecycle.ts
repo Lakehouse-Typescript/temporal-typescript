@@ -54,6 +54,7 @@ import {
   type CassandraWorkflowHistoryMutableStateUpdate,
 } from './cassandra-primary-history-helpers.js';
 import type { CassandraPrimaryHistoryRuntimeHost } from './cassandra-primary-history-runtime-host.js';
+import type { CassandraDecodedWorkflowRecord } from './cassandra-workflow-record-codec.js';
 
 const queryCompletionLookupConcurrency = 16;
 const taskStateLeaseLookupConcurrency = 16;
@@ -167,7 +168,7 @@ export class CassandraPrimaryTaskLifecycle {
         snapshot.revision, Date.now());
       if (task && task.namespaceId === key.namespaceId && task.workflowId === key.workflowId &&
         task.runId === key.runId && task.kind === 'workflow' && task.scheduledEventId === scheduledEventId) {
-        return task;
+        return this.withTransientWorkflowTaskHistory(task);
       }
     }
     return undefined;
@@ -246,6 +247,7 @@ export class CassandraPrimaryTaskLifecycle {
     if (!leased) return undefined;
     if (leased.task.kind === 'activity' && leased.task.leaseUntil <= Date.now() &&
       !(await this.isCurrentStartedActivityAttempt(leased.task, taskToken))) return undefined;
+    if (leased.task.kind === 'workflow') return this.withTransientWorkflowTaskHistory(leased.task);
     if (leased.task.kind !== 'workflow-query') return leased.task;
     const query = leased.task.queryId ? await this.host.getWorkflowQuery(leased.task.queryId) : undefined;
     if (!query || query.state !== 'pending' || query.expiresAt <= Date.now() ||
@@ -256,6 +258,14 @@ export class CassandraPrimaryTaskLifecycle {
         query.historyShardId, leased.snapshot.temporalTaskId, leased.snapshot.revision,
       )) return undefined;
     return leased.task;
+  }
+
+  private async withTransientWorkflowTaskHistory(task: LeasedTask): Promise<LeasedTask> {
+    const workflow = await this.host.getWorkflow(task);
+    const transient = workflow?.transientWorkflowTask;
+    const events = workflow?.transientWorkflowTaskHistory;
+    return transient?.scheduledEventId === task.scheduledEventId && events
+      ? { ...task, startedEventId: transient.startedEventId, transientHistory: events } : task;
   }
 
   async getNexusTaskByToken(taskToken: string): Promise<LeasedTask | undefined> {
@@ -385,8 +395,7 @@ export class CassandraPrimaryTaskLifecycle {
         shardId, temporalTaskId, currentLease.snapshot.revision,
       )) return false;
       const workflow = await this.host.getWorkflow(key);
-      if (!workflow || ((leased.task.kind === 'workflow-query' || queryCompletions.length > 0) &&
-        workflow.status === 'terminated')) return false;
+      if (!workflow) return false;
       if (leased.task.kind === 'workflow-query') {
         const queryId = leased.task.queryId;
         if (!queryId || queryCompletions.length !== 1 || queryCompletions[0]?.queryId !== queryId) return false;
@@ -412,6 +421,8 @@ export class CassandraPrimaryTaskLifecycle {
       );
       const activityPauseMutation = await this.host.prepareActivityPauseCompletionMutation(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
+        ...(leased.task.kind === 'workflow' && currentLease.task.scheduledEventId === workflow.transientWorkflowTask?.scheduledEventId
+          ? { transientWorkflowTaskHistory: null } : {}),
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
         ...(stickyTaskQueueUpdate === undefined ? {} : { stickyTaskQueueUpdate }),
         ...(versioningRevisionNumber === undefined ? {} : { versioningRevisionNumber }),
@@ -515,9 +526,11 @@ export class CassandraPrimaryTaskLifecycle {
         currentLease.workflowId !== taskKey.workflowId || currentLease.runId !== taskKey.runId ||
         (taskKeyDiffers && currentLease.kind !== 'child-close')) return false;
       const leasedTask = await this.host.getLeasedHistoryTask(currentLease);
-      if (!leasedTask || (leasedTask.namespaceId !== taskKey.namespaceId || leasedTask.workflowId !== taskKey.workflowId ||
-        leasedTask.runId !== taskKey.runId) || (taskKeyDiffers && leasedTask.kind !== 'child-close') ||
+      const lookup = leasedTask?.lookup;
+      if (!leasedTask || !lookup || (lookup.namespaceId !== taskKey.namespaceId || lookup.workflowId !== taskKey.workflowId ||
+        lookup.runId !== taskKey.runId) || (taskKeyDiffers && lookup.taskKind !== 'child-close') ||
         !await this.host.getWorkflow(key)) return false;
+      const workflow = await this.host.getWorkflow(key);
       const invalidations = invalidateTasks === undefined
         ? [] : Array.isArray(invalidateTasks) ? [...invalidateTasks] : [invalidateTasks];
       if (replaceActivityTimeoutsForScheduledEventId !== undefined) {
@@ -540,6 +553,8 @@ export class CassandraPrimaryTaskLifecycle {
         : [];
       const activityResetStateStatements = this.activityResetStateStatements(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
+        ...(lookup.taskKind === 'timeout' && lookup.timeoutType === 'workflow-task' &&
+          workflow?.transientWorkflowTask?.startedEventId === lookup.triggerEventId ? { transientWorkflowTaskHistory: null } : {}),
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
         ...(stickyTaskQueueUpdate === undefined ? {} : { stickyTaskQueueUpdate }),
         ...(versioningRevisionNumber === undefined ? {} : { versioningRevisionNumber }),
@@ -964,22 +979,30 @@ export class CassandraPrimaryTaskLifecycle {
           ? {} : { versioningRevisionNumber: result.versioningRevisionNumber }),
       };
       const appended = await this.host.appendWorkflowHistory(
-        key, historyEvents, result.tasks ?? [], undefined, undefined, [], [startedSnapshotWithEvent], activityState,
+        key, result.transientHistoryEvents ? [] : historyEvents, result.tasks ?? [], undefined, undefined, [],
+        [startedSnapshotWithEvent], activityState,
         {
+          ...(result.transientHistoryEvents ? {
+            transientWorkflowTaskHistory: { attempt: startedTask.attempt, events: result.transientHistoryEvents },
+          } : {}),
           ...(result.versioningRevisionNumber === undefined
             ? {} : { versioningRevisionNumber: result.versioningRevisionNumber }),
           ...(result.versioningTransition === undefined ? {} : { versioningTransition: result.versioningTransition }),
         },
       );
       if (appended !== 'appended') return undefined;
-      const eventData = deferHistoryEvent ? new Uint8Array()
+      const eventData = deferHistoryEvent || result.transientHistoryEvents ? new Uint8Array()
         : await this.host.getHistoryEvent(key, startedEventId);
-      if (!deferHistoryEvent && !eventData) {
+      if (!deferHistoryEvent && !result.transientHistoryEvents && !eventData) {
         throw new Error(`Cassandra task ${startedTask.id} start event ${startedEventId} was not persisted`);
       }
       return {
-        task: { ...startedTask, startedEventId, matchingTaskRevision: nextRevision },
-        workflow: { ...workflow, nextEventId: workflow.nextEventId + historyEvents.length },
+        task: { ...startedTask, startedEventId, matchingTaskRevision: nextRevision,
+          ...(result.transientHistoryEvents ? { transientHistory: result.transientHistoryEvents } : {}) },
+        workflow: { ...workflow, nextEventId: workflow.nextEventId + historyEvents.length,
+          ...(result.transientHistoryEvents ? { transientWorkflowTask: {
+            scheduledEventId: startedTask.scheduledEventId, startedEventId, attempt: startedTask.attempt,
+          } } : {}) },
         eventId: startedEventId,
         eventData: eventData ?? new Uint8Array(),
       };
@@ -989,7 +1012,7 @@ export class CassandraPrimaryTaskLifecycle {
   private async readAlreadyStartedTaskResult(
     task: LeasedTask,
     matchingSnapshot: MatchingTaskSnapshot,
-    workflow: WorkflowRecord,
+    workflow: CassandraDecodedWorkflowRecord,
     requestId: string,
     transaction: AsyncTaskStartTransactionContext,
   ): Promise<LeasedTaskStartResult | null | undefined> {
@@ -1003,6 +1026,15 @@ export class CassandraPrimaryTaskLifecycle {
       return task.startedEventId === undefined ? undefined : null;
     }
 
+    if (workflow.transientWorkflowTask?.scheduledEventId === task.scheduledEventId && workflow.transientWorkflowTaskHistory) {
+      const started = workflow.transientWorkflowTaskHistory[1]!;
+      if (eventAttributes(started, 'workflowTaskStartedEventAttributes')?.requestId !== requestId) return null;
+      return {
+        task: { ...task, startedEventId: workflow.transientWorkflowTask.startedEventId,
+          matchingTaskRevision: matchingSnapshot.revision, transientHistory: workflow.transientWorkflowTaskHistory },
+        workflow, eventId: workflow.transientWorkflowTask.startedEventId, eventData: started,
+      };
+    }
     const eventData = await this.latestWorkflowTaskLifecycleEvent(task, workflow);
     if (!eventData) {
       return task.startedEventId === undefined && task.scheduledEventId === 1 ? undefined : null;

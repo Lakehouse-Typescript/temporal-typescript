@@ -90,8 +90,8 @@ export class PostgresChasmStore {
         : undefined;
       if (duplicateRequest?.rowCount) return false;
       const current = await client.query<{ state: ChasmExecutionRecord['state'] }>(`SELECT state FROM chasm_executions
-        WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3
-        ORDER BY start_time DESC, run_id DESC LIMIT 1 FOR UPDATE`,
+        WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3 AND state IN ('running', 'paused')
+        LIMIT 1 FOR UPDATE`,
       [record.namespaceId, record.archetypeId, record.businessId]);
       if (current.rows[0]?.state === 'running' || current.rows[0]?.state === 'paused') return false;
       const inserted = await client.query(`INSERT INTO chasm_executions(
@@ -262,7 +262,18 @@ export class PostgresChasmStore {
     this.host.assertStarted();
     const result = await this.host.pool.query<ChasmExecutionRow>(`SELECT * FROM chasm_executions
       WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3
-      ORDER BY start_time DESC, run_id DESC LIMIT 1`, [namespaceId, archetypeId, businessId]);
+      ORDER BY (state IN ('running', 'paused')) DESC, start_time DESC, run_id DESC LIMIT 1`, [namespaceId, archetypeId, businessId]);
+    return result.rows[0] ? chasmExecutionRecord(result.rows[0]) : undefined;
+  }
+
+  async getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): Promise<ChasmExecutionRecord | undefined> {
+    this.host.assertStarted();
+    if (!requestId) return undefined;
+    const result = await this.host.pool.query<ChasmExecutionRow>(`SELECT * FROM chasm_executions
+      WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3 AND create_request_id = $4`,
+    [namespaceId, archetypeId, businessId, requestId]);
     return result.rows[0] ? chasmExecutionRecord(result.rows[0]) : undefined;
   }
 

@@ -26,6 +26,8 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { Pool, type PoolClient } from 'pg';
+import { validateBufferedWorkflowEventsPage } from './buffered-workflow-events.js';
+import { postgresWorkflowHistoryReadVersion } from './relational-history-read-version.js';
 import {
   type ActivityPauseRecord,
   type ActivityExecutionStateRecord,
@@ -754,8 +756,8 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     return this.schedules.claimDueSchedules(now, pageSize);
   }
 
-  deleteSchedule(namespaceId: string, scheduleId: string): Promise<boolean> {
-    return this.schedules.deleteSchedule(namespaceId, scheduleId);
+  deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): Promise<boolean> {
+    return this.schedules.deleteSchedule(namespaceId, scheduleId, expectedConflictToken);
   }
 
   createBatchOperation(operation: BatchOperationRecord, maxConcurrent?: number): Promise<BatchOperationCreationResult> {
@@ -1307,6 +1309,12 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     archetypeId: number,
   ): Promise<ChasmExecutionRecord | undefined> {
     return this.chasm.getCurrentChasmExecution(namespaceId, businessId, archetypeId);
+  }
+
+  getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): Promise<ChasmExecutionRecord | undefined> {
+    return this.chasm.getChasmExecutionByCreateRequest(namespaceId, businessId, archetypeId, requestId);
   }
 
   getChasmUpdateWithStartRequest(
@@ -2163,6 +2171,20 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     return result.rows.map(row => new Uint8Array(row.event_data));
   }
 
+  async listBufferedWorkflowEventsPage(key: WorkflowKey, afterSequenceId: number, limit: number):
+    Promise<Array<{ sequenceId: number; eventData: Uint8Array }>> {
+    validateBufferedWorkflowEventsPage(afterSequenceId, limit);
+    const result = await this.pool.query<{ sequence_id: string | number; event_data: Uint8Array }>(`SELECT sequence_id, event_data
+      FROM workflow_buffered_events WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 AND sequence_id > $4
+      ORDER BY sequence_id LIMIT $5`, [key.namespaceId, key.workflowId, key.runId, afterSequenceId, limit]);
+    return result.rows.map(row => ({ sequenceId: Number(row.sequence_id), eventData: new Uint8Array(row.event_data) }));
+  }
+
+  getBufferedWorkflowEventsReadVersion(key: WorkflowKey): Promise<string | undefined> {
+    // Buffered events live in the relational store even when History uses a Cassandra projection.
+    return postgresWorkflowHistoryReadVersion(this.pool, key);
+  }
+
   async listHistoryPage(key: WorkflowKey, afterEventId: number, pageSize: number, archived = false): Promise<Uint8Array[]> {
     this.assertStarted();
     if (!Number.isSafeInteger(afterEventId) || afterEventId < 0) {
@@ -2202,11 +2224,7 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
         return undefined;
       }
     }
-    const result = await this.pool.query<{ next_event_id: string | number }>(`SELECT next_event_id
-      FROM workflow_executions WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
-    [key.namespaceId, key.workflowId, key.runId]);
-    const nextEventId = Number(result.rows[0]?.next_event_id);
-    return Number.isSafeInteger(nextEventId) && nextEventId > 0 ? String(nextEventId) : undefined;
+    return postgresWorkflowHistoryReadVersion(this.pool, key);
   }
 
   async listHistoryPageReverse(
@@ -2465,9 +2483,10 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: import('../history/events.js').WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): Promise<WorkflowQueryEnqueueResult> {
     return this.workflowQueries.enqueueWorkflowQuery(
-      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary,
+      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary, allowTerminated,
     );
   }
 
@@ -2851,6 +2870,31 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
       if (!historyLimitExceeded && mutation?.activityPauseUpdate) {
         await this.activityState.setActivityPauseInsideTransaction(client, mutation.activityPauseUpdate, false);
       }
+      if (!historyLimitExceeded && mutation?.workflowRuleApplicationUpdates) {
+        for (const application of mutation.workflowRuleApplicationUpdates) {
+          await this.workflowRules.recordWorkflowRuleApplicationInsideTransaction(
+            client, key.namespaceId, application.ruleId, key, application.scheduledEventId, false,
+          );
+        }
+      }
+      if (!historyLimitExceeded && mutation?.activityHeartbeatUpdate) {
+        const update = mutation.activityHeartbeatUpdate;
+        if (!Number.isSafeInteger(update.scheduledEventId) || update.scheduledEventId < 1 ||
+          !(update.details instanceof Uint8Array) || !Number.isSafeInteger(update.updatedAt) || update.updatedAt < 0) {
+          throw new TypeError('Activity heartbeat update is invalid');
+        }
+        await client.query(`INSERT INTO activity_heartbeats(
+            namespace_id, workflow_id, run_id, scheduled_event_id, details, updated_at, heartbeat_count
+          ) VALUES ($1, $2, $3, $4, $5, $6, 0)
+          ON CONFLICT(namespace_id, workflow_id, run_id, scheduled_event_id) DO UPDATE SET
+            details = EXCLUDED.details, updated_at = EXCLUDED.updated_at`,
+        [key.namespaceId, key.workflowId, key.runId, update.scheduledEventId,
+          Buffer.from(update.details), update.updatedAt]);
+        await client.query(`UPDATE workflow_executions
+          SET state_transition_count = COALESCE(state_transition_count, 0) + 1
+          WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
+        [key.namespaceId, key.workflowId, key.runId]);
+      }
       if (!historyLimitExceeded && mutation?.clearActivityHeartbeatScheduledEventId !== undefined) {
         const scheduledEventId = mutation.clearActivityHeartbeatScheduledEventId;
         if (!Number.isSafeInteger(scheduledEventId) || scheduledEventId < 1) {
@@ -2927,12 +2971,13 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
         mutation?.replaceActivityTimeoutsForScheduledEventId !== undefined ||
         mutation?.replaceActivityTasksForScheduledEventId !== undefined ||
         mutation?.replaceWorkflowStartDelayTask ||
-        mutation?.activityPauseUpdate || mutation?.clearActivityHeartbeatScheduledEventId !== undefined ||
+        mutation?.activityPauseUpdate || mutation?.activityHeartbeatUpdate || mutation?.clearActivityHeartbeatScheduledEventId !== undefined ||
         mutation?.clearScheduledActivityOptionsScheduledEventId !== undefined ||
         mutation?.activityExecutionOptionsUpdate !== undefined || mutation?.scheduledActivityOptionsUpdate !== undefined ||
         mutation?.queuedActivityTaskUpdate || mutation?.activityExecutionStateUpdate ||
         mutation?.activityExecutionStateClearScheduledEventId !== undefined ||
-        mutation?.clearActivityExecutionRequestData || mutation?.activityExecutionRequestDataUpdates?.length
+        mutation?.clearActivityExecutionRequestData || mutation?.activityExecutionRequestDataUpdates?.length ||
+        mutation?.workflowRuleApplicationUpdates?.length
       ))) {
         await this.replication.queueWorkflowReplicationInsideTransaction(client, key);
       }

@@ -65,6 +65,7 @@ test('classifies internal-only metadata keys', () => {
   assert.equal(isInternalOnlyMetadataKey('temporal-forwarded-principal-type-bin'), true);
   assert.equal(isInternalOnlyMetadataKey('Temporal-Forwarded-Principal-Name-At-Write-Time-Bin'), true);
   assert.equal(isInternalOnlyMetadataKey('temporal-principal-type'), true);
+  assert.equal(isInternalOnlyMetadataKey('Temporal-Internal-Workflow-Source'), true);
   assert.equal(isInternalOnlyMetadataKey('authorization'), false);
   const metadata = new Metadata();
   metadata.set('temporal-forwarded-principal-type-bin', Buffer.from('admin'));
@@ -106,6 +107,12 @@ test('classifies long polls by service', () => {
   assert.equal(workflowServiceLongPolls('getWorkflowExecutionHistory', {}), undefined);
   assert.equal(workflowServiceLongPolls('describeActivityExecution', { longPollToken: Buffer.from('t') }), 'unavailable');
   assert.equal(workflowServiceLongPolls('startWorkflowExecution', {}), undefined);
+  assert.equal(workflowServiceLongPolls('executeMultiOperation', {
+    operations: [{ startWorkflow: {} }, { updateWorkflow: {
+      request: { meta: { updateId: 'update' } }, waitPolicy: { lifecycleStage: 3 },
+    } }],
+  }), 'unavailable');
+  assert.equal(workflowServiceLongPolls('executeMultiOperation', { operations: [] }), undefined);
   assert.equal(matchingServiceLongPolls('pollNexusTaskQueue', {}), 'empty');
   assert.equal(matchingServiceLongPolls('syncTaskQueueTask', {}), undefined);
 });

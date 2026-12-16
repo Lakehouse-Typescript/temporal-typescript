@@ -24,7 +24,7 @@ import {
   type WorkflowKey,
 } from '../../domain.js';
 import type { AsyncTaskEligibility, NativeAsyncEventStore } from '../../persistence/store.js';
-import { durationMilliseconds, EventType, historyEvent, historyEventId } from '../events.js';
+import { durationMilliseconds, eventAttributes, EventType, historyEvent, historyEventId } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import { workflowHistoryShardId } from '../history-shards.js';
 import { workflowUpdateEntriesForWorkflow } from '../workflow-update-state.js';
@@ -370,12 +370,14 @@ export class SpeculativeWorkflowTasks {
         ...queued.key,
         nonce: randomUUID(),
       })).toString('base64url');
-      const timeoutMs = durationMilliseconds(this.host.workflowTaskTimeoutFromHistory(history));
       const scheduledEventId = workflow.nextEventId;
       const startedEventId = scheduledEventId + 1;
       const scheduledEvent = await this.host.workflowTaskScheduledEvent(
         scheduledEventId, workflow, queued.attempt, this.host.workflowTaskTimeoutFromHistory(history), queued.createdAt,
       );
+      const timeoutMs = Math.ceil(durationMilliseconds(
+        eventAttributes(scheduledEvent, 'workflowTaskScheduledEventAttributes')?.startToCloseTimeout,
+      ));
       const startedEvent = historyEvent(startedEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED,
         'workflowTaskStartedEventAttributes', {
           scheduledEventId,
@@ -402,7 +404,7 @@ export class SpeculativeWorkflowTasks {
       if (this.closed || queued.materializing || this.host.speculativeWorkflowTasks.get(workflowKey) !== queued) continue;
       this.removeSpeculativeWorkflowTask(workflowKey, queued);
       this.trackSpeculativeWorkflowTaskLease(taskToken, task);
-      const messages = this.host.pendingWorkflowUpdateMessages(queued.key, history, taskToken);
+      const messages = this.host.pendingWorkflowUpdateMessages(queued.key, history, taskToken, startedEventId - 1);
       if (messages.length === 0) {
         this.untrackSpeculativeWorkflowTaskLease(taskToken);
         continue;
@@ -462,7 +464,7 @@ export class SpeculativeWorkflowTasks {
         this.host.workflowUpdates.delete(storageKey);
         continue;
       }
-      const { sentTaskToken: _sentTaskToken, ...remaining } = state;
+      const { sentTaskToken: _sentTaskToken, sentSequencingEventId: _sentSequencingEventId, ...remaining } = state;
       this.host.workflowUpdates.set(storageKey, remaining);
     }
   }

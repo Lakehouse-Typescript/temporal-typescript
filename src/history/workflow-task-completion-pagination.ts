@@ -13,6 +13,10 @@ import {
   type WorkflowHistoryLimits,
 } from './workflow-history-limits.js';
 import {
+  defaultWorkflowTaskRetryMaxIntervalMs,
+  maximumWorkflowTaskRetryIntervalMs,
+} from './workflow-task-retry-timeout.js';
+import {
   defaultScheduleSpecMaxIterations,
   maximumScheduleSpecMaxIterations,
 } from './schedule-engine.js';
@@ -34,6 +38,14 @@ export interface SearchAttributeValidationLimits {
   numberOfKeys: number;
   valueSizeBytes: number;
   totalSizeBytes: number;
+}
+
+export interface WorkflowExecutionLimits {
+  maximumSignalsPerExecution: number;
+  blobSizeLimitWarnBytes: number;
+  blobSizeLimitErrorBytes: number;
+  memoSizeLimitWarnBytes: number;
+  memoSizeLimitErrorBytes: number;
 }
 
 export type CompletionCallbackKind = 'nexus' | 'nexusHandler';
@@ -104,9 +116,11 @@ type WorkflowTaskCompletionDynamicOverrides =
   WorkflowHistoryLimitOverrides & {
     workflowHeartbeatNotificationRolloutPercent?: number;
     workflowHeartbeatNotificationDispatchTimeoutMs?: number;
+    workflowTaskRetryMaxIntervalMs?: number;
     frontendRps?: number;
     frontendGlobalRps?: number;
     operatorRpsRatio?: number;
+    crossNamespaceCommandsEnabled?: boolean;
     pollWaitForNamespaceRateLimitToken?: boolean;
     frontendNamespaceRps?: number;
     frontendGlobalNamespaceRps?: number;
@@ -202,6 +216,11 @@ type WorkflowTaskCompletionDynamicOverrides =
     workerRegistryEntryTtlMs?: number;
     automaticActivityReschedulingEnabled?: boolean;
     workerHeartbeatLeaseTimeoutMs?: number;
+    blobSizeLimitErrorBytes?: number;
+    blobSizeLimitWarnBytes?: number;
+    memoSizeLimitErrorBytes?: number;
+    memoSizeLimitWarnBytes?: number;
+    maximumSignalsPerExecution?: number;
   };
 
 interface FairnessWeightOverrideConfigLimit {
@@ -517,6 +536,13 @@ function dynamicSettingValue(
   field: keyof WorkflowTaskCompletionDynamicOverrides,
   context: string,
 ): boolean | number | string[] | CallbackAllowedAddressRule[] {
+  if (field === 'workflowTaskRetryMaxIntervalMs') {
+    const intervalMs = dynamicDurationMilliseconds(raw, context);
+    if (intervalMs > maximumWorkflowTaskRetryIntervalMs) {
+      throw new Error(`${context} exceeds the maximum supported duration`);
+    }
+    return intervalMs;
+  }
   if (field === 'workflowHeartbeatNotificationDispatchTimeoutMs') {
     const timeoutMs = dynamicDurationMilliseconds(raw, context);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 30_000) {
@@ -566,7 +592,7 @@ function dynamicSettingValue(
     }
     return raw;
   }
-  if (field === 'enabled' || field === 'standaloneActivitiesEnabled' ||
+  if (field === 'enabled' || field === 'crossNamespaceCommandsEnabled' || field === 'standaloneActivitiesEnabled' ||
     field === 'standaloneActivityStartDelayEnabled' || field === 'standaloneActivityOperatorCommandsEnabled' ||
     field === 'standaloneActivityCallbacksEnabled' ||
     field === 'pollWaitForNamespaceRateLimitToken' ||
@@ -700,6 +726,7 @@ function parseTemporalDynamicConfig(raw: string): WorkflowTaskCompletionDynamicC
     { key: 'frontend.rps', field: 'frontendRps', namespaceScoped: false },
     { key: 'frontend.globalRPS', field: 'frontendGlobalRps', namespaceScoped: false },
     { key: 'system.operatorRPSRatio', field: 'operatorRpsRatio', namespaceScoped: false },
+    { key: 'system.enableCrossNamespaceCommands', field: 'crossNamespaceCommandsEnabled', namespaceScoped: false },
     {
       key: 'system.pollWaitForNamespaceRateLimitToken',
       field: 'pollWaitForNamespaceRateLimitToken',
@@ -764,6 +791,7 @@ function parseTemporalDynamicConfig(raw: string): WorkflowTaskCompletionDynamicC
     { key: 'frontend.maxBadBinaries', field: 'frontendMaxBadBinaries', namespaceScoped: true },
     { key: 'history.enableWorkflowTaskCompletionPagination', field: 'enabled', namespaceScoped: true },
     { key: 'history.workflowTaskHeartbeatTimeout', field: 'workflowTaskHeartbeatTimeoutMs', namespaceScoped: true },
+    { key: 'history.workflowTaskRetryMaxInterval', field: 'workflowTaskRetryMaxIntervalMs', namespaceScoped: false },
     {
       key: 'history.workflowHeartbeatNotificationRolloutPercent',
       field: 'workflowHeartbeatNotificationRolloutPercent',
@@ -845,6 +873,11 @@ function parseTemporalDynamicConfig(raw: string): WorkflowTaskCompletionDynamicC
     { key: 'limit.historyCount.warn', field: 'countWarn', namespaceScoped: true },
     { key: 'limit.historyCount.error', field: 'countError', namespaceScoped: true },
     { key: 'limit.historyCount.suggestContinueAsNew', field: 'countSuggestContinueAsNew', namespaceScoped: true },
+    { key: 'limit.blobSize.error', field: 'blobSizeLimitErrorBytes', namespaceScoped: true },
+    { key: 'limit.blobSize.warn', field: 'blobSizeLimitWarnBytes', namespaceScoped: true },
+    { key: 'limit.memoSize.error', field: 'memoSizeLimitErrorBytes', namespaceScoped: true },
+    { key: 'limit.memoSize.warn', field: 'memoSizeLimitWarnBytes', namespaceScoped: true },
+    { key: 'history.maximumSignalsPerExecution', field: 'maximumSignalsPerExecution', namespaceScoped: true },
     { key: 'worker.batcherRPS', field: 'batcherRPS', namespaceScoped: true },
     { key: 'worker.batcherConcurrency', field: 'batcherConcurrency', namespaceScoped: true },
     { key: 'frontend.MaxConcurrentBatchOperationPerNamespace', field: 'maxConcurrentBatchOperation', namespaceScoped: true },
@@ -1290,9 +1323,26 @@ export class WorkflowTaskCompletionPaginationConfigProvider {
     };
   }
 
+  workflowExecutionLimitsForNamespace(namespaceName: string): WorkflowExecutionLimits {
+    const defaults = this.dynamicConfig.defaults;
+    const namespace = this.dynamicConfig.namespaces.get(namespaceName);
+    return {
+      maximumSignalsPerExecution: namespace?.maximumSignalsPerExecution ??
+        defaults.maximumSignalsPerExecution ?? 10_000,
+      blobSizeLimitWarnBytes: namespace?.blobSizeLimitWarnBytes ?? defaults.blobSizeLimitWarnBytes ?? 512 * 1024,
+      blobSizeLimitErrorBytes: namespace?.blobSizeLimitErrorBytes ?? defaults.blobSizeLimitErrorBytes ?? 2 * 1024 * 1024,
+      memoSizeLimitWarnBytes: namespace?.memoSizeLimitWarnBytes ?? defaults.memoSizeLimitWarnBytes ?? 2 * 1024,
+      memoSizeLimitErrorBytes: namespace?.memoSizeLimitErrorBytes ?? defaults.memoSizeLimitErrorBytes ?? 2 * 1024 * 1024,
+    };
+  }
+
   numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute(namespaceName: string): number {
     return this.dynamicConfig.namespaces.get(namespaceName)?.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute ??
       this.dynamicConfig.defaults.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute ?? 5;
+  }
+
+  workflowTaskRetryMaxIntervalMs(): number {
+    return this.dynamicConfig.defaults.workflowTaskRetryMaxIntervalMs ?? defaultWorkflowTaskRetryMaxIntervalMs;
   }
 
   searchAttributeValidationLimitsForNamespace(namespaceName: string): SearchAttributeValidationLimits {
@@ -1546,6 +1596,10 @@ export class WorkflowTaskCompletionPaginationConfigProvider {
   maxExecutionCountBatchOperationForNamespace(namespaceName: string): number {
     return this.dynamicConfig.namespaces.get(namespaceName)?.maxExecutionCountBatchOperation ??
       this.dynamicConfig.defaults.maxExecutionCountBatchOperation ?? 1000;
+  }
+
+  crossNamespaceCommandsEnabled(): boolean {
+    return this.dynamicConfig.defaults.crossNamespaceCommandsEnabled ?? false;
   }
 
   standaloneActivitiesEnabledForNamespace(namespaceName: string): boolean {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ServiceError } from '@grpc/grpc-js';
 import { temporal, temporalProtoRoot } from '../src/temporal-proto.js';
+import { historyEvent } from '../src/history/events.js';
 import {
   command,
   decodePayload,
@@ -360,7 +361,7 @@ test('start rejects missing required fields with INVALID_ARGUMENT and an unknown
     }), status.INVALID_ARGUMENT, /workflowType/i);
     await expectRpcError(driver.rpc('startWorkflowExecution', {
       workflowId: 'no-queue', workflowType: { name: 'wf' }, requestId: 'r2',
-    }), status.INVALID_ARGUMENT, /taskQueue/i);
+    }), status.INVALID_ARGUMENT, /missing task queue name/i);
     await expectRpcError(driver.harness.rpc('startWorkflowExecution', {
       namespace: 'no-such-namespace', workflowId: 'wf', workflowType: { name: 'wf' }, taskQueue: { name: 'q' },
       requestId: 'r3',
@@ -688,6 +689,59 @@ test('a signal retried with the same requestId is recorded once', async () => {
     assert.deepEqual(decodePayloads(events[2]!.workflowExecutionSignaledEventAttributes.input), ['ping']);
     assert.equal(events[2]!.workflowExecutionSignaledEventAttributes.requestId, 'signal-1');
     assert.equal(events[3]!.workflowExecutionSignaledEventAttributes.requestId, 'signal-2');
+  });
+});
+
+test('signal retries while a workflow task is in flight are recorded once', async () => {
+  await run(async driver => {
+    const runId = await driver.start('signal-buffered-retry');
+    const task = await driver.pollWorkflowTask('signal-buffered-retry-queue');
+    await signal(driver, 'signal-buffered-retry', { requestId: 'signal-1' });
+    await signal(driver, 'signal-buffered-retry', { requestId: 'signal-1', input: jsonPayloads('retry') });
+    await signalWithStart(driver, 'signal-buffered-retry', { requestId: 'signal-1' });
+    await signal(driver, 'signal-buffered-retry', { requestId: 'signal-2' });
+    await driver.completeWorkflowTask(task, [command.startTimer('t', 60)]);
+    const signals = (await driver.history('signal-buffered-retry', runId))
+      .filter(event => event.workflowExecutionSignaledEventAttributes)
+      .map(event => event.workflowExecutionSignaledEventAttributes);
+    assert.deepEqual(signals.map(signal => signal.requestId), ['signal-1', 'signal-2']);
+    assert.deepEqual(decodePayloads(signals[0]!.input), ['ping']);
+  });
+});
+
+test('a legacy signal buffered after the first lookup is still deduplicated', async () => {
+  await run(async driver => {
+    const runId = await driver.start('signal-legacy-buffer');
+    const task = await driver.pollWorkflowTask('signal-legacy-buffer-queue');
+    await signal(driver, 'signal-legacy-buffer', { requestId: 'new' });
+    const namespaceId = driver.harness.store.getNamespaceByName(driver.namespace)!.id;
+    const key = { namespaceId, workflowId: 'signal-legacy-buffer', runId };
+    const legacy = historyEvent(4, enums.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+      'workflowExecutionSignaledEventAttributes', { signalName: 'legacy', requestId: 'legacy' });
+    assert.equal(driver.harness.store.appendSignalHistory(key, 4, [legacy]), 'appended');
+    await signal(driver, 'signal-legacy-buffer', { requestId: 'legacy' });
+    await driver.completeWorkflowTask(task, [command.startTimer('t', 60)]);
+    const signals = (await driver.history('signal-legacy-buffer', runId))
+      .filter(event => event.workflowExecutionSignaledEventAttributes)
+      .map(event => event.workflowExecutionSignaledEventAttributes.requestId);
+    assert.deepEqual(signals, ['new', 'legacy']);
+  });
+});
+
+test('cancellation requests while a workflow task is in flight are recorded once', async () => {
+  await run(async driver => {
+    const runId = await driver.start('cancel-buffered-retry');
+    const task = await driver.pollWorkflowTask('cancel-buffered-retry-queue');
+    for (const requestId of ['cancel-1', 'cancel-1', 'cancel-2', '']) {
+      await driver.rpc('requestCancelWorkflowExecution', {
+        workflowExecution: { workflowId: 'cancel-buffered-retry', runId }, requestId, reason: requestId,
+      });
+    }
+    await driver.completeWorkflowTask(task, [command.startTimer('t', 60)]);
+    const cancellations = (await driver.history('cancel-buffered-retry', runId))
+      .filter(event => event.workflowExecutionCancelRequestedEventAttributes);
+    assert.equal(cancellations.length, 1);
+    assert.equal(cancellations[0]!.workflowExecutionCancelRequestedEventAttributes.cause, 'cancel-1');
   });
 });
 

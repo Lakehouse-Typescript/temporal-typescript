@@ -1,18 +1,20 @@
 import {
   credentials,
+  Metadata,
   makeGenericClientConstructor,
   Server,
   ServerCredentials,
   type ServiceError,
 } from '@grpc/grpc-js';
-import { TemporalWorkflowService } from '../../src/history/workflow-service.js';
+import { TemporalWorkflowService, type TemporalWorkflowServiceOptions } from '../../src/history/workflow-service.js';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../../src/persistence/sqlite-store.js';
 import { workflowServiceDefinition } from '../../src/transport/proto-service.js';
 
 export type RpcResponse = Record<string, any>;
 type UnaryMethod = (
   request: Record<string, unknown>,
-  options: { deadline: Date },
+  metadata: Metadata,
+  options: { deadline: Date | number },
   callback: (error: ServiceError | null, response?: RpcResponse) => void,
 ) => unknown;
 type AsyncStore = ReturnType<typeof asyncifySQLiteEventStore>;
@@ -20,7 +22,7 @@ type AsyncStore = ReturnType<typeof asyncifySQLiteEventStore>;
 export interface InProcessService {
   store: SQLiteEventStore;
   service: TemporalWorkflowService;
-  rpc(methodName: string, request: Record<string, unknown>): Promise<RpcResponse>;
+  rpc(methodName: string, request: Record<string, unknown>, deadline?: Date | number, metadata?: Metadata): Promise<RpcResponse>;
   close(): Promise<void>;
 }
 
@@ -31,9 +33,12 @@ export interface InProcessService {
  */
 export async function startInProcessService(
   wrapStore: (store: AsyncStore) => AsyncStore = store => store,
+  options: TemporalWorkflowServiceOptions = {},
 ): Promise<InProcessService> {
   const store = new SQLiteEventStore(':memory:', 'test-cluster');
-  const service = new TemporalWorkflowService(wrapStore(asyncifySQLiteEventStore(store)), { pollTimeoutMs: 50, clusterName: 'test-cluster' });
+  const service = new TemporalWorkflowService(wrapStore(asyncifySQLiteEventStore(store)), {
+    pollTimeoutMs: 50, clusterName: 'test-cluster', ...options,
+  });
   const served = await serveOverGrpc(service);
   return {
     store,
@@ -68,11 +73,11 @@ async function serveOverGrpc(service: TemporalWorkflowService): Promise<Omit<InP
   const client = new WorkflowClient(`127.0.0.1:${port}`, credentials.createInsecure());
   return {
     service,
-    rpc(methodName, request) {
+    rpc(methodName, request, deadline = new Date(Date.now() + 5_000), metadata = new Metadata()) {
       const method = (client as unknown as Record<string, UnaryMethod>)[methodName];
       if (!method) throw new Error(`WorkflowService client has no ${methodName} method`);
       return new Promise((resolve, reject) => {
-        method.call(client, request, { deadline: new Date(Date.now() + 5_000) }, (error, response) => {
+        method.call(client, request, metadata, { deadline }, (error, response) => {
           if (error) reject(error);
           else resolve(response ?? {});
         });

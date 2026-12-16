@@ -63,6 +63,13 @@ function scheduleHarness(runningWorkflows: Set<string>) {
     store: store as ScheduleStore,
     config: {
       scheduleSpecMaxIterations: () => 10_000,
+      workflowExecutionLimitsForNamespace: () => ({
+        maximumSignalsPerExecution: 10_000,
+        blobSizeLimitWarnBytes: 512 * 1024,
+        blobSizeLimitErrorBytes: 2 * 1024 * 1024,
+        memoSizeLimitWarnBytes: 2 * 1024,
+        memoSizeLimitErrorBytes: 2 * 1024 * 1024,
+      }),
       chasmSchedulerTimeSkippingEnabledForNamespace: () => false,
       workflowTimeSkippingMaxSessionSkipCountForNamespace: () => 100,
     },

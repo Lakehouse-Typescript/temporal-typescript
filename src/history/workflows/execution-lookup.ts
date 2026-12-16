@@ -32,6 +32,7 @@ import { RpcError } from '../../transport/grpc.js';
 import { durationSeconds, required, timestampMilliseconds } from '../workflow-service-helpers.js';
 import { internalNexusHttpWorkflowType, standaloneNexusWorkflowType } from '../nexus/nexus-history.js';
 import { workflowHistoryShardId } from '../history-shards.js';
+import { workflowTaskStartToCloseTimeout } from '../workflow-task-retry-timeout.js';
 import {
   historyState,
   standaloneActivityWorkflowType,
@@ -50,7 +51,8 @@ export interface ExecutionLookupRequest {
 }
 
 /** Members of TemporalWorkflowService that ExecutionLookup uses; see WorkflowServiceHost. */
-export type ExecutionLookupHost = Pick<WorkflowServiceHost, 'asyncStore' | 'clusterRuntimeInfo'>;
+export type ExecutionLookupHost = Pick<WorkflowServiceHost,
+  'asyncStore' | 'clusterRuntimeInfo' | 'workflowTaskCompletionPaginationConfigProvider'>;
 
 export class ExecutionLookup {
   constructor(private readonly host: ExecutionLookupHost) {}
@@ -111,7 +113,11 @@ export class ExecutionLookup {
     timeout?: { seconds?: number; nanos?: number },
     eventTime = Date.now(),
   ): Promise<Uint8Array> {
-    const startToCloseTimeout = timeout ?? this.workflowTaskTimeoutFromHistory(await this.host.asyncStore.listHistory(this.key(record)));
+    const defaultTimeout = timeout ?? this.workflowTaskTimeoutFromHistory(await this.host.asyncStore.listHistory(this.key(record)));
+    const startToCloseTimeout = workflowTaskStartToCloseTimeout(
+      defaultTimeout, record, eventId, attempt,
+      this.host.workflowTaskCompletionPaginationConfigProvider.workflowTaskRetryMaxIntervalMs(),
+    );
     // As in Temporal (CurrentTaskQueue): a task for a workflow with a sticky queue is scheduled there.
     // Callers that clear the sticky queue in the same write pass the record without it.
     const taskQueue = record.stickyTaskQueue

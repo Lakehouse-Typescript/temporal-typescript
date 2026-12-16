@@ -648,11 +648,13 @@ export class CassandraScheduleStore {
     return matches.sort(compareDueSchedules);
   }
 
-  async deleteSchedule(namespaceIdValue: string, scheduleId: string): Promise<boolean> {
+  async deleteSchedule(namespaceIdValue: string, scheduleId: string, expectedConflictToken?: Uint8Array): Promise<boolean> {
     const namespaceId = uuid(namespaceIdValue, 'namespace ID');
     for (let attempt = 0; attempt < 5; attempt++) {
       const current = await this.getSchedule(namespaceIdValue, scheduleId);
       if (!current) return false;
+      if (expectedConflictToken !== undefined &&
+        !Buffer.from(current.conflictToken).equals(Buffer.from(expectedConflictToken))) return false;
       const result = await this.connection.execute(`DELETE FROM ts_schedules_by_namespace
         WHERE namespace_id = ? AND schedule_id = ? IF conflict_token = ?`,
       [namespaceId, scheduleId, Buffer.from(current.conflictToken)], this.connection.conditionalOptions());

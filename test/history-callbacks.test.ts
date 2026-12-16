@@ -12,6 +12,7 @@ import {
 } from '../src/history/callbacks/callback-service.js';
 import type { CallbackAllowedAddressRule } from '../src/history/workflow-task-completion-pagination.js';
 import type { NexusCircuitBreakerPermit } from '../src/history/nexus-circuit-breaker.js';
+import { nexusExternalFailureFromJson, type NexusFailureJson } from '../src/history/nexus/nexus-http.js';
 import type { RpcError } from '../src/transport/grpc.js';
 
 const namespace = { id: 'namespace-id', name: 'default' } as NamespaceRecord;
@@ -180,6 +181,32 @@ test('an internal callback completes the caller operation directly and records s
   assert.deepEqual(circuitResults, [], 'internal callbacks bypass the HTTP circuit breaker');
 });
 
+test('Nexus callbacks preserve workflow failure and cancellation details', async () => {
+  const payload = { metadata: { encoding: Buffer.from('json/plain') }, data: Buffer.from('{"code":42}') };
+  for (const canceled of [false, true]) {
+    const terminal = canceled
+      ? historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+        'workflowExecutionCanceledEventAttributes', { details: { payloads: [payload] } }, startTime + 1_000)
+      : historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+        'workflowExecutionFailedEventAttributes', { failure: {
+          message: 'Greeting failed', applicationFailureInfo: { type: 'GreetingFailure', nonRetryable: true,
+            details: { payloads: [payload] } },
+        } }, startTime + 1_000);
+    const { store, outcomes } = fakeStore([delivery({ nexus: { url: 'temporal://system' } })], [], [completedHistory()[0]!, terminal]);
+    const { service } = callbackService(store, {
+      async completeNexusOperationFromCallback(_namespace, _token, state, body) {
+        assert.equal(state, canceled ? 'canceled' : 'failed');
+        const failure = nexusExternalFailureFromJson(JSON.parse(Buffer.from(body).toString('utf8')) as NexusFailureJson);
+        const info = canceled ? failure.canceledFailureInfo : failure.applicationFailureInfo;
+        if (!canceled) assert.equal(failure.applicationFailureInfo?.type, 'GreetingFailure');
+        assert.equal(Buffer.from(info?.details?.payloads?.[0]?.data ?? []).toString(), '{"code":42}');
+      },
+    });
+    await service.processDueCallbackDeliveries(namespace, 10);
+    assert.deepEqual(outcomes, [{ id: 'delivery-1', outcome: { success: true } }]);
+  }
+});
+
 test('a callback for a timed-out workflow reports the timeout as its failure', async () => {
   const timedOut = [
     completedHistory()[0]!,
@@ -198,7 +225,9 @@ test('a callback for a timed-out workflow reports the timeout as its failure', a
   assert.equal(await service.processDueCallbackDeliveries(namespace, 10), 1);
   const [, , state, body] = completions[0] as [string, string, string, Uint8Array];
   assert.equal(state, 'failed');
-  assert.equal(JSON.parse(Buffer.from(body).toString('utf8')).message, 'Workflow timed out');
+  const failure = nexusExternalFailureFromJson(JSON.parse(Buffer.from(body).toString('utf8')) as NexusFailureJson);
+  assert.equal(failure.message, 'operation exceeded internal timeout');
+  assert.ok(failure.timeoutFailureInfo);
 
   const handler = delivery({ nexusHandler: { taskQueue: '', taskQueueName: 'handlers', service: 'svc', operation: 'op' } });
   const request = await callbackService(fakeStore([], [], timedOut).store).service.nexusHandlerCallbackRequest(handler);

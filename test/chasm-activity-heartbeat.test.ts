@@ -101,3 +101,18 @@ test('the heartbeat timer is dropped when the attempt ends', () => {
   assert.equal(failed.state.heartbeatTimerDeadline, undefined);
   assert.equal(failed.state.heartbeatDeadline, undefined);
 });
+
+test('activity retry overrides preserve zero and signed delay semantics', () => {
+  const { state } = startedActivity();
+  const withPolicy = { ...state, request: { ...state.request, retryPolicy: {
+    initialInterval: { seconds: 1 }, maximumInterval: { seconds: 2 }, maximumAttempts: 3,
+  } } };
+  const fail = (seconds: number) => component.transition(withPolicy, {
+    type: 'failed', now: 2_000, failure: { applicationFailureInfo: { type: 'Boom', nextRetryDelay: { seconds } } },
+  }, context(2_000)).state;
+  assert.equal(fail(0).status, 'failed');
+  const negative = fail(-1);
+  assert.equal(negative.status, 'scheduled');
+  assert.equal(negative.currentAttemptScheduledTime, 1_000);
+  assert.equal(fail(10).currentAttemptScheduledTime, 12_000);
+});

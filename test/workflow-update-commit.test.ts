@@ -5,6 +5,7 @@ import {
   makeGenericClientConstructor,
   Server,
   ServerCredentials,
+  type ClientUnaryCall,
   type ServiceError,
 } from '@grpc/grpc-js';
 import { temporal } from '../src/temporal-proto.js';
@@ -19,6 +20,58 @@ type UnaryMethod = (
   options: { deadline: Date },
   callback: (error: ServiceError | null, response?: RpcResponse) => void,
 ) => unknown;
+
+test('canceling update-with-start releases its waiting caller', async () => {
+  const store = new SQLiteEventStore(':memory:', 'test-cluster');
+  const service = new TemporalWorkflowService(asyncifySQLiteEventStore(store), { pollTimeoutMs: 5_000, clusterName: 'test-cluster' });
+  await service.initialize();
+  const server = new Server();
+  server.addService(workflowServiceDefinition, service.handlers());
+  let client: { close(): void } | undefined;
+  let bound = false;
+  try {
+    const port = await new Promise<number>((resolve, reject) => server.bindAsync('127.0.0.1:0', ServerCredentials.createInsecure(),
+      (error, value) => { if (error) reject(error); else { bound = true; resolve(value); } }));
+    const WorkflowClient = makeGenericClientConstructor(workflowServiceDefinition, 'WorkflowService');
+    const rpcClient = new WorkflowClient(`127.0.0.1:${port}`, credentials.createInsecure());
+    client = rpcClient;
+    const namespace = 'cancel-multi';
+    await callRpc(rpcClient, 'registerNamespace', { namespace, workflowExecutionRetentionPeriod: { seconds: 86_400 } });
+    const method = (rpcClient as unknown as Record<string, UnaryMethod>).executeMultiOperation!;
+    let call!: ClientUnaryCall;
+    const result = new Promise<void>(resolve => {
+      call = method.call(rpcClient, {
+        namespace,
+        operations: [{ startWorkflow: {
+          namespace, workflowId: 'cancel-multi', workflowType: { name: 'workflow' },
+          taskQueue: { name: 'queue' }, requestId: 'start',
+          workflowIdConflictPolicy: temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+        } }, { updateWorkflow: {
+          namespace, workflowExecution: { workflowId: 'cancel-multi' },
+          request: { meta: { updateId: 'update' }, input: { name: 'update' } },
+          waitPolicy: { lifecycleStage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED },
+        } }],
+      }, { deadline: new Date(Date.now() + 8_000) }, () => resolve()) as ClientUnaryCall;
+    });
+    const states = (service as unknown as { workflowUpdates: Map<string, { waiters?: number }> }).workflowUpdates;
+    const waitFor = async (condition: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (!condition()) {
+        if (Date.now() >= deadline) throw new Error('Update waiter did not reach the expected state');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    };
+    await waitFor(() => [...states.values()].some(state => (state.waiters ?? 0) > 0));
+    call.cancel();
+    await result;
+    await waitFor(() => [...states.values()].every(state => !state.waiters));
+  } finally {
+    client?.close();
+    if (bound) await new Promise<void>(resolve => server.tryShutdown(() => resolve()));
+    await service.close();
+    store.close();
+  }
+});
 
 function callRpc(client: object, methodName: string, request: Record<string, unknown>): Promise<RpcResponse> {
   const method = (client as Record<string, UnaryMethod>)[methodName];

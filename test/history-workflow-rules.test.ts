@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { status } from '@grpc/grpc-js';
 import type { google, temporal as Temporal } from '@temporalio/proto';
-import type { NamespaceRecord, WorkflowRuleRecord } from '../src/domain.js';
+import type { NamespaceRecord, WorkflowRecord, WorkflowRuleRecord } from '../src/domain.js';
 import { decodeMessage, encodeMessage } from '../src/history/workflow-service-helpers.js';
 import { temporal } from '../src/temporal-proto.js';
 import {
   compileActivityPredicate,
+  workflowRuleMatchesWorkflow,
   WorkflowRuleService,
   type WorkflowRuleServiceDependencies,
   type WorkflowRuleStore,
 } from '../src/history/workflow-rules/workflow-rule-service.js';
+import { systemSearchAttributes } from '../src/search-attributes.js';
+import { parseVisibilityQueryExpression } from '../src/visibility-query.js';
 import type { RpcError } from '../src/transport/grpc.js';
 
 const namespace = {
@@ -125,7 +128,6 @@ function ruleService(store: WorkflowRuleStore, rulesApiEnabled = true, maxRules 
       return namespace;
     },
     resolveExecutionAsync: notUsed,
-    parseVisibilityQueryWithAttributes: notUsed,
     pendingActivitiesAsync: notUsed,
     activityOptionsForAsync: notUsed,
     activityRetryDelay: notUsed,
@@ -143,6 +145,56 @@ test('activity predicates compile to matchers and malformed predicates are rejec
   assert.equal(matches({ activitytype: 'refund', attempts: 5 }), false);
   assert.throws(() => compileActivityPredicate('Bogus = 1'),
     (error: RpcError) => error.code === status.INVALID_ARGUMENT && /Unsupported activity predicate field/.test(error.message));
+});
+
+test('unstarted activities use the epoch for scalar time comparisons and have no time range', () => {
+  const unstarted = { startedtime: -62_135_596_800_000_000_000n, startedtimepresent: 0 };
+  const epoch = "'1970-01-01T00:00:00Z'";
+  const later = "'2000-01-01T00:00:00Z'";
+  assert.equal(compileActivityPredicate(`StartedTime = ${epoch}`)(unstarted), true);
+  assert.equal(compileActivityPredicate(`StartedTime != ${epoch}`)(unstarted), false);
+  assert.equal(compileActivityPredicate('StartedTime = -1')(unstarted), true);
+  assert.equal(compileActivityPredicate(`StartedTime < ${later}`)(unstarted), true);
+  assert.equal(compileActivityPredicate(`StartedTime >= ${later}`)(unstarted), false);
+  assert.equal(compileActivityPredicate(`StartedTime BETWEEN ${epoch} AND ${later}`)(unstarted), false);
+  assert.equal(compileActivityPredicate(`StartedTime NOT BETWEEN ${epoch} AND ${later}`)(unstarted), true);
+});
+
+test('last failure matching requires a failure message and the contains operator', () => {
+  assert.equal(compileActivityPredicate("LastFailure CONTAINS 'retry'")({}), false);
+  assert.equal(compileActivityPredicate("LastFailure CONTAINS 'retry'")({ lastfailure: 'retry later' }), true);
+  assert.equal(compileActivityPredicate("LastFailure != 'retry'")({}), false);
+  assert.throws(() => compileActivityPredicate("LastFailure = 'retry'")({ lastfailure: 'retry' }),
+    /Unsupported LastFailure operator/);
+});
+
+test('activity state predicates accept readable labels and enum names', () => {
+  assert.equal(compileActivityPredicate("ActivityState = 'Started'")({ activitystate: 'Started' }), true);
+  assert.equal(compileActivityPredicate("ActivityState = 'PENDING_ACTIVITY_STATE_STARTED'")({ activitystate: 'Started' }), true);
+});
+
+test('workflow rule visibility matches execution fields and short-circuits unsupported fields', () => {
+  const record = {
+    workflowId: 'order-42', workflowType: 'order', status: 'running', startTime: Date.parse('2024-01-02T00:00:00Z'),
+  } as WorkflowRecord;
+  const matches = (query: string): boolean => {
+    const expression = parseVisibilityQueryExpression(query, {}, systemSearchAttributes, 0, {
+      allowNotBetween: true, requireRfc3339DateString: true, normalizeWorkflowStatus: false,
+    });
+    assert.ok(expression);
+    return workflowRuleMatchesWorkflow(record, expression);
+  };
+  assert.equal(matches("WorkflowId STARTS_WITH 'order-' AND WorkflowType = 'order'"), true);
+  assert.equal(matches("WorkflowType STARTS_WITH 'ord'"), false);
+  assert.equal(matches("WorkflowType STARTS_WITH 'order-extra'"), true);
+  assert.equal(matches("WorkflowType NOT STARTS_WITH 'ord'"), true);
+  assert.equal(matches("WorkflowType != ''"), true);
+  assert.equal(matches("ExecutionStatus = 'Running' AND StartTime < '2025-01-01T00:00:00Z'"), true);
+  assert.equal(matches("ExecutionStatus = 'running'"), false);
+  assert.equal(matches("StartTime BETWEEN '2024-01-01T00:00:00Z' AND '2024-01-03T00:00:00Z'"), true);
+  assert.equal(matches("StartTime NOT BETWEEN '2024-01-01T00:00:00Z' AND '2024-01-03T00:00:00Z'"), false);
+  assert.equal(matches("TaskQueue = 'other' OR WorkflowId = 'order-42'"), false);
+  assert.equal(matches("WorkflowId = 'order-42' OR TaskQueue = 'other'"), true);
 });
 
 test('rule creation is gated, validated, idempotent per request ID and bounded per namespace', async () => {

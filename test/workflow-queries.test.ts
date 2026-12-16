@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { temporalProtoRoot } from '../src/temporal-proto.js';
+import { interposeOnce, startInProcessService, startPeerService, type InProcessService } from './support/in-process-service.js';
 import {
   command,
   decodePayloads,
@@ -8,14 +10,114 @@ import {
   expectRpcError,
   jsonPayload,
   jsonPayloads,
+  registerNamespace,
+  seconds,
   status,
   withDriver,
   type RpcResponse,
-  type WorkflowDriver,
+  WorkflowDriver,
 } from './support/workflow-driver.js';
 
 const { QueryRejectCondition, QueryResultType, WorkflowExecutionStatus } = enums;
 const ANSWERED = QueryResultType.QUERY_RESULT_TYPE_ANSWERED;
+
+test('a delayed first task rejects queries that cannot wait and accepts them after a signal bypasses the delay', async () => {
+  await withDriver('queries-start-delay', async driver => {
+    const workflowId = 'wf-delayed-query';
+    const taskQueue = `${workflowId}-queue`;
+    await driver.start(workflowId, { workflowStartDelay: seconds(30) });
+    const request = { namespace: driver.namespace, execution: { workflowId }, query: { queryType: 'state' } };
+    for (const deadline of [new Date(Date.now() + 5_000), Infinity]) {
+      const error = await expectRpcError(driver.harness.rpc('queryWorkflow', request, deadline),
+        status.FAILED_PRECONDITION, /Workflow task is not scheduled yet/);
+      const encoded = error.metadata.get('grpc-status-details-bin')[0];
+      assert.ok(encoded instanceof Buffer);
+      assert.equal(temporalProtoRoot.google.rpc.Status.decode(encoded).details[0]?.type_url,
+        'type.googleapis.com/temporal.api.errordetails.v1.WorkflowNotReadyFailure');
+    }
+    await driver.rpc('signalWithStartWorkflowExecution', {
+      workflowId, workflowType: { name: 'test-workflow' }, taskQueue: { name: taskQueue },
+      identity: 'client', requestId: 'bypass-delay', signalName: 'wake',
+    });
+    const pending = driver.harness.rpc('queryWorkflow', request, Infinity);
+    void pending.catch(() => undefined);
+    const task = await driver.pollWorkflowTask(taskQueue);
+    await answerQueries(driver, task);
+    await pending;
+  });
+});
+
+test('a query with enough time waits for the delayed first workflow task', async () => {
+  await withDriver('queries-start-delay-wait', async driver => {
+    const workflowId = 'wf-delayed-query-wait';
+    const taskQueue = `${workflowId}-queue`;
+    await driver.start(workflowId, { workflowStartDelay: seconds(1) });
+    await withQueries(driver, taskQueue, async query => {
+      const pending = query({ execution: { workflowId }, query: { queryType: 'state' } });
+      await new Promise(resolve => setTimeout(resolve, 1_100));
+      await driver.harness.service.processDueTimers();
+      const task = await driver.pollWorkflowTask(taskQueue);
+      await answerQueries(driver, task);
+      await pending;
+    });
+  });
+});
+
+test('queries fail fast after repeated workflow task failures and recover after a successful task', async () => {
+  await withDriver('queries-task-failures', async driver => {
+    const workflowId = 'wf-task-failures';
+    const taskQueue = `${workflowId}-queue`;
+    await driver.start(workflowId);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const task = await driver.pollWorkflowTask(taskQueue);
+      assert.equal(task.attempt, attempt);
+      await driver.rpc('respondWorkflowTaskFailed', { taskToken: task.taskToken, identity: 'worker', cause: 1 });
+    }
+    const request = { execution: { workflowId }, query: { queryType: 'state' } };
+    const checkNotReady = async (): Promise<void> => {
+      const error = await expectRpcError(driver.rpc('queryWorkflow', request), status.FAILED_PRECONDITION,
+        /Workflow Task in failed state/);
+      const encoded = error.metadata.get('grpc-status-details-bin')[0];
+      assert.ok(encoded instanceof Buffer);
+      const detail = temporalProtoRoot.google.rpc.Status.decode(encoded).details[0];
+      assert.equal(detail?.type_url, 'type.googleapis.com/temporal.api.errordetails.v1.WorkflowNotReadyFailure');
+    };
+    await checkNotReady();
+    const retry = await driver.pollWorkflowTask(taskQueue);
+    assert.equal(retry.attempt, 3);
+    await checkNotReady();
+    await driver.completeWorkflowTask(retry);
+    await withQueries(driver, taskQueue, async query => {
+      const pending = query(request);
+      const task = await driver.pollWorkflowTask(taskQueue);
+      await answerQueries(driver, task);
+      await pending;
+    });
+  });
+});
+
+test('a reset workflow task attempt allows queries despite earlier failures', async () => {
+  await withDriver('queries-task-reset', async driver => {
+    const workflowId = 'wf-task-reset';
+    const taskQueue = `${workflowId}-queue`;
+    await driver.start(workflowId);
+    const first = await driver.pollWorkflowTask(taskQueue);
+    await driver.rpc('respondWorkflowTaskFailed', { taskToken: first.taskToken, identity: 'worker', cause: 1 });
+    const second = await driver.pollWorkflowTask(taskQueue);
+    await driver.rpc('respondWorkflowTaskFailed', {
+      taskToken: second.taskToken, identity: 'worker',
+      cause: enums.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW,
+    });
+    await withQueries(driver, taskQueue, async query => {
+      const pending = query({ execution: { workflowId }, query: { queryType: 'state' } });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const task = await driver.pollWorkflowTask(taskQueue);
+      assert.equal(task.attempt, 2);
+      await answerQueries(driver, task);
+      await pending;
+    });
+  });
+});
 
 type QueryCall = (request: Record<string, unknown>) => Promise<RpcResponse>;
 
@@ -112,6 +214,12 @@ test('a query with no workflow task outstanding is dispatched as a query task an
       const response = await pending;
       assert.deepEqual(decodePayloads(response.queryResult), [{ count: 3 }]);
       assert.equal(response.queryRejected, null);
+      assert.deepEqual({ ...response.link?.workflow }, {
+        namespace: driver.namespace,
+        workflowId: 'wf-legacy',
+        runId,
+        reason: 'Query processed',
+      });
     });
 
     assert.deepEqual(await driver.historyNames('wf-legacy'), START_AND_FIRST_TASK, 'queries never write history');
@@ -232,13 +340,19 @@ test('a query task can be answered only once; the second RespondQueryTaskComplet
 
 test('NOT_OPEN rejects queries on closed workflows with their close status and dispatches nothing', async () => {
   await withDriver('queries-not-open', async driver => {
-    const { taskQueue: completedQueue } = await driver.startAndComplete('wf-completed', [command.completeWorkflow('done')]);
+    const { taskQueue: completedQueue, runId } = await driver.startAndComplete('wf-completed', [command.completeWorkflow('done')]);
     const completed = await driver.rpc('queryWorkflow', {
       execution: { workflowId: 'wf-completed' },
       query: { queryType: 'state' },
       queryRejectCondition: QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_OPEN,
     });
     assert.equal(completed.queryRejected?.status, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED);
+    assert.deepEqual({ ...completed.link?.workflow }, {
+      namespace: driver.namespace,
+      workflowId: 'wf-completed',
+      runId,
+      reason: 'Query rejected',
+    });
     assert.equal(completed.queryResult, null);
     assert.equal(await driver.pollWorkflowTaskOrNone(completedQueue), undefined);
 
@@ -306,6 +420,146 @@ test('a closed workflow is still queried through a worker when the reject condit
       assert.deepEqual(decodePayloads((await pending).queryResult), ['boom']);
     });
     assert.deepEqual(await driver.historyNames('wf-closed'), closedHistory);
+  });
+});
+
+test('a terminated workflow can be queried after a completed workflow task', async () => {
+  await withDriver('queries-terminated', async driver => {
+    const { runId, taskQueue } = await driver.startAndComplete('wf-terminated', []);
+    await driver.rpc('terminateWorkflowExecution', {
+      workflowExecution: { workflowId: 'wf-terminated' }, reason: 'test', identity: 'client',
+    });
+    await withQueries(driver, taskQueue, async query => {
+      const pending = query({
+        execution: { workflowId: 'wf-terminated' },
+        query: { queryType: 'state' },
+        queryRejectCondition: QueryRejectCondition.QUERY_REJECT_CONDITION_NONE,
+      });
+      const task = await driver.pollWorkflowTask(taskQueue);
+      assert.equal(carriedQuery(task).queryType, 'state');
+      await driver.rpc('respondQueryTaskCompleted', {
+        taskToken: task.taskToken, completedType: ANSWERED, queryResult: jsonPayloads('last state'),
+      });
+      const response = await pending;
+      assert.deepEqual(decodePayloads(response.queryResult), ['last state']);
+      assert.equal(response.link?.workflow?.runId, runId);
+    });
+  });
+});
+
+test('a workflow closed before its first completed task cannot be queried', async () => {
+  await withDriver('queries-before-first-task', async driver => {
+    await driver.start('wf-early');
+    await driver.rpc('terminateWorkflowExecution', {
+      workflowExecution: { workflowId: 'wf-early' }, reason: 'test', identity: 'client',
+    });
+    const request = { execution: { workflowId: 'wf-early' }, query: { queryType: 'state' } };
+    await expectRpcError(driver.rpc('queryWorkflow', {
+      ...request, queryRejectCondition: QueryRejectCondition.QUERY_REJECT_CONDITION_NONE,
+    }), status.FAILED_PRECONDITION);
+    const rejected = await driver.rpc('queryWorkflow', {
+      ...request, queryRejectCondition: QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_OPEN,
+    });
+    assert.equal(rejected.queryRejected?.status, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED);
+  });
+});
+
+test('termination racing query enqueue respects the reject condition and completed task history', async () => {
+  for (const scenario of ['answered', 'early', 'rejected'] as const) {
+    const namespace = `query-race-${scenario}`;
+    const harness: InProcessService = await startInProcessService(interposeOnce(
+      'enqueueWorkflowQuery', () => true, () => harness.rpc('terminateWorkflowExecution', {
+        namespace, workflowExecution: { workflowId: 'wf-race' }, reason: 'test', identity: 'client',
+      }),
+    ));
+    try {
+      await registerNamespace(harness, namespace);
+      const driver = new WorkflowDriver(harness, namespace);
+      if (scenario === 'answered') await driver.startAndComplete('wf-race', []);
+      else await driver.start('wf-race');
+      const request = {
+        execution: { workflowId: 'wf-race' }, query: { queryType: 'state' },
+        queryRejectCondition: scenario === 'rejected'
+          ? QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_OPEN : QueryRejectCondition.QUERY_REJECT_CONDITION_NONE,
+      };
+      if (scenario === 'early') {
+        await expectRpcError(driver.rpc('queryWorkflow', request), status.FAILED_PRECONDITION);
+      } else if (scenario === 'rejected') {
+        const response = await driver.rpc('queryWorkflow', request);
+        assert.equal(response.queryRejected?.status, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED);
+      } else {
+        await withQueries(driver, 'wf-race-queue', async query => {
+          const pending = query(request);
+          let task: RpcResponse | undefined;
+          for (let attempt = 0; attempt < 10 && !task; attempt++) {
+            task = await driver.pollWorkflowTaskOrNone('wf-race-queue');
+          }
+          assert.ok(task, 'the query is dispatched after termination');
+          await driver.rpc('respondQueryTaskCompleted', {
+            taskToken: task.taskToken, completedType: ANSWERED, queryResult: jsonPayloads('state'),
+          });
+          assert.deepEqual(decodePayloads((await pending).queryResult), ['state']);
+        });
+      }
+    } finally {
+      await harness.close();
+    }
+  }
+});
+
+test('a query buffered on a workflow task is dispatched when the workflow is terminated', async () => {
+  await withDriver('queries-terminate-buffered', async driver => {
+    const { runId, taskQueue } = await driver.startAndComplete('wf-buffered', []);
+    await driver.rpc('signalWorkflowExecution', {
+      workflowExecution: { workflowId: 'wf-buffered' }, signalName: 'change', requestId: 'signal-change',
+    });
+    const namespaceId = driver.harness.store.getNamespaceByName(driver.namespace)!.id;
+    await withQueries(driver, taskQueue, async query => {
+      const pending = query({
+        execution: { workflowId: 'wf-buffered' }, query: { queryType: 'state' },
+        queryRejectCondition: QueryRejectCondition.QUERY_REJECT_CONDITION_NONE,
+      });
+      const deadline = Date.now() + 2_000;
+      while (!driver.harness.store.listPendingWorkflowQueries({ namespaceId, workflowId: 'wf-buffered', runId }).length) {
+        assert.ok(Date.now() < deadline, 'the query was buffered');
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      await driver.rpc('terminateWorkflowExecution', {
+        workflowExecution: { workflowId: 'wf-buffered' }, reason: 'test', identity: 'client',
+      });
+      let task: RpcResponse | undefined;
+      for (let attempt = 0; attempt < 10 && !task; attempt++) task = await driver.pollWorkflowTaskOrNone(taskQueue);
+      assert.ok(task, 'the buffered query is released to a worker');
+      await driver.rpc('respondQueryTaskCompleted', {
+        taskToken: task.taskToken, completedType: ANSWERED, queryResult: jsonPayloads('terminated state'),
+      });
+      assert.deepEqual(decodePayloads((await pending).queryResult), ['terminated state']);
+    });
+  });
+});
+
+test('a query waiting on another host fails when the workflow closes before its first task', async () => {
+  await withDriver('queries-early-peer', async driver => {
+    const peer = await startPeerService(driver.harness.store);
+    try {
+      const runId = await driver.start('wf-early-peer');
+      const namespaceId = driver.harness.store.getNamespaceByName(driver.namespace)!.id;
+      const pending = driver.rpc('queryWorkflow', {
+        execution: { workflowId: 'wf-early-peer' }, query: { queryType: 'state' },
+      });
+      const failed = expectRpcError(pending, status.FAILED_PRECONDITION);
+      const deadline = Date.now() + 2_000;
+      while (!driver.harness.store.listPendingWorkflowQueries({ namespaceId, workflowId: 'wf-early-peer', runId }).length) {
+        assert.ok(Date.now() < deadline, 'the query was buffered');
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      await peer.rpc('terminateWorkflowExecution', {
+        namespace: driver.namespace, workflowExecution: { workflowId: 'wf-early-peer' }, reason: 'test', identity: 'client',
+      });
+      await failed;
+    } finally {
+      await peer.close();
+    }
   });
 });
 

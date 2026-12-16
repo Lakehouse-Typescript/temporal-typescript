@@ -43,6 +43,7 @@ export interface VisibilityQueryParserOptions {
   datetimeNumbersAreSeconds?: boolean;
   datetimeNumbersRequireIntegerNanoseconds?: boolean;
   requireRfc3339DateString?: boolean;
+  normalizeWorkflowStatus?: boolean;
 }
 
 export function parseVisibilityOrderBy(
@@ -73,6 +74,7 @@ export function parseVisibilityOrderBy(
     if (separator?.kind !== 'punctuation' || separator.value !== ',') {
       throw new VisibilityQueryError('Expected a comma between ORDER BY fields');
     }
+    if (cursor === tokens.length) throw new VisibilityQueryError('Expected a Search Attribute name in ORDER BY');
   }
   return sorts;
 }
@@ -230,16 +232,19 @@ export function parseVisibilityQueryExpression(
       expectPunctuation(')');
       let value = queryTime;
       const signToken = peek();
-      if (signToken?.kind === 'operator' && (signToken.value === '+' || signToken.value === '-')) {
+      // A sign adjacent to a number is tokenized with that number, even after NOW().
+      const signedNumber = signToken?.kind === 'number' && /^[+-]/.test(signToken.value);
+      if (signedNumber || signToken?.kind === 'operator' && (signToken.value === '+' || signToken.value === '-')) {
         take();
-        const offset = take();
-        if (offset.kind === 'string') value += (signToken.value === '-' ? -1 : 1) * parseDuration(offset.value);
+        const sign = signToken.value.startsWith('-') ? -1 : 1;
+        const offset = signedNumber ? { kind: 'number' as const, value: signToken.value.slice(1) } : take();
+        if (offset.kind === 'string') value += sign * parseDuration(offset.value);
         else if (offset.kind === 'number' && /^\d+$/.test(offset.value)) {
           const nanoseconds = Number(offset.value);
           if (!Number.isSafeInteger(nanoseconds)) {
             throw new VisibilityQueryError('NOW() integer offsets must be safe integer nanoseconds');
           }
-          value += (signToken.value === '-' ? -1 : 1) * nanoseconds / 1_000_000;
+          value += sign * nanoseconds / 1_000_000;
         }
         else throw new VisibilityQueryError('NOW() offsets must be quoted durations or integer nanoseconds');
       }
@@ -298,7 +303,8 @@ export function parseVisibilityQueryExpression(
       if (attributeType === textType && !tokenizeText(token.value).length) {
         throw new VisibilityQueryError(`Text Search Attribute ${attributeName} cannot be queried with an empty string`);
       }
-      return attributeName === 'ExecutionStatus' ? normalizeWorkflowStatus(token.value) : token.value;
+      return attributeName === 'ExecutionStatus' && options.normalizeWorkflowStatus !== false
+        ? normalizeWorkflowStatus(token.value) : token.value;
     }
     throw new VisibilityQueryError(`Search Attribute ${attributeName} has an unsupported type`);
   };

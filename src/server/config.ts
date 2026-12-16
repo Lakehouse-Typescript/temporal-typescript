@@ -42,7 +42,7 @@ export interface ServerRoles {
   runsAdminService: boolean;
   /** MatchingService listener and Matching task store. */
   runsMatching: boolean;
-  /** Timers, retention, schedules, replication, and the other History background processors. */
+  /** Retention, schedules, replication, and other shared background processors. */
   runsBackgroundProcessors: boolean;
   /** HTTP API, Nexus, and replication ingress (TEMPORAL_HTTP_HOST:TEMPORAL_HTTP_PORT). */
   runsHttpIngress: boolean;

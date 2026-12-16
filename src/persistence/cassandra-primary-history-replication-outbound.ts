@@ -120,7 +120,8 @@ export class CassandraPrimaryReplicationOutbound {
       fairness_weight: 1,
       request_id: requestId,
       status: workflow.status,
-      next_event_id: workflow.nextEventId,
+      // Transient tasks are requeued on the receiving cluster. Only committed events are replicated.
+      next_event_id: workflow.transientWorkflowTask?.scheduledEventId ?? workflow.nextEventId,
       start_time: workflow.startTime,
       execution_time: workflow.executionTime ?? workflow.startTime,
       close_time: workflow.closeTime,
@@ -133,7 +134,7 @@ export class CassandraPrimaryReplicationOutbound {
       versioning_behavior: 0,
       versioning_transition_active: workflow.versioningTransitionActive ?? false,
       versioning_transition_target_json: workflow.versioningTransitionTarget ?? null,
-      transient_workflow_task_json: workflow.transientWorkflowTask ?? null,
+      transient_workflow_task_json: null,
     });
 
     const taskRows = new Map<string, Record<string, unknown>>();
@@ -184,7 +185,8 @@ export class CassandraPrimaryReplicationOutbound {
     for (const task of matchingSnapshots) {
       if (task.state === 'deleted' || task.kind === 'workflow-query') continue;
       const scheduledEventId = task.scheduledEventId;
-      const attempt = task.attempt ?? 0;
+      const attempt = task.kind === 'workflow' && workflow.transientWorkflowTask?.scheduledEventId === scheduledEventId
+        ? Math.max(0, workflow.transientWorkflowTask.attempt - 1) : task.attempt ?? 0;
       const row: Record<string, unknown> = {
         id: task.id,
         temporal_task_id: task.temporalTaskId ?? '1',
@@ -346,6 +348,7 @@ export class CassandraPrimaryReplicationOutbound {
         sourceClusterName: this.host.localClusterName,
         namespace,
         workflow: workflowRow,
+        ...(workflow.workflowTaskAttempt === undefined ? {} : { workflowTaskAttempt: workflow.workflowTaskAttempt }),
         events: eventData.map(data => encodePortableReplicationRow({
           event_id: historyEventId(data),
           event_data: Buffer.from(data),

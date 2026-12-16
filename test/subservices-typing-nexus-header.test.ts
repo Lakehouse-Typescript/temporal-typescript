@@ -73,7 +73,16 @@ function fakeStore(history: Uint8Array[], tasks: LeasedTask[] = []) {
 function nexusService(store: NexusStore, overrides: Partial<NexusServiceDependencies> = {}): NexusService {
   return new NexusService({
     store,
-    config: { callbackRetryDelayMs: () => 1_000 },
+    config: {
+      callbackRetryDelayMs: () => 1_000,
+      workflowExecutionLimitsForNamespace: () => ({
+        maximumSignalsPerExecution: 10_000,
+        blobSizeLimitWarnBytes: 512 * 1024,
+        blobSizeLimitErrorBytes: 2 * 1024 * 1024,
+        memoSizeLimitWarnBytes: 2 * 1024,
+        memoSizeLimitErrorBytes: 2 * 1024 * 1024,
+      }),
+    },
     matchingClient: undefined,
     nexusCircuitBreaker: {
       acquire: (_namespaceId, destination) => ({ allowed: true, permit: { key: destination, generation: 1, probe: false } }),

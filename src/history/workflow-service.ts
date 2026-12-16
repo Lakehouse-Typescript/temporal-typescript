@@ -1,4 +1,4 @@
-import { Metadata, status, type UntypedServiceImplementation } from '@grpc/grpc-js';
+import { Metadata, status, type ServiceError, type UntypedServiceImplementation } from '@grpc/grpc-js';
 import { sessionWorkerHeartbeatTimeoutMs } from '../config/runtime-settings.js';
 import type { temporal as temporalProtoTypes } from '@temporalio/proto';
 import { temporal } from '../temporal-proto.js';
@@ -53,6 +53,7 @@ import type {
 import {
   internalRequestIdMetadataKey,
   internalWorkflowRuleScanJobIdMetadataKey,
+  internalWorkflowSourceMetadataKey,
 } from '../transport/internal-request-fields.js';
 import {
   forwardedPrincipalFromMetadata,
@@ -167,6 +168,39 @@ import type { WorkflowTaskHistorySummary } from './events.js';
 // Re-exported for existing importers of this module (server.ts validates callback tokens with it).
 export { validateNexusCompletionTokenRequestId } from './nexus/nexus-history.js';
 export type { NexusHttpResponse } from './nexus/nexus-http.js';
+
+type ChildWorkflowStartSource = NonNullable<Parameters<WorkflowStarts['startWorkflowExecution']>[2]>;
+interface InternalWorkflowSource {
+  parent?: ChildWorkflowStartSource;
+  external?: ExternalWorkflowRequestSource;
+  childClose?: { child: WorkflowKey; initiatedEventId: number; firstExecutionRunId: string };
+}
+
+function internalWorkflowSource(metadata: Metadata | undefined, trusted: boolean): InternalWorkflowSource | undefined {
+  const value = trusted ? metadata?.get(internalWorkflowSourceMetadataKey)[0] : undefined;
+  if (typeof value !== 'string' || !value) return undefined;
+  try {
+    const bytes = Buffer.from(value, 'base64url');
+    if (bytes.toString('base64url') !== value) throw new Error('Invalid encoding');
+    const source = JSON.parse(bytes.toString('utf8')) as InternalWorkflowSource;
+    const parent = source.parent;
+    const external = source.external;
+    const childClose = source.childClose;
+    if (parent && (!parent.namespaceId || !parent.namespace || !parent.workflowId || !parent.runId ||
+      !Number.isSafeInteger(parent.initiatedEventId) || parent.initiatedEventId <= 0)) throw new Error('Invalid parent');
+    if (external && (!external.externalWorkflowExecution?.workflowId || !external.externalWorkflowExecution.runId)) {
+      throw new Error('Invalid external source');
+    }
+    if (childClose && (!childClose.child?.namespaceId || !childClose.child.workflowId || !childClose.child.runId ||
+      !childClose.firstExecutionRunId || !Number.isSafeInteger(childClose.initiatedEventId) || childClose.initiatedEventId <= 0)) {
+      throw new Error('Invalid child close');
+    }
+    if (!parent && !external && !childClose) throw new Error('Missing source');
+    return source;
+  } catch {
+    throw new RpcError(status.INVALID_ARGUMENT, 'Invalid internal workflow source');
+  }
+}
 
 /**
  * Settings and collaborators of a {@link TemporalWorkflowService}. Each is optional; the defaults suit a single-process
@@ -459,8 +493,6 @@ export class TemporalWorkflowService {
       clusterRuntimeInfo: this.clusterRuntimeInfo,
       getNamespaceAsync: namespace => this.getNamespaceAsync(namespace),
       resolveExecutionAsync: request => this.resolveExecutionAsync(request),
-      parseVisibilityQueryWithAttributes: (query, customAttributeTypes, queryTime, aliases) =>
-        this.parseVisibilityQueryWithAttributes(query, customAttributeTypes, queryTime, aliases),
       pendingActivitiesAsync: (history, key, transaction) => this.pendingActivitiesAsync(history, key, transaction),
       activityOptionsForAsync: (record, scheduledEventId, scheduled, history, transaction) =>
         this.activityOptionsForAsync(record, scheduledEventId, scheduled, history, transaction),
@@ -532,7 +564,9 @@ export class TemporalWorkflowService {
       config: this.workflowTaskCompletionPaginationConfigProvider,
       nexusCircuitBreaker: this.nexusCircuitBreaker,
       completeNexusOperationFromCallback: (namespaceName, callbackToken, operationState, body, contentType, headers) =>
-        this.nexus.completeNexusOperationFromCallback(namespaceName, callbackToken, operationState, body, contentType, headers),
+        this.nexus.completeNexusOperationFromCallback(
+          namespaceName, callbackToken, operationState, body, contentType, headers, undefined, true,
+        ),
     });
     this.nexus = new NexusService({
       store: this.asyncStore,
@@ -832,6 +866,46 @@ export class TemporalWorkflowService {
       rpcRequest => this.startWorkflowExecution(rpcRequest));
   }
 
+  private startChildWorkflowFromProcessor(
+    request: Parameters<WorkflowStarts['startWorkflowExecution']>[0], parent: ChildWorkflowStartSource,
+  ): Promise<unknown> {
+    return this.workflowOperationFromProcessor('startWorkflowExecution', request,
+      rpcRequest => this.startWorkflowExecution(rpcRequest, undefined, parent), '', '', { parent });
+  }
+
+  private externalWorkflowFromProcessor(
+    method: 'signalWorkflowExecution' | 'requestCancelWorkflowExecution', request: RpcRequest,
+    external: ExternalWorkflowRequestSource,
+  ): Promise<unknown> {
+    return this.workflowOperationFromProcessor(method, request, rpcRequest => method === 'signalWorkflowExecution'
+      ? this.signalWorkflowExecution(rpcRequest, external) : this.requestCancelWorkflowExecution(rpcRequest, external),
+    '', '', { external });
+  }
+
+  private terminateWorkflowFromProcessor(request: RpcRequest): Promise<unknown> {
+    return this.workflowOperationFromProcessor('terminateWorkflowExecution', request,
+      rpcRequest => this.terminateWorkflowExecution(rpcRequest));
+  }
+
+  private async recordChildCompletionFromProcessor(
+    parent: WorkflowKey, child: WorkflowKey, initiatedEventId: number, firstExecutionRunId: string,
+  ): Promise<unknown> {
+    const namespace = await this.asyncStore.getNamespaceById(parent.namespaceId);
+    if (!namespace) throw new RpcError(status.NOT_FOUND, 'Parent namespace was not found');
+    const request = { namespace: namespace.name, workflowExecution: { workflowId: parent.workflowId, runId: parent.runId } };
+    const childClose = { child, initiatedEventId, firstExecutionRunId };
+    return this.workflowOperationFromProcessor('signalWorkflowExecution', request,
+      () => this.childWorkflows.recordChildCompletion(parent, childClose), '', '', { childClose });
+  }
+
+  private async recordChildCompletionOnOwner(request: RpcRequest, childClose: NonNullable<InternalWorkflowSource['childClose']>): Promise<unknown> {
+    const namespace = await this.getNamespaceAsync(request.namespace);
+    const execution = request.workflowExecution as { workflowId?: string; runId?: string } | undefined;
+    if (!execution?.workflowId || !execution.runId) throw new RpcError(status.INVALID_ARGUMENT, 'Parent execution is required');
+    return this.childWorkflows.recordChildCompletion({ namespaceId: namespace.id, ...execution,
+      workflowId: execution.workflowId, runId: execution.runId }, childClose);
+  }
+
   /** Runs a batch job's per-target operation as an internal caller of the routed WorkflowService path. */
   private runBatchWorkflowOperation(
     operation: BatchWorkflowOperation,
@@ -873,6 +947,7 @@ export class TemporalWorkflowService {
     operation: RpcOperation,
     internalRequestId = '',
     internalWorkflowRuleScanJobId = '',
+    source?: InternalWorkflowSource,
   ): Promise<unknown> {
     const routedOperation = this.routedOperation(workflowServiceDefinition, methodName, operation);
     const metadata = new Metadata();
@@ -882,10 +957,17 @@ export class TemporalWorkflowService {
     if (internalWorkflowRuleScanJobId) {
       metadata.set(internalWorkflowRuleScanJobIdMetadataKey, internalWorkflowRuleScanJobId);
     }
-    return Promise.resolve(routedOperation(request, () => false, {
-      metadata,
-      deadline: Date.now() + 60_000,
-    }));
+    if (source) metadata.set(internalWorkflowSourceMetadataKey, Buffer.from(JSON.stringify(source)).toString('base64url'));
+    return Promise.resolve().then(() => routedOperation(request, () => false, {
+      metadata, deadline: Date.now() + 60_000,
+    })).catch((error: unknown) => {
+      if (error instanceof Error && !(error instanceof RpcError) &&
+        typeof (error as ServiceError).code === 'number' && (error as ServiceError).metadata instanceof Metadata) {
+        const remote = error as ServiceError;
+        throw new RpcError(remote.code, remote.details || remote.message);
+      }
+      throw error;
+    });
   }
 
   handlers(trustForwardedPrincipalMetadata = false): UntypedServiceImplementation {
@@ -922,7 +1004,9 @@ export class TemporalWorkflowService {
       listNamespaces: request => this.listNamespaces(request),
       updateNamespace: request => this.updateNamespace(request),
       deprecateNamespace: request => this.deprecateNamespace(request),
-      executeMultiOperation: request => this.executeMultiOperation(request),
+      executeMultiOperation: (request, cancelled, context) =>
+        withRpcCancellationSignal(cancelled, context?.onCancelled, signal =>
+          this.executeMultiOperation(request, cancelled, signal)),
       startBatchOperation: request => this.batchOperations.startBatchOperation(request),
       stopBatchOperation: request => this.batchOperations.stopBatchOperation(request),
       describeBatchOperation: request => this.batchOperations.describeBatchOperation(request),
@@ -992,12 +1076,19 @@ export class TemporalWorkflowService {
           requestWithInternalWorkflowRuleScanJobId(request, context?.metadata),
         ),
       ),
-      startWorkflowExecution: request => this.startWorkflowExecutionRpc(request),
+      startWorkflowExecution: (request, _cancelled, context) => {
+        const parent = internalWorkflowSource(context?.metadata, trustForwardedPrincipalMetadata)?.parent;
+        return parent ? this.startWorkflowExecution(request, undefined, parent) : this.startWorkflowExecutionRpc(request);
+      },
       signalWithStartWorkflowExecution: request => this.signalWithStartWorkflowExecution(request),
-      getWorkflowExecutionHistory: (request, cancelled, context) => request.waitNewEvent === true
-        ? withRpcCancellationSignal(cancelled, context?.onCancelled, signal =>
-          this.getWorkflowExecutionHistory(request, false, signal))
-        : this.getWorkflowExecutionHistory(request),
+      getWorkflowExecutionHistory: (request, cancelled, context) => {
+        const clientName = context?.metadata.get('client-name')[0];
+        const includeTransient = clientName !== 'temporal-cli' && clientName !== 'temporal-ui';
+        return request.waitNewEvent === true
+          ? withRpcCancellationSignal(cancelled, context?.onCancelled, signal =>
+            this.getWorkflowExecutionHistory(request, false, signal, includeTransient))
+          : this.getWorkflowExecutionHistory(request, false, undefined, includeTransient);
+      },
       getWorkflowExecutionHistoryReverse: request => this.getWorkflowExecutionHistory(request, true),
       pollWorkflowTaskQueue: (request, cancelled, context) =>
         this.pollWorkflowTaskQueue(request, cancelled, context?.onCancelled),
@@ -1027,8 +1118,13 @@ export class TemporalWorkflowService {
         this.pollNexusTaskQueue(request, cancelled, context?.onCancelled),
       respondNexusTaskCompleted: request => this.nexus.respondNexusTaskCompleted(request),
       respondNexusTaskFailed: request => this.nexus.respondNexusTaskFailed(request),
-      signalWorkflowExecution: request => this.signalWorkflowExecution(request),
-      requestCancelWorkflowExecution: request => this.requestCancelWorkflowExecution(request),
+      signalWorkflowExecution: (request, _cancelled, context) => {
+        const source = internalWorkflowSource(context?.metadata, trustForwardedPrincipalMetadata);
+        return source?.childClose ? this.recordChildCompletionOnOwner(request, source.childClose)
+          : this.signalWorkflowExecution(request, source?.external);
+      },
+      requestCancelWorkflowExecution: (request, _cancelled, context) => this.requestCancelWorkflowExecution(
+        request, internalWorkflowSource(context?.metadata, trustForwardedPrincipalMetadata)?.external),
       pauseWorkflowExecution: request => this.pauseWorkflowExecution(request),
       unpauseWorkflowExecution: request => this.unpauseWorkflowExecution(request),
       resetWorkflowExecution: request => this.resetWorkflowExecution(request),
@@ -1045,7 +1141,8 @@ export class TemporalWorkflowService {
       getClusterInfo: () => this.getClusterInfo(),
       getSystemInfo: () => this.getSystemInfo(),
       queryWorkflow: (request, cancelled, context) =>
-        withRpcCancellationSignal(cancelled, context?.onCancelled, signal => this.queryWorkflow(request, signal)),
+        withRpcCancellationSignal(cancelled, context?.onCancelled,
+          signal => this.queryWorkflow(request, signal, context?.deadline)),
       updateWorkflowExecution: (request, cancelled, context) =>
         withRpcCancellationSignal(cancelled, context?.onCancelled, signal =>
           this.updateWorkflowExecution(request, cancelled, signal)),
@@ -1123,9 +1220,11 @@ export class TemporalWorkflowService {
         if (trustForwardedPrincipalMetadata || !context) return routed(request, cancelled, context);
         const metadata = context.metadata.clone();
         if (metadata.get(internalRequestIdMetadataKey).length === 0 &&
-          metadata.get(internalWorkflowRuleScanJobIdMetadataKey).length === 0) return routed(request, cancelled, context);
+          metadata.get(internalWorkflowRuleScanJobIdMetadataKey).length === 0 &&
+          metadata.get(internalWorkflowSourceMetadataKey).length === 0) return routed(request, cancelled, context);
         metadata.remove(internalRequestIdMetadataKey);
         metadata.remove(internalWorkflowRuleScanJobIdMetadataKey);
+        metadata.remove(internalWorkflowSourceMetadataKey);
         return routed(request, cancelled, { ...context, metadata });
       });
     }
@@ -1708,6 +1807,7 @@ export class TemporalWorkflowService {
   processDueTimers(options: {
     skipInternalTransferTasks?: boolean;
     skipTimerAndTimeoutTasks?: boolean;
+    shouldStop?: () => boolean;
   } = {}): Promise<number> {
     return this.dueTasks.processDueTimers(options);
   }
@@ -2193,12 +2293,6 @@ export class TemporalWorkflowService {
     return this.activityState.retainedActivityExecutionState(record, scheduledEventId, previous, update);
   }
 
-  private getLeasedActivityTaskById(
-    request: Parameters<ActivityState['getLeasedActivityTaskById']>[0],
-  ): Promise<{ record?: WorkflowRecord; task: LeasedTask }> {
-    return this.activityState.getLeasedActivityTaskById(request);
-  }
-
   private activityAttemptIsRunning(
     history: Uint8Array[],
     scheduledEventId: number,
@@ -2667,8 +2761,10 @@ export class TemporalWorkflowService {
   // Implemented by WorkflowStarts (./workflows/workflow-start.ts).
   private executeMultiOperation(
     request: ApiRequest<temporalProtoTypes.api.workflowservice.v1.IExecuteMultiOperationRequest>,
+    isCancelled: () => boolean = () => false,
+    signal?: AbortSignal,
   ): Promise<unknown> {
-    return this.workflowStarts.executeMultiOperation(request);
+    return this.workflowStarts.executeMultiOperation(request, isCancelled, signal);
   }
 
   private ensureWorkflowUpdateId(request: Parameters<WorkflowStarts['ensureWorkflowUpdateId']>[0]): string {
@@ -2866,8 +2962,9 @@ export class TemporalWorkflowService {
     originalRequest: Parameters<HistoryReads['getWorkflowExecutionHistory']>[0],
     reverse = false,
     signal?: AbortSignal,
+    includeTransient = true,
   ): Promise<unknown> {
-    return this.historyReads.getWorkflowExecutionHistory(originalRequest, reverse, signal);
+    return this.historyReads.getWorkflowExecutionHistory(originalRequest, reverse, signal, includeTransient);
   }
 
   // Implemented by SpeculativeWorkflowTasks (./workflows/speculative-workflow-tasks.ts).
@@ -3360,10 +3457,11 @@ export class TemporalWorkflowService {
   private pendingWorkflowUpdateMessages(
     key: WorkflowKey,
     history: Uint8Array[],
-    taskToken?: string,
+    taskToken: string,
+    sequencingEventId: number,
     useRecoveredStateOnly = false,
   ): ReturnType<WorkflowUpdates['pendingWorkflowUpdateMessages']> {
-    return this.updates.pendingWorkflowUpdateMessages(key, history, taskToken, useRecoveredStateOnly);
+    return this.updates.pendingWorkflowUpdateMessages(key, history, taskToken, sequencingEventId, useRecoveredStateOnly);
   }
 
   private applyWorkflowUpdateMessages(
@@ -3372,8 +3470,11 @@ export class TemporalWorkflowService {
     firstEventId: number,
     key: WorkflowKey,
     workflowUpdateHistoryIndex?: Parameters<WorkflowUpdates['applyWorkflowUpdateMessages']>[4],
+    taskSequencingEventId?: number,
   ): { events: Uint8Array[]; rejectedUpdateIds: string[] } {
-    return this.updates.applyWorkflowUpdateMessages(messages, history, firstEventId, key, workflowUpdateHistoryIndex);
+    return this.updates.applyWorkflowUpdateMessages(
+      messages, history, firstEventId, key, workflowUpdateHistoryIndex, taskSequencingEventId,
+    );
   }
 
   private hasWorkflowUpdateAfterStartedTask(
@@ -3408,8 +3509,9 @@ export class TemporalWorkflowService {
   private queryWorkflow(
     request: ApiRequest<temporalProtoTypes.api.workflowservice.v1.IQueryWorkflowRequest>,
     signal?: AbortSignal,
+    deadline?: Date | number,
   ): Promise<unknown> {
-    return this.queries.queryWorkflow(request, signal);
+    return this.queries.queryWorkflow(request, signal, deadline);
   }
 
   private respondQueryTaskCompleted(

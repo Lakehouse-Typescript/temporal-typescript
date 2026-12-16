@@ -245,14 +245,18 @@ export class TimeoutProcessor {
       }
     }
     if (task.timeoutType === 'workflow-run' || task.timeoutType === 'workflow-execution') {
-      const retryPlan = task.timeoutType === 'workflow-run'
-        ? await this.host.workflowRetryPlan(record, {
-          message: 'workflow timeout',
-          timeoutFailureInfo: { timeoutType: TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE },
-        })
-        : undefined;
-      const successorWorkflow = retryPlan?.successor ?? (task.timeoutType === 'workflow-run'
-        ? await this.host.workflowCronSuccessor(record, history)
+      const startedEvent = history.find(event => historyEventId(event) === 1);
+      const started = startedEvent ? eventAttributes(startedEvent, 'workflowExecutionStartedEventAttributes') : undefined;
+      const expiration = started?.workflowExecutionExpirationTime;
+      const canContinue = task.timeoutType === 'workflow-run' &&
+        (!expiration || timestampMilliseconds(expiration) > Date.now());
+      const failure = {
+        message: 'workflow timeout',
+        timeoutFailureInfo: { timeoutType: TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE },
+      };
+      const retryPlan = canContinue ? await this.host.workflowRetryPlan(record, failure) : undefined;
+      const successorWorkflow = retryPlan?.successor ?? (canContinue
+        ? await this.host.workflowCronSuccessor(record, history, { failure })
         : undefined);
       const bufferedWorkflowEvents = await this.host.asyncStore.listBufferedWorkflowEvents(key);
       const timeoutEventId = record.nextEventId + bufferedWorkflowEvents.length;

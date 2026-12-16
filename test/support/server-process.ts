@@ -11,7 +11,7 @@ import {
   type Client,
   type ServiceError,
 } from '@grpc/grpc-js';
-import { adminServiceDefinition, workflowServiceDefinition } from '../../src/transport/proto-service.js';
+import { adminServiceDefinition, operatorServiceDefinition, workflowServiceDefinition } from '../../src/transport/proto-service.js';
 import { createFreshDatabase, sqlTestUrl, type FreshDatabase, type SqlBackend } from '../sql-test-databases.js';
 
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -421,18 +421,28 @@ export function temporaryDataDirectory(): { path: string; remove(): void } {
   return { path, remove: () => rmSync(path, { recursive: true, force: true }) };
 }
 
-export interface WorkflowClient {
+export interface ServiceClient {
   call(methodName: string, request: Record<string, unknown>, timeoutMs?: number): Promise<RpcResponse>;
   close(): void;
 }
 
+export type WorkflowClient = ServiceClient;
+
 export function workflowClient(address: string): WorkflowClient {
-  const Constructor = makeGenericClientConstructor(workflowServiceDefinition, 'WorkflowService');
+  return serviceClient(address, workflowServiceDefinition, 'WorkflowService');
+}
+
+export function operatorClient(address: string): ServiceClient {
+  return serviceClient(address, operatorServiceDefinition, 'OperatorService');
+}
+
+function serviceClient(address: string, definition: typeof workflowServiceDefinition, serviceName: string): ServiceClient {
+  const Constructor = makeGenericClientConstructor(definition, serviceName);
   const client = new Constructor(address, credentials.createInsecure()) as Client;
   return {
     call(methodName, request, timeoutMs = 10_000) {
       const method = (client as unknown as Record<string, UnaryMethod>)[methodName];
-      if (!method) throw new Error(`WorkflowService client has no ${methodName} method`);
+      if (!method) throw new Error(`${serviceName} client has no ${methodName} method`);
       return new Promise((resolve, reject) => {
         method.call(client, request, { deadline: new Date(Date.now() + timeoutMs) }, (error, response) => {
           if (error) reject(error);

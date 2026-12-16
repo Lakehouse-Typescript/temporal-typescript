@@ -9,10 +9,11 @@
  * fencing in the store still decides between processes during a shard handoff.
  *
  * Signals, cancel requests, terminations, workflow task completions, activity outcomes and heartbeats, and timer and
- * timeout processing use it. Task starts cannot (the store picks the task, and so the workflow, inside its transaction); nor
- * can Updates, which wait for a workflow task completion on the same workflow, or child, parent and external-workflow
- * tasks, which act on a second workflow. Those still rely on the store's conflict check and their own retries. No user of the serializer calls an operation on another workflow
- * while it holds its own, so two workflows never wait on each other.
+ * timeout processing use it. Update admission also serializes its short state change with workflow task completion;
+ * the Update RPC releases the serializer before waiting for a workflow task. Task starts cannot (the store picks the
+ * task, and so the workflow, inside its transaction), nor can child, parent and external-workflow tasks, which act on
+ * a second workflow. Those still rely on the store's conflict check and their own retries. No user of the serializer
+ * calls an operation on another workflow while it holds its own, so two workflows never wait on each other.
  *
  * `run` is re-entrant within one async call chain, so a cycle that calls another operation on the same workflow does
  * not wait for itself. Work started inside `run` and left running after it returns stays marked as holding the

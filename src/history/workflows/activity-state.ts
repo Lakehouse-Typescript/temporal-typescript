@@ -11,14 +11,12 @@
  * activity state.
  */
 import type { temporal as Temporal } from '@temporalio/proto';
-import { status } from '@grpc/grpc-js';
 import { temporal } from '../../temporal-proto.js';
-import { maximumTemporalDurationMs } from '../../temporal-duration.js';
+import { maximumGoDurationMs } from '../../temporal-duration.js';
 import type {
   ActivityExecutionPrincipalRecord,
   ActivityExecutionStateRecord,
   ActivityPauseRecord,
-  LeasedTask,
   NewTask,
   WorkflowKey,
   WorkflowRecord,
@@ -37,20 +35,16 @@ import {
   historyEventId,
   timestamp,
 } from '../events.js';
-import { RpcError } from '../../transport/grpc.js';
 import type { ProtoMessage } from '../../transport/proto-types.js';
 import {
   decodeMessage,
   durationSeconds,
   historyEventType,
-  isOpenWorkflow,
-  required,
   timestampMilliseconds,
   timestampNanoseconds,
 } from '../workflow-service-helpers.js';
 import {
 } from '../workflow-rules/workflow-rule-service.js';
-import { chasmActivityTaskId } from '../../matching/chasm-activity-task.js';
 import {
   PendingActivityState,
   RetryState,
@@ -102,14 +96,6 @@ export type ActivityRetryPolicy = RetryPolicyMessage | null | undefined;
 export type EffectiveActivityOptions = Omit<ActivityScheduledAttributes, 'retryPolicy'> &
   Omit<Temporal.api.activity.v1.IActivityOptions, 'retryPolicy'> & { retryPolicy: RetryPolicyMessage };
 
-/** The fields that name an activity task in the *ById activity RPCs. */
-export interface ActivityTaskByIdRequest {
-  namespace?: string | null | undefined;
-  workflowId?: string | null | undefined;
-  runId?: string | null | undefined;
-  activityId?: string | null | undefined;
-}
-
 /** Members of TemporalWorkflowService that ActivityState uses; see WorkflowServiceHost. */
 export type ActivityStateHost = Pick<WorkflowServiceHost,
   | 'activityChasmCoordinator' | 'asyncStore' | 'clusterName' | 'getNamespaceAsync'
@@ -153,69 +139,6 @@ export class ActivityState {
     };
     return state.eagerExecutionAccepted || state.startedByPrincipal || state.closedByPrincipal || state.lastWorkerPrincipal
       ? state : null;
-  }
-
-  async getLeasedActivityTaskById(request: ActivityTaskByIdRequest): Promise<{ record?: WorkflowRecord; task: LeasedTask }> {
-    const activityId = required(request.activityId, 'activityId');
-    const workflowId = String(request.workflowId ?? '');
-    if (this.host.activityChasmCoordinator &&
-      (!workflowId || workflowId === this.host.standaloneActivityWorkflowId(activityId))) {
-      const namespace = await this.host.getNamespaceAsync(request.namespace);
-      const runId = String(request.runId ?? '') || undefined;
-      const native = await this.host.activityChasmCoordinator.lookup(namespace.id, activityId, runId);
-      if (native && (native.state.status === 'started' || native.state.status === 'pause-requested' ||
-        native.state.status === 'cancel-requested' || native.state.status === 'reset-requested') &&
-        native.state.workerTaskToken) {
-        const taskId = chasmActivityTaskId({
-          namespaceId: namespace.id,
-          activityId,
-          runId: native.execution.runId,
-          attempt: native.state.attempt,
-          generation: native.state.matchingTaskGeneration,
-        });
-        return {
-          task: {
-            id: taskId,
-            namespaceId: namespace.id,
-            workflowId: this.host.standaloneActivityWorkflowId(activityId),
-            runId: native.execution.runId,
-            kind: 'activity',
-            taskQueue: native.state.taskQueue,
-            scheduledEventId: 2,
-            availableAt: native.state.currentAttemptScheduledTime,
-            attempt: native.state.attempt,
-            taskToken: native.state.workerTaskToken,
-            leaseOwner: 'matching-service',
-            leaseUntil: Date.now() + 60_000,
-          },
-        };
-      }
-    }
-    let record: WorkflowRecord;
-    let history: Uint8Array[];
-    if (workflowId) {
-      const resolved = await this.host.resolveExecutionAsync({
-        namespace: request.namespace,
-        execution: { workflowId, runId: String(request.runId ?? '') },
-      });
-      record = resolved.record;
-      history = await this.host.asyncStore.listHistory(record);
-    } else {
-      const standalone = await this.host.getStandaloneActivityAsync(request);
-      record = standalone.record;
-      history = standalone.history;
-    }
-    if (!isOpenWorkflow(record.status)) {
-      throw new RpcError(status.NOT_FOUND, `Activity ${activityId} is no longer running`);
-    }
-    for (let index = history.length - 1; index >= 0; index--) {
-      const scheduledEvent = history[index]!;
-      if (historyEventType(scheduledEvent) !== EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED ||
-        String(eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes')?.activityId ?? '') !== activityId) continue;
-      const task = await this.host.asyncStore.getLeasedActivityTask(this.host.key(record), historyEventId(scheduledEvent));
-      if (task) return { record, task };
-    }
-    throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
   }
 
   activityAttemptIsRunning(
@@ -457,12 +380,12 @@ export class ActivityState {
     const nextRetryDelay = failure?.applicationFailureInfo?.nextRetryDelay;
     if (nextRetryDelay == null) return backoff.interval;
     const interval = durationMilliseconds(nextRetryDelay);
-    if (!Number.isFinite(interval) || interval < 0) return backoff.maximum;
+    if (!Number.isFinite(interval)) return backoff.maximum;
     if (overrideLimit === 'policy') {
       // Workflow retries preserve the policy's maximum-interval clamp, including for a zero override.
       return interval > 0 ? Math.min(interval, backoff.maximum) : backoff.maximum;
     }
-    return Math.min(interval, maximumTemporalDurationMs);
+    return Math.max(-maximumGoDurationMs, Math.min(interval, maximumGoDurationMs));
   }
 
   activityRetryDelay(
@@ -498,6 +421,12 @@ export class ActivityState {
     const maximumAttempts = Number(policy.maximumAttempts ?? 0);
     if (maximumAttempts > 0 && attempt >= maximumAttempts) {
       return { retryState: RetryState.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, retryAt: evaluatedAt };
+    }
+
+    // An explicit zero override has no retry interval in the server's activity path.
+    const override = failure?.applicationFailureInfo?.nextRetryDelay;
+    if (override != null && durationMilliseconds(override) === 0) {
+      return { retryState: RetryState.RETRY_STATE_TIMEOUT, retryAt: evaluatedAt };
     }
 
     const retryDelay = this.activityRetryDelay(policy, attempt, failure);

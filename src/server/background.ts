@@ -140,6 +140,50 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
     }, 250));
   }
 
+  // History tasks must run wherever their shards are owned, including split History hosts.
+  if ((config.roles.runsHistoryService || config.roles.runsBackgroundProcessors) && asyncStore && workflowService) {
+    let timerProcessorRunning = false;
+    if (cassandraPrimaryStore) {
+      let cassandraInternalTransferProcessorRunning = false;
+      const runCassandraInternalTransferProcessor = (): void => {
+        if (lifecycle.shuttingDown || cassandraInternalTransferProcessorRunning) return;
+        cassandraInternalTransferProcessorRunning = true;
+        trackBackgroundProcessor('Cassandra internal transfer processor',
+          () => cassandraPrimaryStore.processInternalTransferTasks(Date.now(), task =>
+            workflowService.processCassandraInternalTransferTask(task), 50),
+          () => { cassandraInternalTransferProcessorRunning = false; });
+      };
+      runCassandraInternalTransferProcessor();
+      processors.push(setInterval(runCassandraInternalTransferProcessor, 250));
+      let cassandraTimerProcessorRunning = false;
+      const runCassandraTimerProcessor = (): void => {
+        if (lifecycle.shuttingDown || cassandraTimerProcessorRunning) return;
+        cassandraTimerProcessorRunning = true;
+        trackBackgroundProcessor('Cassandra timer processor',
+          () => cassandraPrimaryStore.processTimerTasks(Date.now(), task =>
+            workflowService.processCassandraTimerTask(task), 50),
+          () => { cassandraTimerProcessorRunning = false; });
+      };
+      runCassandraTimerProcessor();
+      processors.push(setInterval(runCassandraTimerProcessor, 250));
+    }
+    processors.push(setInterval(() => {
+      if (lifecycle.shuttingDown || timerProcessorRunning) return;
+      timerProcessorRunning = true;
+      trackBackgroundProcessor('Timer processor', async () => {
+        if (await asyncStore.hasOwnedHistoryShards()) {
+          return workflowService.processDueTimers({
+            skipInternalTransferTasks: Boolean(cassandraPrimaryStore),
+            skipTimerAndTimeoutTasks: Boolean(cassandraPrimaryStore),
+            shouldStop: () => lifecycle.shuttingDown,
+          });
+        }
+        return 0;
+      },
+        () => { timerProcessorRunning = false; });
+    }, 100));
+  }
+
   if (config.roles.runsBackgroundProcessors) {
     if (!asyncStore || !workflowService) throw new Error('Background processors require History persistence');
     const historyStore = asyncStore;
@@ -147,7 +191,6 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
     let replicationProcessorRunning = false;
     let inboundTaskQueueUserDataReplicationProcessorRunning = false;
     let visibilityProjectionProcessorRunning = false;
-    let timerProcessorRunning = false;
     let workflowRuleExpirationProcessorRunning = false;
     let batchOperationProcessorRunning = false;
     let batchOperationProcessorTimer: ReturnType<typeof setTimeout> | undefined;
@@ -180,30 +223,6 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       };
       runCassandraVisibilityProjectionProcessor();
       processors.push(setInterval(runCassandraVisibilityProjectionProcessor, 1000));
-    }
-    if (cassandraPrimaryStore && workflowService) {
-      let cassandraInternalTransferProcessorRunning = false;
-      const runCassandraInternalTransferProcessor = (): void => {
-        if (lifecycle.shuttingDown || cassandraInternalTransferProcessorRunning) return;
-        cassandraInternalTransferProcessorRunning = true;
-        trackBackgroundProcessor('Cassandra internal transfer processor',
-          () => cassandraPrimaryStore.processInternalTransferTasks(Date.now(), task =>
-            workflowService.processCassandraInternalTransferTask(task), 50),
-          () => { cassandraInternalTransferProcessorRunning = false; });
-      };
-      runCassandraInternalTransferProcessor();
-      processors.push(setInterval(runCassandraInternalTransferProcessor, 250));
-      let cassandraTimerProcessorRunning = false;
-      const runCassandraTimerProcessor = (): void => {
-        if (lifecycle.shuttingDown || cassandraTimerProcessorRunning) return;
-        cassandraTimerProcessorRunning = true;
-        trackBackgroundProcessor('Cassandra timer processor',
-          () => cassandraPrimaryStore.processTimerTasks(Date.now(), task =>
-            workflowService.processCassandraTimerTask(task), 50),
-          () => { cassandraTimerProcessorRunning = false; });
-      };
-      runCassandraTimerProcessor();
-      processors.push(setInterval(runCassandraTimerProcessor, 250));
     }
     if (chasmTaskWorker && chasmRegistry.taskTypeIds().length > 0) {
       let chasmTaskProcessorRunning = false;
@@ -286,20 +305,6 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
           () => { visibilityProjectionProcessorRunning = false; });
       }, 100));
     }
-    processors.push(setInterval(() => {
-      if (lifecycle.shuttingDown || timerProcessorRunning) return;
-      timerProcessorRunning = true;
-      trackBackgroundProcessor('Timer processor', async () => {
-        if (await historyStore.hasOwnedHistoryShards()) {
-          return historyService.processDueTimers({
-            skipInternalTransferTasks: Boolean(cassandraPrimaryStore),
-            skipTimerAndTimeoutTasks: Boolean(cassandraPrimaryStore),
-          });
-        }
-        return 0;
-      },
-        () => { timerProcessorRunning = false; });
-    }, 100));
     const runWorkflowRuleExpirationProcessor = (): void => {
       if (lifecycle.shuttingDown || workflowRuleExpirationProcessorRunning) return;
       workflowRuleExpirationProcessorRunning = true;

@@ -25,6 +25,8 @@ import type {
   WorkflowSortValue,
   WorkflowStatus,
 } from '../../domain.js';
+import type { NativeAsyncEventStore } from '../../persistence/store.js';
+import type { WorkflowExecutionLimits } from '../workflow-task-completion-pagination.js';
 import {
   activityOutcomeAttributes,
   decodeHistoryEvent,
@@ -109,14 +111,17 @@ if (unsupportedWorkflowCommandTypes.length > 0) {
 }
 
 export class WorkflowTaskCommandFailureError extends RpcError {
-  constructor(code: number, message: string, readonly failedCause: number) {
+  constructor(code: number, message: string, readonly failedCause: number, readonly terminateWorkflow = false) {
     super(code, message);
   }
 }
 
-export function workflowTaskCommandFailure(commandType: unknown, error: unknown): { cause: number; message: string } | undefined {
+export function workflowTaskCommandFailure(
+  commandType: unknown,
+  error: unknown,
+): { cause: number; message: string; terminateWorkflow: boolean } | undefined {
   if (error instanceof WorkflowTaskCommandFailureError) {
-    return { cause: error.failedCause, message: error.message };
+    return { cause: error.failedCause, message: error.message, terminateWorkflow: error.terminateWorkflow };
   }
   if (!(error instanceof RpcError)) return undefined;
   const isCommandError = error.code === status.INVALID_ARGUMENT || error.code === status.FAILED_PRECONDITION ||
@@ -127,6 +132,7 @@ export function workflowTaskCommandFailure(commandType: unknown, error: unknown)
   return {
     cause,
     message: error.message,
+    terminateWorkflow: false,
   };
 }
 
@@ -703,6 +709,114 @@ export function workflowRunTimeoutDeadline(
 }
 
 /** An update cannot be admitted to a run that is not running: closed is ErrWorkflowCompleted, as in Temporal. */
+export function workflowNotReady(message: string): RpcError {
+  return new RpcError(status.FAILED_PRECONDITION, message, [{
+    typeUrl: 'type.googleapis.com/temporal.api.errordetails.v1.WorkflowNotReadyFailure',
+    value: temporal.api.errordetails.v1.WorkflowNotReadyFailure.encode({}).finish(),
+  }]);
+}
+
+export function workflowClosingError(): RpcError {
+  const detail = temporal.api.errordetails.v1.ResourceExhaustedFailure.encode({
+    cause: temporal.api.enums.v1.ResourceExhaustedCause.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+    scope: temporal.api.enums.v1.ResourceExhaustedScope.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+  }).finish();
+  return new RpcError(status.RESOURCE_EXHAUSTED, 'workflow operation can not be applied because workflow is closing', [{
+    typeUrl: 'type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure',
+    value: detail,
+  }]);
+}
+
+export function validateWorkflowPayloadSize(input: unknown, warnLimit: number, errorLimit: number): void {
+  if (workflowPayloadSizeExceedsLimit(workflowPayloadMessageSize(input), warnLimit, errorLimit)) {
+    throw new RpcError(status.INVALID_ARGUMENT, 'Blob data size exceeds limit.');
+  }
+}
+
+export function workflowPayloadMessageSize(input: unknown): number {
+  return temporal.api.common.v1.Payloads.encode((input ?? {}) as Temporal.api.common.v1.IPayloads).finish().byteLength;
+}
+
+export function truncateWorkflowFailure(
+  failure: Temporal.api.failure.v1.IFailure,
+  maxSize: number,
+  maxDepth = 20,
+): Temporal.api.failure.v1.IFailure {
+  const truncate = (value: string | null | undefined): string => {
+    const truncated = truncateUtf8(value ?? '', maxSize);
+    maxSize -= Buffer.byteLength(truncated, 'utf8');
+    if (truncated) maxSize -= 4;
+    return truncated;
+  };
+  const result: Temporal.api.failure.v1.IFailure = {};
+
+  if (failure.applicationFailureInfo) {
+    result.applicationFailureInfo = {
+      nonRetryable: failure.applicationFailureInfo.nonRetryable ?? false,
+      type: truncate(failure.applicationFailureInfo.type),
+    };
+    result.failureInfo = 'applicationFailureInfo';
+    maxSize -= 8;
+  } else if (failure.serverFailureInfo) {
+    result.serverFailureInfo = { nonRetryable: failure.serverFailureInfo.nonRetryable ?? false };
+    result.failureInfo = 'serverFailureInfo';
+    maxSize -= 4;
+  }
+
+  result.source = truncate(failure.source);
+  result.message = truncate(failure.message);
+  result.stackTrace = truncate(failure.stackTrace);
+  if (failure.cause && maxSize > 4 && maxDepth > 0) {
+    result.cause = truncateWorkflowFailure(failure.cause, maxSize - 4, maxDepth - 1);
+  }
+  return result;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  const budget = Math.max(0, maxBytes);
+  if (Buffer.byteLength(value, 'utf8') <= budget) return value;
+  let result = '';
+  let used = 0;
+  for (const character of value) {
+    const bytes = Buffer.byteLength(character, 'utf8');
+    if (used + bytes > budget) break;
+    result += character;
+    used += bytes;
+  }
+  return result;
+}
+
+export function workflowMemoMessageSize(input: unknown): number {
+  return temporal.api.common.v1.Memo.encode((input ?? {}) as Temporal.api.common.v1.IMemo).finish().byteLength;
+}
+
+export function workflowPayloadSizeExceedsLimit(size: number, warnLimit: number, errorLimit: number): boolean {
+  return size > warnLimit && size > errorLimit;
+}
+
+export function workflowMemoSizeExceedsLimit(size: number, warnLimit: number, errorLimit: number): boolean {
+  return size > warnLimit && size > errorLimit;
+}
+
+export function workflowSignalLimitExceededError(): RpcError {
+  return new RpcError(status.INVALID_ARGUMENT, 'exceeded workflow execution limit for signal events');
+}
+
+export async function workflowTaskIsInFailedState(
+  record: Pick<WorkflowRecord,
+    'status' | 'workflowTaskAttempt' | 'workflowTaskAttemptsSinceLastSuccess' | 'transientWorkflowTask' | 'nextEventId'>,
+  key: WorkflowKey,
+  asyncStore: Pick<NativeAsyncEventStore, 'getTaskState'>,
+): Promise<boolean> {
+  if (record.status !== 'running') return false;
+  if ((record.workflowTaskAttempt ?? 0) >= 3) return true;
+  if (record.workflowTaskAttempt !== undefined || (record.workflowTaskAttemptsSinceLastSuccess ?? 0) < 2) return false;
+  const transientAttempt = record.transientWorkflowTask?.attempt ?? 0;
+  if (transientAttempt >= 3) return true;
+  const retry = await asyncStore.getTaskState(key, record.nextEventId, 'workflow');
+  return retry?.state === 'queued' && retry.attempt >= 2;
+}
+
 export function workflowUpdateNotAdmittedError(record: Pick<WorkflowRecord, 'status'>): RpcError {
   return record.status === 'paused'
     ? new RpcError(status.FAILED_PRECONDITION, 'Workflow execution is paused')
@@ -1207,9 +1321,12 @@ export interface WorkflowProtocolCommandContext {
   consumedMessageIds: Set<string>;
   history: Uint8Array[];
   identity: string;
+  getWorkflowExecutionLimits?: () => Promise<WorkflowExecutionLimits>;
+  updateSequencingEventId?: number;
   getWorkflowUpdateHistoryIndex?: () => WorkflowUpdateHistoryIndex;
   getPendingTimerStartedEventId?: (timerId: string) => number | undefined;
   isActivityIdPending?: (activityId: string) => boolean;
+  initiatedChildWorkflowIds?: ReadonlySet<string>;
   getActivityCancellationState?: (scheduledEventId: number) => Promise<WorkflowActivityCancellationState>;
   sessionInfo?: Temporal.api.session.v1.ISessionInfo | undefined;
 }

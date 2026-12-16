@@ -1120,6 +1120,9 @@ export class CassandraPrimaryReplicationInbound {
       ...(workflow.state_transition_count === null || workflow.state_transition_count === undefined ? {} : {
         stateTransitionCount: replicationNumber(workflow.state_transition_count, 'workflow.state_transition_count'),
       }),
+      ...(snapshot.workflowTaskAttempt === undefined ? {} : {
+        workflowTaskAttempt: replicationNumber(snapshot.workflowTaskAttempt, 'workflowTaskAttempt', 1),
+      }),
       workflowTaskAttemptsSinceLastSuccess: replicationNumber(
         workflow.workflow_task_attempts_since_last_success ?? 0, 'workflow.workflow_task_attempts_since_last_success'),
       ...(workflowTaskHeartbeatStartedAt === undefined ? {} : { workflowTaskHeartbeatStartedAt }),

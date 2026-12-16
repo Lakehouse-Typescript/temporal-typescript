@@ -154,6 +154,27 @@ test('initialize updates the mapping of an existing index instead of recreating 
   assert.deepEqual(server.requests[1]!.body, expectedMapping, 'the mapping update is not wrapped in "mappings"');
 });
 
+test('initialize validates the mapping when another host creates the index first', async t => {
+  const { server, store } = await harness(t);
+  server.enqueue('HEAD', `/${INDEX}`, { status: 404 });
+  server.enqueue('PUT', `/${INDEX}`, {
+    status: 400, body: { error: { type: 'resource_already_exists_exception', reason: 'index exists' } },
+  });
+  server.enqueue('PUT', `/${INDEX}/_mapping`, { body: { acknowledged: true } });
+  await store.initialize();
+  assert.deepEqual(server.requests.map(request => `${request.method} ${request.path}`), [
+    `HEAD /${INDEX}`, `PUT /${INDEX}`, `PUT /${INDEX}/_mapping`,
+  ]);
+  assert.deepEqual(server.requests[2]!.body, expectedMapping);
+
+  server.enqueue('HEAD', `/${INDEX}`, { status: 404 });
+  server.enqueue('PUT', `/${INDEX}`, {
+    status: 400, body: { error: { type: 'illegal_argument_exception', reason: 'invalid mapping' } },
+  });
+  await assert.rejects(store.initialize(), /illegal_argument_exception/);
+  assert.equal(server.requests.at(-1)?.path, `/${INDEX}`, 'other errors do not trigger a mapping update');
+});
+
 test('initialize surfaces an index check failure and a rejected mapping', async t => {
   const { server, store } = await harness(t);
   server.enqueue('HEAD', `/${INDEX}`, { status: 503 });

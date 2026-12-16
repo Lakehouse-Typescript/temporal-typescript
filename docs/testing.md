@@ -5,7 +5,7 @@
 | Command | What runs | Needs |
 | --- | --- | --- |
 | `npm test` | Every `test/*.test.ts` file: unit tests, in-process service tests, and the end-to-end suite against SQLite | Nothing |
-| `npm run test:coverage` | The same tests with Node's built-in coverage over `src/`, failing below the line threshold set in `package.json` | Node.js 22.8 or newer |
+| `npm run test:coverage` | The same tests with Node's built-in coverage over `src/`, failing below the line threshold set in `package.json` | Supported Node.js version |
 | `npm run test:databases` | The end-to-end, SQL and store contract suites against PostgreSQL and MySQL | The environment variables below |
 | `npm run test:integrations` | Live Cassandra and search Visibility end-to-end checks, plus split-role and two-cluster PostgreSQL tests when configured | Optional service URLs below |
 
@@ -37,6 +37,17 @@ npm run test:databases
 
 Set `TEMPORAL_E2E_DEBUG=1` to echo the server's output. The harness lives in `test/support/server-process.ts`.
 
+## TypeScript SDK interoperability
+
+The opt-in SDK suite runs a real TypeScript worker and client against a fresh server. It covers activity and workflow retries, queries, concurrent updates, child workflows, continue-as-new, local activities, cancellation, and signal and update with start. It also resets workflows with signals and accepted updates, exercises synchronous and workflow-backed Nexus operations across namespaces, and replays their histories.
+
+```sh
+npm ci --prefix test/sdk
+npm run test:sdk
+```
+
+The SDK fixture pins its own dependencies in `test/sdk/package-lock.json`.
+
 ## In-process service tests
 
 `test/support/in-process-service.ts` starts `TemporalWorkflowService` over an in-memory SQLite store on a loopback gRPC port. Its `interposeOnce` helper wraps the store so that a competing request runs at the exact moment the service commits. Race tests use it to reproduce interleavings deterministically: for example, an activity completing while its timeout is processed, or a signal arriving while a workflow task completes.
@@ -56,6 +67,8 @@ export TEMPORAL_TEST_VISIBILITY_DRIVER=elasticsearch # or opensearch
 export TEMPORAL_TEST_VISIBILITY_URL=http://127.0.0.1:9200
 npm run test:integrations
 ```
+
+The live visibility contract also checks concurrent index initialization, typed queries, pagination, aggregations, and revision ordering against each configured search service. It creates and removes its own index.
 
 The distributed suite starts API, two History hosts, two Matching hosts, and a Worker over shared PostgreSQL databases, then completes an Activity workflow through the public API. It also starts two independent PostgreSQL clusters, replicates a global namespace and workflow history, performs failover, and verifies replication in the new direction.
 

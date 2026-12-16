@@ -28,7 +28,10 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import Database from 'better-sqlite3';
+import { assertSqliteRuntimeSupported } from './sqlite-runtime.js';
+import { validateBufferedWorkflowEventsPage } from './buffered-workflow-events.js';
 import { cacheStatements } from './sqlite-statement-cache.js';
+import { relationalHistoryReadVersion, sqliteHistoryReadVersionSql } from './relational-history-read-version.js';
 import type { Database as DatabaseType, Statement } from 'better-sqlite3';
 import {
   ChasmExecutionKey,
@@ -351,6 +354,7 @@ export class SQLiteEventStore implements EventStore {
     validateHistoryShardCount(this.historyShardCount);
     const clusterNameSql = `'${this.localClusterName.replace(/'/g, "''")}'`;
     const localClustersJson = `'${JSON.stringify([{ clusterName: this.localClusterName }]).replace(/'/g, "''")}'`;
+    assertSqliteRuntimeSupported();
     this.db = cacheStatements(new Database(filename));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
@@ -642,8 +646,8 @@ export class SQLiteEventStore implements EventStore {
     return this.schedules.claimDueSchedules(now, pageSize);
   }
 
-  deleteSchedule(namespaceId: string, scheduleId: string): boolean {
-    return this.schedules.deleteSchedule(namespaceId, scheduleId);
+  deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): boolean {
+    return this.schedules.deleteSchedule(namespaceId, scheduleId, expectedConflictToken);
   }
 
   createBatchOperation(operation: BatchOperationRecord, maxConcurrent?: number): BatchOperationCreationResult {
@@ -1205,6 +1209,12 @@ export class SQLiteEventStore implements EventStore {
     return this.chasm.getCurrentChasmExecution(namespaceId, businessId, archetypeId);
   }
 
+  getChasmExecutionByCreateRequest(
+    namespaceId: string, businessId: string, archetypeId: number, requestId: string,
+  ): ChasmExecutionRecord | undefined {
+    return this.chasm.getChasmExecutionByCreateRequest(namespaceId, businessId, archetypeId, requestId);
+  }
+
   getChasmUpdateWithStartRequest(
     namespaceId: string,
     businessId: string,
@@ -1552,9 +1562,10 @@ export class SQLiteEventStore implements EventStore {
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: import('../history/events.js').WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): WorkflowQueryEnqueueResult {
     return this.workflowQueries.enqueueWorkflowQuery(
-      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary,
+      key, taskQueue, queryId, queryData, expiresAt, createQueryTask, historySummary, allowTerminated,
     );
   }
 
@@ -1818,6 +1829,20 @@ export class SQLiteEventStore implements EventStore {
     return rows.map(row => sqliteBytesView(row.event_data));
   }
 
+  listBufferedWorkflowEventsPage(key: WorkflowKey, afterSequenceId: number, limit: number):
+    Array<{ sequenceId: number; eventData: Uint8Array }> {
+    validateBufferedWorkflowEventsPage(afterSequenceId, limit);
+    const rows = this.statement(`SELECT sequence_id, event_data FROM workflow_buffered_events
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND sequence_id > ?
+      ORDER BY sequence_id LIMIT ?`).all(key.namespaceId, key.workflowId, key.runId, afterSequenceId, limit) as
+      Array<{ sequence_id: number; event_data: Buffer }>;
+    return rows.map(row => ({ sequenceId: Number(row.sequence_id), eventData: sqliteBytesView(row.event_data) }));
+  }
+
+  getBufferedWorkflowEventsReadVersion(key: WorkflowKey): string | undefined {
+    return this.getWorkflowHistoryReadVersion(key);
+  }
+
   listHistoryPage(key: WorkflowKey, afterEventId: number, pageSize: number, archived = false): Uint8Array[] {
     if (!Number.isSafeInteger(afterEventId) || afterEventId < 0) {
       throw new RangeError('History page cursor must be a non-negative safe integer event ID');
@@ -1839,10 +1864,9 @@ export class SQLiteEventStore implements EventStore {
   }
 
   getWorkflowHistoryReadVersion(key: WorkflowKey): string | undefined {
-    const row = this.statement(`SELECT next_event_id FROM workflow_executions
-      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ?`)
-      .get(key.namespaceId, key.workflowId, key.runId) as { next_event_id: number } | undefined;
-    return row ? String(row.next_event_id) : undefined;
+    const row = this.statement(sqliteHistoryReadVersionSql)
+      .get(key.namespaceId, key.workflowId, key.runId) as Parameters<typeof relationalHistoryReadVersion>[0];
+    return relationalHistoryReadVersion(row);
   }
 
   listHistoryPageReverse(key: WorkflowKey, beforeEventId: number, pageSize: number, archived = false): Uint8Array[] {
@@ -2142,6 +2166,23 @@ export class SQLiteEventStore implements EventStore {
         }
         this.activityState.clearActivityExecutionStateInsideTransaction(key, scheduledEventId);
       }
+      if (!historyLimitExceeded && mutation?.activityHeartbeatUpdate) {
+        const update = mutation.activityHeartbeatUpdate;
+        if (!Number.isSafeInteger(update.scheduledEventId) || update.scheduledEventId < 1 ||
+          !(update.details instanceof Uint8Array) || !Number.isSafeInteger(update.updatedAt) || update.updatedAt < 0) {
+          throw new TypeError('Activity heartbeat update is invalid');
+        }
+        this.db.prepare(`INSERT INTO activity_heartbeats(
+            namespace_id, workflow_id, run_id, scheduled_event_id, details, updated_at, heartbeat_count
+          ) VALUES (?, ?, ?, ?, ?, ?, 0)
+          ON CONFLICT(namespace_id, workflow_id, run_id, scheduled_event_id) DO UPDATE SET
+            details = excluded.details, updated_at = excluded.updated_at`)
+          .run(key.namespaceId, key.workflowId, key.runId, update.scheduledEventId,
+            Buffer.from(update.details), update.updatedAt);
+        this.db.prepare(`UPDATE workflow_executions SET state_transition_count = COALESCE(state_transition_count, 0) + 1
+          WHERE namespace_id = ? AND workflow_id = ? AND run_id = ?`)
+          .run(key.namespaceId, key.workflowId, key.runId);
+      }
       if (!historyLimitExceeded && mutation?.activityExecutionOptionsUpdate !== undefined) {
         const optionsData = mutation.activityExecutionOptionsUpdate;
         if (optionsData === null) {
@@ -2191,6 +2232,13 @@ export class SQLiteEventStore implements EventStore {
       }
       if (!historyLimitExceeded && mutation?.activityPauseUpdate) {
         this.activityState.setActivityPauseInsideTransaction(mutation.activityPauseUpdate, false);
+      }
+      if (!historyLimitExceeded && mutation?.workflowRuleApplicationUpdates) {
+        for (const application of mutation.workflowRuleApplicationUpdates) {
+          this.workflowRules.recordWorkflowRuleApplicationInsideTransaction(
+            key.namespaceId, application.ruleId, key, application.scheduledEventId, false,
+          );
+        }
       }
       if (!historyLimitExceeded && mutation?.clearActivityHeartbeatScheduledEventId !== undefined) {
         const scheduledEventId = mutation.clearActivityHeartbeatScheduledEventId;
@@ -2261,12 +2309,13 @@ export class SQLiteEventStore implements EventStore {
         mutation?.replaceActivityTimeoutsForScheduledEventId !== undefined ||
         mutation?.replaceActivityTasksForScheduledEventId !== undefined ||
         mutation?.replaceWorkflowStartDelayTask ||
-        mutation?.activityPauseUpdate || mutation?.clearActivityHeartbeatScheduledEventId !== undefined ||
+        mutation?.activityPauseUpdate || mutation?.activityHeartbeatUpdate || mutation?.clearActivityHeartbeatScheduledEventId !== undefined ||
         mutation?.clearScheduledActivityOptionsScheduledEventId !== undefined ||
         mutation?.activityExecutionOptionsUpdate !== undefined || mutation?.scheduledActivityOptionsUpdate !== undefined ||
         mutation?.queuedActivityTaskUpdate || mutation?.activityExecutionStateUpdate ||
         mutation?.activityExecutionStateClearScheduledEventId !== undefined ||
-        mutation?.clearActivityExecutionRequestData || mutation?.activityExecutionRequestDataUpdates?.length
+        mutation?.clearActivityExecutionRequestData || mutation?.activityExecutionRequestDataUpdates?.length ||
+        mutation?.workflowRuleApplicationUpdates?.length
       ))) {
         this.replication.queueWorkflowReplicationInsideTransaction(key);
       }

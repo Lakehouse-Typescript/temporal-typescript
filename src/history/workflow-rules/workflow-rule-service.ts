@@ -7,7 +7,7 @@ import type {
   ActivityPauseRecord,
   LeasedTask,
   NamespaceRecord,
-  WorkflowFilter,
+  VisibilityQueryExpression,
   WorkflowKey,
   WorkflowListCursor,
   WorkflowRecord,
@@ -39,6 +39,9 @@ import type { WorkflowTaskCompletionPaginationConfigProvider } from '../workflow
 import { syntheticWorkflowTypes } from '../../chasm/archetypes.js';
 import type { ActivityRetryFailure, ActivityRetryPolicy } from '../workflows/activity-state.js';
 import { WorkflowActivityHistoryIndex } from '../workflows/workflow-service-support.js';
+import { systemSearchAttributes } from '../../search-attributes.js';
+import { remapVisibilityFilterAliases, searchAttributeTypesWithAliases } from '../../search-attribute-aliases.js';
+import { parseVisibilityQueryExpression, VisibilityQueryError } from '../../visibility-query.js';
 
 const BatchOperationState = temporal.api.enums.v1.BatchOperationState;
 const BatchOperationType = temporal.api.enums.v1.BatchOperationType;
@@ -64,6 +67,8 @@ type WorkflowRuleSpec = Temporal.api.rules.v1.IWorkflowRuleSpec;
 /** Attribute values an activity predicate is evaluated against (lower-cased attribute names). */
 export type ActivityPredicateContext = Record<string, string | number | bigint>;
 const compiledActivityPredicates = new Map<string, (context: ActivityPredicateContext) => boolean>();
+
+class ActivityPredicateEvaluationError extends Error {}
 
 interface WorkflowRulePagePosition {
   offset: number;
@@ -260,7 +265,7 @@ export function compileActivityPredicate(query: string): (context: ActivityPredi
         if (timestampNanos < minimumNanos || timestampNanos > maximumNanos) {
           throw new RpcError(status.INVALID_ARGUMENT, `Invalid StartedTime value ${raw}`);
         }
-        return { raw, value: timestampNanos };
+        return { raw, value: timestampNanos > 0n ? timestampNanos : 0n };
       }
       return { raw, value: predicateTimestampNanoseconds(raw) };
     }
@@ -291,9 +296,15 @@ export function compileActivityPredicate(query: string): (context: ActivityPredi
   const compare = (field: Field, operator: string, expected: Literal): (context: ActivityPredicateContext) => boolean => context => {
     const actual = context[field];
     if (actual === undefined) return false;
-    if (field === 'startedtime' && context.startedtimepresent === 0) return operator === '!=';
+    if (field === 'lastfailure') {
+      if (!actual) return false;
+      if (operator !== 'CONTAINS') throw new ActivityPredicateEvaluationError('Unsupported LastFailure operator');
+      return String(actual).includes(String(expected.value));
+    }
     if (field === 'startedtime') {
-      const left = typeof actual === 'bigint' ? actual : BigInt(Math.trunc(Number(actual) * 1_000_000));
+      // A missing protobuf timestamp compares as the Unix epoch for scalar comparisons.
+      const left = context.startedtimepresent === 0 ? 0n
+        : typeof actual === 'bigint' ? actual : BigInt(Math.trunc(Number(actual) * 1_000_000));
       const right = typeof expected.value === 'bigint'
         ? expected.value : BigInt(Math.trunc(Number(expected.value) * 1_000_000));
       switch (operator) {
@@ -319,15 +330,14 @@ export function compileActivityPredicate(query: string): (context: ActivityPredi
         default: return false;
       }
     }
+    const actualValue = String(actual);
     const expectedValue = String(expected.value);
-    const normalizedExpected = field === 'activitystate'
+    const normalizedActual = field === 'activitystate'
+      ? activityStatePredicateAliases[actualValue] ?? actualValue
+      : actualValue;
+    const right = field === 'activitystate'
       ? activityStatePredicateAliases[expectedValue] ?? expectedValue
       : expectedValue;
-    const left = String(actual);
-    const normalizedActual = field === 'activitystate'
-      ? activityStatePredicateAliases[left] ?? left
-      : left;
-    const right = normalizedExpected;
     switch (operator) {
       case '=': return normalizedActual === right;
       case '!=': return normalizedActual !== right;
@@ -496,10 +506,70 @@ export function workflowRuleScanRequest(data: Uint8Array): WorkflowRuleScanReque
   }
 }
 
+/** Evaluate a rule's visibility predicate against the current execution state. */
+export function workflowRuleMatchesWorkflow(record: WorkflowRecord, expression: VisibilityQueryExpression): boolean {
+  const statusNames: Record<WorkflowRecord['status'], string> = {
+    running: 'Running',
+    completed: 'Completed',
+    failed: 'Failed',
+    canceled: 'Canceled',
+    terminated: 'Terminated',
+    'continued-as-new': 'ContinuedAsNew',
+    'timed-out': 'TimedOut',
+    paused: 'Paused',
+  };
+  const evaluate = (node: VisibilityQueryExpression): boolean | undefined => {
+    if (node.kind === 'and' || node.kind === 'or') {
+      const left = evaluate(node.left);
+      if (left === undefined) return undefined;
+      if ((node.kind === 'and' && !left) || (node.kind === 'or' && left)) return left;
+      return evaluate(node.right);
+    }
+    if (node.kind === 'not') {
+      if (node.expression.kind !== 'predicate' || node.expression.operator !== 'BETWEEN') return undefined;
+      const value = evaluate(node.expression);
+      return value === undefined ? undefined : !value;
+    }
+    if (node.kind !== 'predicate') return undefined;
+    const { attributeName, operator, values } = node;
+    const expected = values[0];
+    if (attributeName === 'StartTime') {
+      if (typeof expected !== 'number') return undefined;
+      const actual = record.startTime;
+      switch (operator) {
+        case '=': return actual === expected;
+        case '!=': return actual !== expected;
+        case '>': return actual > expected;
+        case '>=': return actual >= expected;
+        case '<': return actual < expected;
+        case '<=': return actual <= expected;
+        case 'BETWEEN': return typeof values[1] === 'number' && actual >= expected && actual <= values[1];
+        default: return undefined;
+      }
+    }
+    const actual = attributeName === 'WorkflowId' ? record.workflowId
+      : attributeName === 'WorkflowType' ? record.workflowType
+        : attributeName === 'ExecutionStatus' ? statusNames[record.status] : undefined;
+    if (!actual || typeof expected !== 'string' || (!expected && attributeName !== 'WorkflowType')) return undefined;
+    switch (operator) {
+      case '=': return actual === expected;
+      case '!=': return actual !== expected;
+      case 'STARTS_WITH':
+      case 'NOT STARTS_WITH': {
+        if (attributeName === 'ExecutionStatus') return undefined;
+        // Temporal compares the WorkflowType literal against the execution's type as the prefix.
+        const matches = attributeName === 'WorkflowType' ? expected.startsWith(actual) : actual.startsWith(expected);
+        return operator === 'STARTS_WITH' ? matches : !matches;
+      }
+      default: return undefined;
+    }
+  };
+  return evaluate(expression) === true;
+}
+
 /** The History-store operations the workflow rule subsystem uses. */
 export type WorkflowRuleStore = Pick<NativeAsyncEventStore,
   | 'countWorkflowRules'
-  | 'countWorkflows'
   | 'createBatchOperation'
   | 'createWorkflowRule'
   | 'deleteWorkflowRule'
@@ -545,12 +615,6 @@ export interface WorkflowRuleServiceDependencies {
     namespace: string;
     execution: Temporal.api.common.v1.IWorkflowExecution | null | undefined;
   }): Promise<{ namespace: NamespaceRecord; record: WorkflowRecord }>;
-  parseVisibilityQueryWithAttributes(
-    query: string,
-    customAttributeTypes: Record<string, number>,
-    queryTime: number,
-    aliases?: Record<string, string>,
-  ): WorkflowFilter;
   pendingActivitiesAsync(
     history: Uint8Array[],
     key?: WorkflowKey,
@@ -587,8 +651,7 @@ export interface WorkflowRuleServiceDependencies {
  * Invariants:
  * - An expired rule is never applied or returned: reads treat expired rules as absent and delete
  *   them conditionally on their stored data, so a concurrently re-created rule is not removed.
- * - A stored rule is applied to a given activity at most once (rule applications are recorded and
- *   checked), and applying it only ever pauses activities (the only supported action).
+ * - Scans record each application once. Activity transitions evaluate rules again, including after an unpause.
  * - Predicates and visibility queries are validated when a rule is created, so stored rules compile.
  */
 export class WorkflowRuleService {
@@ -843,7 +906,7 @@ export class WorkflowRuleService {
       throw new RpcError(status.INVALID_ARGUMENT, 'spec.actions must contain at least one action');
     }
     if (actions.some(action => !action?.activityPause)) {
-      throw new RpcError(status.UNIMPLEMENTED, 'Only the activityPause workflow rule action is supported');
+      throw new RpcError(status.INVALID_ARGUMENT, 'Each workflow rule action must specify activityPause');
     }
     const predicate = String(spec.activityStart.predicate ?? '');
     if (!predicate.trim()) {
@@ -961,31 +1024,29 @@ export class WorkflowRuleService {
     spec: WorkflowRuleSpec,
     namespaceId: string,
     transaction?: AsyncTaskStartTransactionContext,
-  ): Promise<WorkflowFilter> {
+  ): Promise<VisibilityQueryExpression | undefined> {
     const query = String(spec.visibilityQuery ?? '').trim();
-    if (!query) return {};
+    if (!query) return undefined;
     const context = transaction ?? this.deps.store;
     const [customAttributes, namespace] = await Promise.all([
       context.listCustomSearchAttributes(namespaceId),
       context.getNamespaceById(namespaceId),
     ]);
     if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${namespaceId} was not found`);
-    return this.deps.parseVisibilityQueryWithAttributes(
-      query, customAttributes, Date.now(), namespace.customSearchAttributeAliases,
-    );
-  }
-
-  private async workflowMatchesFilterAsync(
-    record: WorkflowRecord,
-    filter: WorkflowFilter,
-    transaction?: AsyncTaskStartTransactionContext,
-  ): Promise<boolean> {
-    return await (transaction ?? this.deps.store).countWorkflows(record.namespaceId, {
-      ...filter,
-      includeInternal: true,
-      workflowId: record.workflowId,
-      runId: record.runId,
-    }) > 0;
+    try {
+      const aliases = namespace.customSearchAttributeAliases;
+      const expression = parseVisibilityQueryExpression(
+        query, searchAttributeTypesWithAliases(customAttributes, aliases), systemSearchAttributes, Date.now(),
+        {
+          allowNotBetween: true, allowUnaryNot: false, allowNow: false,
+          datetimeNumbersRequireIntegerNanoseconds: true, requireRfc3339DateString: true, normalizeWorkflowStatus: false,
+        },
+      );
+      return expression ? remapVisibilityFilterAliases({ visibilityQuery: expression }, aliases, 'to-field').visibilityQuery : undefined;
+    } catch (error) {
+      if (error instanceof VisibilityQueryError) throw new RpcError(status.INVALID_ARGUMENT, error.message);
+      throw error;
+    }
   }
 
   private async applyWorkflowRuleToActivitiesAsync(
@@ -1007,7 +1068,7 @@ export class WorkflowRuleService {
     if (workflowRuleSpecExpired(spec)) return false;
     const store = transaction ?? this.deps.store;
     const filter = await this.workflowRuleVisibilityFilterAsync(spec, record.namespaceId, transaction);
-    if (!await this.workflowMatchesFilterAsync(record, filter, transaction)) return false;
+    if (filter && !workflowRuleMatchesWorkflow(record, filter)) return false;
     const predicate = compileActivityPredicate(String(spec.activityStart?.predicate ?? ''));
     const candidates: Array<{
       scheduledEventId: number;
@@ -1035,7 +1096,7 @@ export class WorkflowRuleService {
     let applied = false;
     const key = workflowKey(record);
     for (const candidate of candidates) {
-      if (ruleRecord && await store.hasWorkflowRuleApplication(
+      if (!activityOnly && ruleRecord && await store.hasWorkflowRuleApplication(
         ruleRecord.namespaceId, ruleRecord.ruleId, key, candidate.scheduledEventId,
       )) continue;
       const previous = await store.getActivityPause(key, candidate.scheduledEventId);
@@ -1052,7 +1113,15 @@ export class WorkflowRuleService {
         pause?.paused ?? previous?.paused ?? (record.workflowType === standaloneActivityWorkflowType && record.status === 'paused'),
         candidate.backoffInterval,
       );
-      if (!context || !predicate(context)) continue;
+      if (!context) continue;
+      let matches: boolean;
+      try {
+        matches = predicate(context);
+      } catch (error) {
+        if (error instanceof ActivityPredicateEvaluationError) continue;
+        throw error;
+      }
+      if (!matches) continue;
       if (!previous?.paused && !pause) {
         const now = Date.now();
         const activityPauseUpdate: ActivityPauseRecord = {

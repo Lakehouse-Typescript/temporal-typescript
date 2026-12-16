@@ -7,6 +7,7 @@
  */
 import type { MatchingTaskKind, WorkflowKey, WorkflowStatus } from '../domain.js';
 import type { PoolClient } from 'pg';
+import { postgresWorkflowHistoryReadVersion } from './relational-history-read-version.js';
 import type { WorkflowQueryTaskPolicySummary } from '../history/events.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import type { WorkflowQueryEnqueueResult, WorkflowQueryRecord, WorkflowQueryTaskCreation } from './store.js';
@@ -52,6 +53,7 @@ export class PostgresWorkflowQueryStore {
     expiresAt: number,
     createQueryTask: WorkflowQueryTaskCreation = true,
     historySummary?: WorkflowQueryTaskPolicySummary,
+    allowTerminated = false,
   ): Promise<WorkflowQueryEnqueueResult> {
     this.host.assertStarted();
     return this.host.withOwnedWorkflowTransaction(key, async client => {
@@ -66,16 +68,16 @@ export class PostgresWorkflowQueryStore {
         WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
       [key.namespaceId, key.workflowId, key.runId]);
       if (!workflow.rows[0]) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
-      if (workflow.rows[0].status === 'terminated') return 'workflow-terminated';
+      if (workflow.rows[0].status === 'terminated' && !allowTerminated) return 'workflow-terminated';
       let createStandaloneTask = createQueryTask !== false;
       if (createQueryTask === 'when-needed' && workflow.rows[0].status === 'running') {
         const nextEventId = Number(workflow.rows[0].next_event_id);
         const expectedHistoryReadVersion = this.host.cassandraHistoryStore
           ? `${Buffer.from(this.host.cassandraHistoryStore.runBranchToken(key.runId)).toString('hex')}:${nextEventId - 1}`
-          : undefined;
-        const historyVersionIsCurrent = !this.host.cassandraHistoryStore ||
-          (historySummary?.historyReadVersion !== undefined &&
-            historySummary.historyReadVersion === expectedHistoryReadVersion);
+          : historySummary?.historyReadVersion !== undefined && historySummary.throughEventId === nextEventId - 1
+            ? await postgresWorkflowHistoryReadVersion(client, key) : undefined;
+        const historyVersionIsCurrent = historySummary?.historyReadVersion !== undefined &&
+          historySummary.historyReadVersion === expectedHistoryReadVersion;
         const cachedSummaryIsCurrent = historySummary !== undefined && Number.isSafeInteger(nextEventId) &&
           historySummary.throughEventId === nextEventId - 1 && historyVersionIsCurrent;
         if (cachedSummaryIsCurrent) {
@@ -105,11 +107,26 @@ export class PostgresWorkflowQueryStore {
           }
         }
       }
-      await client.query(`INSERT INTO workflow_queries(
-          query_id, namespace_id, workflow_id, run_id, query_data, expires_at, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [queryId, key.namespaceId, key.workflowId, key.runId, Buffer.from(queryData), expiresAt, Date.now()]);
-      if (createStandaloneTask) {
+      const existing = allowTerminated ? await client.query<{
+        namespace_id: string; workflow_id: string; run_id: string; query_data: Buffer; state: string;
+      }>(`SELECT namespace_id, workflow_id, run_id, query_data, state FROM workflow_queries WHERE query_id = $1 FOR UPDATE`, [queryId]) : undefined;
+      const query = existing?.rows[0];
+      if (query && (query.namespace_id !== key.namespaceId || query.workflow_id !== key.workflowId ||
+        query.run_id !== key.runId || !query.query_data.equals(Buffer.from(queryData)))) {
+        throw new Error(`Workflow Query ${queryId} already exists with different request data`);
+      }
+      if (query && query.state !== 'pending') return 'enqueued';
+      if (!query) {
+        await client.query(`INSERT INTO workflow_queries(
+            query_id, namespace_id, workflow_id, run_id, query_data, expires_at, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [queryId, key.namespaceId, key.workflowId, key.runId, Buffer.from(queryData), expiresAt, Date.now()]);
+      }
+      const queued = query && createStandaloneTask && await client.query(`SELECT 1 FROM tasks
+        WHERE query_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4
+          AND task_kind = 'workflow-query' AND state IN ('queued', 'leased') LIMIT 1`,
+      [queryId, key.namespaceId, key.workflowId, key.runId]);
+      if (createStandaloneTask && (!queued || !queued.rows.length)) {
         await this.host.insertTasks(client, [{ ...key, kind: 'workflow-query', taskQueue, scheduledEventId: 0, queryId }],
           priorityValues(workflow.rows[0]));
       }

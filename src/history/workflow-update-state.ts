@@ -8,10 +8,18 @@ type UpdateRequest = Temporal.api.update.v1.IRequest;
 type UpdateOutcome = Temporal.api.update.v1.IOutcome | null | undefined;
 type UpdateRejection = Temporal.api.failure.v1.IFailure;
 
+/** Temporal retains this context separately from the request after acceptance. */
+export function workflowUpdateSerializationContextSize(request: UpdateRequest | null | undefined): number {
+  const context = request?.propagatedNexusSerializationContext;
+  return context ? temporal.api.nexus.v1.PropagatedSerializationContext.encode(context).finish().byteLength : 0;
+}
+
 export interface WorkflowUpdateState {
   key: WorkflowKey;
   updateId: string;
   request?: UpdateRequest;
+  /** True while this service retains the request in its Update registry. */
+  requestPayloadInRegistry?: boolean;
   admittedEventId?: number;
   admittedAt?: number;
   admissionOrigin?: number;
@@ -23,6 +31,7 @@ export interface WorkflowUpdateState {
   requestedAfterStartedEventId?: number;
   requestedAfterTaskToken?: string;
   sentTaskToken?: string;
+  sentSequencingEventId?: number;
   waiters?: number;
   preRegisteredWaiter?: boolean;
 }

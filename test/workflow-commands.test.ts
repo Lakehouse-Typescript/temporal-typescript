@@ -74,7 +74,7 @@ async function completeRejected(
   }
 }
 
-/** Asserts that the first workflow task of `workflowId` failed with `cause` and nothing else was recorded. */
+/** Asserts that the first workflow task failed with `cause` and a retry was scheduled. */
 async function assertFirstTaskFailed(
   driver: WorkflowDriver,
   workflowId: string,
@@ -82,8 +82,9 @@ async function assertFirstTaskFailed(
   message?: RegExp,
 ): Promise<void> {
   const events = await driver.history(workflowId);
-  assert.deepEqual(eventNames(events), [...FIRST_TASK, 'WORKFLOW_TASK_FAILED'],
-    'a rejected completion records only WORKFLOW_TASK_FAILED; events of the task\'s other commands are dropped');
+  assert.deepEqual(eventNames(events), [...FIRST_TASK, 'WORKFLOW_TASK_FAILED', 'WORKFLOW_TASK_SCHEDULED'],
+    'the rejected commands are dropped and a retry is scheduled');
+  assert.equal(Number(events[4]!.workflowTaskScheduledEventAttributes.attempt), 2);
   const failed = events[3]!.workflowTaskFailedEventAttributes;
   assert.equal(causeNames[failed.cause], causeNames[cause]);
   assert.equal(Number(failed.scheduledEventId), 2);
@@ -316,9 +317,8 @@ test('closing while a signal arrived after the task started fails the task with 
     await signal(driver, 'unhandled', 'late-signal');
     await completeRejected(driver, task, [command.completeWorkflow('too early')]);
 
-    // Go buffers the signal until the failed task closes, so it lands after WORKFLOW_TASK_FAILED; this
-    // implementation appends it immediately (pinned by workflow-task-signal-race.test.ts). Assert the
-    // outcome and the event references rather than the signal's position.
+    // The signal is buffered while the task runs and appended after WORKFLOW_TASK_FAILED when this close is rejected.
+    // Assert the task failure and signal event references here.
     const events = await driver.history('unhandled');
     const names = eventNames(events);
     assert.deepEqual(names.slice(0, 3), FIRST_TASK);
@@ -708,5 +708,26 @@ test('a used workflow task token, or one whose workflow has closed, is NOT_FOUND
     });
     await expectRpcError(driver.completeWorkflowTask(orphan, [command.completeWorkflow('late')]), status.NOT_FOUND);
     assert.equal((await driver.historyNames('terminated')).at(-1), 'WORKFLOW_EXECUTION_TERMINATED');
+  });
+});
+
+test('a child started in a workflow task cannot be canceled later in the same task', async () => {
+  await withDriver('child-cancel-order', async driver => {
+    const { task } = await startAndPoll(driver, 'parent');
+    await completeRejected(driver, task, [command.startChild('child'), command.cancelExternal('child')]);
+    await assertFirstTaskFailed(driver, 'parent',
+      WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES,
+      /Start and RequestCancel for child workflow is not allowed in same workflow task/);
+  });
+});
+
+test('a cancel command before a child start in the same task is accepted', async () => {
+  await withDriver('child-cancel-order', async driver => {
+    const { task } = await startAndPoll(driver, 'parent');
+    await driver.completeWorkflowTask(task, [command.cancelExternal('child'), command.startChild('child')]);
+    assert.deepEqual(eventNames(await driver.history('parent')), [
+      ...FIRST_TASK, 'WORKFLOW_TASK_COMPLETED', 'REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED',
+      'START_CHILD_WORKFLOW_EXECUTION_INITIATED',
+    ]);
   });
 });

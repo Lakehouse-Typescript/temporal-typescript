@@ -118,6 +118,10 @@ export interface WorkflowServiceHost {
   readonly sameWorkerDeploymentTarget: TemporalWorkflowService['sameWorkerDeploymentTarget'];
 
   // Implemented by ChildWorkflows (./child-workflows.ts); the service delegates.
+  readonly startChildWorkflowFromProcessor: TemporalWorkflowService['startChildWorkflowFromProcessor'];
+  readonly externalWorkflowFromProcessor: TemporalWorkflowService['externalWorkflowFromProcessor'];
+  readonly terminateWorkflowFromProcessor: TemporalWorkflowService['terminateWorkflowFromProcessor'];
+  readonly recordChildCompletionFromProcessor: TemporalWorkflowService['recordChildCompletionFromProcessor'];
   readonly processChildStartTask: TemporalWorkflowService['processChildStartTask'];
   readonly processChildCloseTask: TemporalWorkflowService['processChildCloseTask'];
   readonly processParentCloseTask: TemporalWorkflowService['processParentCloseTask'];
@@ -176,7 +180,6 @@ export interface WorkflowServiceHost {
 
   // Implemented by ActivityState (./activity-state.ts); the service delegates.
   readonly retainedActivityExecutionState: TemporalWorkflowService['retainedActivityExecutionState'];
-  readonly getLeasedActivityTaskById: TemporalWorkflowService['getLeasedActivityTaskById'];
   readonly activityAttemptIsRunning: TemporalWorkflowService['activityAttemptIsRunning'];
   readonly activityAttemptIsRunningAsync: TemporalWorkflowService['activityAttemptIsRunningAsync'];
   readonly activityCancelRequested: TemporalWorkflowService['activityCancelRequested'];

@@ -43,6 +43,10 @@ export const workflowServiceLongPolls: LongPollClassifier = (methodName, request
   if (otherFrontendLongPollMethods.has(methodName)) return 'unavailable';
   if (methodName === 'queryWorkflow') return 'unavailable';
   if (methodName === 'updateWorkflowExecution' && updateWorkflowExecutionWaits(request)) return 'unavailable';
+  if (methodName === 'executeMultiOperation' && Array.isArray(request.operations)) {
+    const update = request.operations[1]?.updateWorkflow as Record<string, unknown> | undefined;
+    if (update && updateWorkflowExecutionWaits(update)) return 'unavailable';
+  }
   if (methodName === 'getWorkflowExecutionHistory' && request.waitNewEvent === true) return 'unavailable';
   if ((methodName === 'describeActivityExecution' || methodName === 'describeNexusOperationExecution') &&
     hasLongPollToken(request)) return 'unavailable';

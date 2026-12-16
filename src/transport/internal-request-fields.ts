@@ -22,6 +22,8 @@ export interface InternalWorkflowRuleScanJobIdField {
 export const internalRequestIdMetadataKey = 'temporal-internal-request-id';
 /** Encoded forceScan job ID used to keep routed internal triggers bound to their originating rule. */
 export const internalWorkflowRuleScanJobIdMetadataKey = 'temporal-internal-workflow-rule-scan-job-id';
+/** Carries the source of an internally forwarded child or external workflow request. */
+export const internalWorkflowSourceMetadataKey = 'temporal-internal-workflow-source';
 
 /** The caller identity an internal Update (Update-with-Start) passes alongside the Update request. */
 export interface InternalIdentityField {

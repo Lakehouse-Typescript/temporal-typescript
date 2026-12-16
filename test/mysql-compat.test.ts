@@ -67,6 +67,20 @@ test('releases the MySQL advisory lock at transaction completion', async () => {
   assert.deepEqual(release.values, [scopedName], 'the lock released is the database-scoped name GET_LOCK took');
 });
 
+test('waits for schema initialization while bounding ordinary advisory locks', async () => {
+  const { pool, statements } = fakeMySqlPool();
+  const client = await pool.connect();
+  await client.query('BEGIN');
+  for (const key of ['temporal-typescript-history-schema', 'temporal-typescript-matching-schema', 'workflow-key']) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+  }
+  await client.query('COMMIT');
+  client.release();
+
+  const locks = statements.filter(statement => statement.sql.includes('GET_LOCK'));
+  assert.deepEqual(locks.map(statement => statement.values[2]), [-1, -1, 60]);
+});
+
 test('translates null-safe comparisons and jsonb_typeof for MySQL', async () => {
   const { pool, statements } = fakeMySqlPool();
 

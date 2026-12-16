@@ -5,6 +5,7 @@
  */
 // Imported first: it reports configuration errors during startup, including ones thrown while modules load.
 import { startupFinished } from './server/startup-errors.js';
+import { assertSqliteRuntimeSupported } from './persistence/sqlite-runtime.js';
 import { installStructuredConsole, logFormatFromEnvironment, logLevelFromEnvironment } from './logging.js';
 import type { FrontendMembershipCoordinator } from './transport/frontend-membership.js';
 import { createPrometheusHttpServer, PrometheusRpcMetrics, prometheusHttpConfigFromEnvironment } from './transport/metrics.js';
@@ -25,6 +26,8 @@ import { startMembership } from './server/membership.js';
 import { openHistoryPersistence, openMatchingPersistence, prepareHistoryData } from './server/persistence.js';
 import { createServiceClients } from './server/service-clients.js';
 import { createShutdown } from './server/shutdown.js';
+
+assertSqliteRuntimeSupported();
 
 // Install structured logging before anything else logs. TEMPORAL_LOG_FORMAT=json emits one JSON
 // line per console call; an invalid value stops startup with a message naming the variable.

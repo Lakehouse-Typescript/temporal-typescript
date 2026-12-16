@@ -81,9 +81,10 @@ test('RespondWorkflowTaskFailed records the cause, failure and identity and keep
     });
 
     const events = await driver.history('fails');
-    // The retry attempt is transient: its scheduled/started events are not written until it completes.
+    // History reads include the transient schedule before the retry starts.
     assert.deepEqual(eventNames(events), [
       'WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_FAILED',
+      'WORKFLOW_TASK_SCHEDULED',
     ]);
     const failed = events[3]!.workflowTaskFailedEventAttributes;
     assert.equal(Number(failed.scheduledEventId), 2);
@@ -101,7 +102,7 @@ test('RespondWorkflowTaskFailed records the cause, failure and identity and keep
       taskToken: task.taskToken, cause: WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED,
     }), status.NOT_FOUND);
     await expectRpcError(driver.completeWorkflowTask(task, [command.completeWorkflow()]), status.NOT_FOUND);
-    assert.equal((await driver.history('fails')).length, 4, 'the used token changed nothing');
+    assert.equal((await driver.history('fails')).length, 5, 'the used token changed nothing');
   });
 });
 
@@ -146,6 +147,7 @@ test('a workflow task that is not completed within its start-to-close timeout ti
     const events = await driver.history('slow-worker');
     assert.deepEqual(eventNames(events), [
       'WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_TIMED_OUT',
+      'WORKFLOW_TASK_SCHEDULED',
     ]);
     const timedOut = events[3]!.workflowTaskTimedOutEventAttributes;
     assert.equal(Number(timedOut.scheduledEventId), 2);
@@ -153,7 +155,7 @@ test('a workflow task that is not completed within its start-to-close timeout ti
     assert.equal(timedOut.timeoutType, TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE);
 
     await expectRpcError(driver.completeWorkflowTask(task, [command.completeWorkflow()]), status.NOT_FOUND);
-    assert.equal((await driver.history('slow-worker')).length, 4, 'the late completion was not recorded');
+    assert.equal((await driver.history('slow-worker')).length, 5, 'the late completion was not recorded');
   });
 });
 
@@ -176,6 +178,7 @@ test('a transient workflow task timeout keeps buffered signals for the next succ
     const eventsBeforeRetryCompletes = await driver.history('retried');
     assert.deepEqual(eventNames(eventsBeforeRetryCompletes), [
       'WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_FAILED',
+      'WORKFLOW_TASK_SCHEDULED',
     ]);
     const next = await driver.pollWorkflowTaskOrNone('retry-queue');
     assert.ok(next, 'the workflow is not left without a workflow task');
@@ -321,8 +324,8 @@ test('failing a sticky workflow task clears stickiness so the retry runs on the 
       failure: { message: 'cache evicted' },
     });
     const events = await driver.history('sticky-fails');
-    assert.deepEqual(eventNames(events).slice(-1), ['WORKFLOW_TASK_FAILED']);
-    assert.equal(events.at(-1)!.workflowTaskFailedEventAttributes.cause,
+    assert.deepEqual(eventNames(events).slice(-2), ['WORKFLOW_TASK_FAILED', 'WORKFLOW_TASK_SCHEDULED']);
+    assert.equal(events.at(-2)!.workflowTaskFailedEventAttributes.cause,
       WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE);
 
     assert.equal(await pollSticky(driver, 'flaky-sticky', 'normal-queue'), undefined,

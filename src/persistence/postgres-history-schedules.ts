@@ -204,12 +204,14 @@ export class PostgresScheduleStore {
     return result.rows.map(scheduleRecord);
   }
 
-  async deleteSchedule(namespaceId: string, scheduleId: string): Promise<boolean> {
+  async deleteSchedule(namespaceId: string, scheduleId: string, expectedConflictToken?: Uint8Array): Promise<boolean> {
     this.host.assertStarted();
     return withPostgresTransaction(this.host.pool, async client => {
       await this.host.assertNamespaceCanProgress(client, namespaceId);
-      const result = await client.query(
-        'DELETE FROM schedules WHERE namespace_id = $1 AND schedule_id = $2', [namespaceId, scheduleId]);
+      const result = expectedConflictToken === undefined
+        ? await client.query('DELETE FROM schedules WHERE namespace_id = $1 AND schedule_id = $2', [namespaceId, scheduleId])
+        : await client.query('DELETE FROM schedules WHERE namespace_id = $1 AND schedule_id = $2 AND conflict_token = $3',
+          [namespaceId, scheduleId, Buffer.from(expectedConflictToken)]);
       if (result.rowCount) await this.host.queueNamespaceReplicationInsideTransaction(client, namespaceId);
       return result.rowCount === 1;
     });

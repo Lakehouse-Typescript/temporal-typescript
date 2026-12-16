@@ -76,7 +76,10 @@ historyContract('schedules round-trip, are created once and updated only with th
       'the old token no longer matches');
     assert.equal(await store.updateSchedule(schedule(namespace.id, 'missing'), new Uint8Array(Buffer.from('token-missing'))), false);
 
-    assert.equal(await store.deleteSchedule(namespace.id, 'alpha'), true);
+    assert.equal(await store.deleteSchedule(namespace.id, 'alpha', created.conflictToken), false,
+      'a stale token cannot delete the schedule');
+    assert.ok(await store.getSchedule(namespace.id, 'alpha'));
+    assert.equal(await store.deleteSchedule(namespace.id, 'alpha', paused.conflictToken), true);
     assert.equal(await store.deleteSchedule(namespace.id, 'alpha'), false);
     assert.equal(await store.getSchedule(namespace.id, 'alpha'), undefined);
     assert.equal(await store.createSchedule(created), true, 'a deleted schedule ID can be reused');

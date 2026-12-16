@@ -19,6 +19,7 @@ import type { GrpcServiceProxy } from '../transport/grpc-proxy.js';
 import {
   internalRequestIdMetadataKey,
   internalWorkflowRuleScanJobIdMetadataKey,
+  internalWorkflowSourceMetadataKey,
 } from '../transport/internal-request-fields.js';
 import { publicIngressMetadataInterceptor } from '../transport/ingress-metadata.js';
 import { LongPollDrainer, matchingServiceLongPolls, workflowServiceLongPolls } from '../transport/long-poll-drain.js';
@@ -173,6 +174,7 @@ export function registerGrpcServices(deps: GrpcServiceDependencies): GrpcService
         historyServiceProxy.handlers(workflowServiceDefinition, [
           internalRequestIdMetadataKey,
           internalWorkflowRuleScanJobIdMetadataKey,
+          internalWorkflowSourceMetadataKey,
         ]),
         workflowServiceLongPolls,
       )),

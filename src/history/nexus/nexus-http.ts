@@ -48,8 +48,8 @@ export interface NexusHttpResponse {
 export interface NexusFailureJson {
   message?: unknown;
   stackTrace?: unknown;
-  metadata?: { type?: unknown } | null;
-  details?: { type?: unknown; retryableOverride?: unknown; state?: unknown } | null;
+  metadata?: Record<string, unknown> | null;
+  details?: unknown;
   cause?: unknown;
 }
 
@@ -168,6 +168,11 @@ export function nexusHttpPayload(data: Uint8Array, contentType: string): Tempora
 }
 
 export function nexusExternalFailureFromJson(value: NexusFailureJson): NexusFailure {
+  // Temporal marks its operation wrapper so the original failure can be restored for the caller.
+  for (let depth = 0; depth < NEXUS_FAILURE_MAX_DEPTH && value.metadata?.['unwrap-error'] === 'true' &&
+    value.cause && typeof value.cause === 'object' && !Array.isArray(value.cause); depth++) {
+    value = value.cause as NexusFailureJson;
+  }
   const root = nexusExternalFailureNodeFromJson(value);
   let target = root;
   let current = value;
@@ -182,34 +187,162 @@ export function nexusExternalFailureFromJson(value: NexusFailureJson): NexusFail
   return root;
 }
 
+/** Encode a Temporal failure using the Nexus SDK's Temporal failure representation. */
+export function nexusTemporalFailureToJson(failure: Temporal.api.failure.v1.IFailure): NexusFailureJson {
+  const toNode = (current: Temporal.api.failure.v1.IFailure): NexusFailureJson => {
+    const { message, stackTrace, cause: _cause, ...fields } = current;
+    const handler = current.nexusHandlerFailureInfo;
+    if (handler) {
+      const behavior = Number(handler.retryBehavior ?? 0);
+      const encoded = current.encodedAttributes;
+      const payload = temporal.api.common.v1.Payload;
+      const encodedAttributes = encoded
+        ? Buffer.from(JSON.stringify(payload.toObject(payload.fromObject(encoded), { bytes: String }))).toString('base64url')
+        : undefined;
+      return { metadata: { type: 'nexus.HandlerError' }, message: message ?? '', ...(stackTrace ? { stackTrace } : {}),
+        details: { type: handler.type, ...(behavior === 1 || behavior === 2 ? { retryableOverride: behavior === 1 } : {}),
+          ...(encodedAttributes ? { encodedAttributes } : {}) } };
+    }
+    const type = temporal.api.failure.v1.Failure;
+    const details = type.toObject(type.decode(type.encode(fields).finish()), { bytes: String, longs: String, enums: String });
+    const delay = details.applicationFailureInfo?.nextRetryDelay;
+    if (delay) details.applicationFailureInfo.nextRetryDelay = nexusDurationToJson(delay);
+    return { metadata: { type: 'temporal.api.failure.v1.Failure' }, message: message ?? '',
+      ...(stackTrace ? { stackTrace } : {}), details };
+  };
+  const root = toNode(failure);
+  let target = root;
+  let current = failure.cause;
+  for (let depth = 1; current && depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
+    const next = toNode(current);
+    target.cause = next;
+    target = next;
+    current = current.cause;
+  }
+  return root;
+}
+
+/** Protobuf JSON represents Duration as a string with 0, 3, 6, or 9 fractional digits. */
+function nexusDurationToJson(duration: { seconds?: unknown; nanos?: unknown }): string {
+  const seconds = Number(String(duration.seconds ?? 0));
+  const nanos = Number(duration.nanos ?? 0);
+  if (!Number.isSafeInteger(seconds) || Math.abs(seconds) > 315_576_000_000 ||
+    !Number.isInteger(nanos) || Math.abs(nanos) > 999_999_999 ||
+    seconds > 0 && nanos < 0 || seconds < 0 && nanos > 0) {
+    throw new Error('Invalid Temporal failure duration');
+  }
+  const negative = seconds < 0 || nanos < 0;
+  const fraction = String(Math.abs(nanos)).padStart(9, '0');
+  const digits = nanos === 0 ? '' : nanos % 1_000_000 === 0 ? fraction.slice(0, 3)
+    : nanos % 1_000 === 0 ? fraction.slice(0, 6) : fraction;
+  return `${negative ? '-' : ''}${Math.abs(seconds)}${digits ? `.${digits}` : ''}s`;
+}
+
+function nexusDurationFromJson(value: unknown): { seconds: number; nanos: number } {
+  const match = typeof value === 'string' ? /^(-)?(\d+)(?:\.(\d{1,9}))?s$/.exec(value) : null;
+  if (!match) throw new Error('Invalid Temporal failure duration');
+  const sign = match[1] ? -1 : 1;
+  const seconds = Number(match[2]) * sign;
+  const nanos = Number((match[3] ?? '').padEnd(9, '0')) * sign;
+  if (!Number.isSafeInteger(seconds) || Math.abs(seconds) > 315_576_000_000 ||
+    Math.abs(nanos) > 999_999_999 || seconds > 0 && nanos < 0 || seconds < 0 && nanos > 0) {
+    throw new Error('Invalid Temporal failure duration');
+  }
+  return { seconds, nanos };
+}
+
+export function nexusProtoFailureToJson(failure: Temporal.api.nexus.v1.IFailure): NexusFailureJson {
+  const root: NexusFailureJson = { message: failure.message ?? '', stackTrace: failure.stackTrace ?? '' };
+  let target = root;
+  let current: Temporal.api.nexus.v1.IFailure | null | undefined = failure;
+  for (let depth = 0; current && depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
+    target.message = current.message ?? '';
+    target.stackTrace = current.stackTrace ?? '';
+    target.metadata = current.metadata ?? null;
+    if (current.details?.length) target.details = JSON.parse(Buffer.from(current.details).toString('utf8'));
+    current = current.cause;
+    if (current) {
+      const next: NexusFailureJson = {};
+      target.cause = next;
+      target = next;
+    }
+  }
+  return root;
+}
+
 function nexusExternalFailureNodeFromJson(value: NexusFailureJson): NexusFailure {
-  const metadata = value.metadata;
-  const details = value.details;
+  const metadata = nexusFailureJsonObject(value.metadata);
+  const details = nexusFailureJsonObject(value.details);
+  const failureType = String(metadata?.type ?? '');
+  if (failureType === 'temporal.api.failure.v1.Failure') {
+    if (!details || typeof details !== 'object' || Array.isArray(details)) throw new Error('Invalid Temporal failure');
+    const type = temporal.api.failure.v1.Failure;
+    const normalized = { ...details } as Record<string, unknown>;
+    const application = normalized.applicationFailureInfo;
+    if (application && typeof application === 'object' && 'nextRetryDelay' in application &&
+      typeof application.nextRetryDelay === 'string') {
+      normalized.applicationFailureInfo = { ...application, nextRetryDelay: nexusDurationFromJson(application.nextRetryDelay) };
+    }
+    const failure = type.decode(type.encode(type.fromObject(normalized)).finish());
+    failure.message = String(value.message ?? '');
+    failure.stackTrace = String(value.stackTrace ?? '');
+    delete failure.cause;
+    return failure;
+  }
+  if (failureType === 'nexus.OperationError') {
+    return {
+      message: String(value.message ?? ''),
+      ...(value.stackTrace ? { stackTrace: String(value.stackTrace) } : {}),
+      ...(String(details?.state ?? '').toLowerCase() === 'canceled'
+        ? { canceledFailureInfo: {} }
+        : { applicationFailureInfo: { type: 'OperationError', nonRetryable: true } }),
+    };
+  }
   const handlerType = String(details?.type ?? '');
   const isHandler = String(metadata?.type ?? '').toLowerCase() === 'nexus.handlererror' && handlerType;
-  const payloadDetails = !isHandler && value.details !== undefined ? {
-    payloads: [{ metadata: { encoding: Buffer.from('json/plain') }, data: Buffer.from(JSON.stringify(value.details)) }],
-  } : undefined;
   const retryOverride = typeof details?.retryableOverride === 'boolean' ? details.retryableOverride : undefined;
   const retryBehavior = retryOverride === undefined ? undefined : retryOverride
     ? temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
     : temporal.api.enums.v1.NexusHandlerErrorRetryBehavior.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE;
+  const encodedAttributes = isHandler && typeof details?.encodedAttributes === 'string' && details.encodedAttributes
+    ? temporal.api.common.v1.Payload.fromObject(JSON.parse(Buffer.from(details.encodedAttributes, 'base64url').toString('utf8')))
+    : undefined;
+  const hasMetadata = metadata !== undefined && Object.keys(metadata).length > 0;
+  const hasDetails = value.details !== undefined;
+  const hasCause = value.cause !== undefined;
+  const nexusFailureDetails = !isHandler && (hasMetadata || hasDetails)
+    ? Buffer.from(JSON.stringify({
+      ...(hasMetadata ? { metadata } : {}),
+      ...(hasDetails ? { details: value.details } : {}),
+      ...(hasCause ? { cause: value.cause } : {}),
+    }))
+    : undefined;
   return {
     message: String(value.message ?? ''),
     ...(value.stackTrace ? { stackTrace: String(value.stackTrace) } : {}),
+    ...(encodedAttributes ? { encodedAttributes } : {}),
     ...(isHandler ? {
       nexusHandlerFailureInfo: {
         type: handlerType,
         ...(retryBehavior !== undefined ? { retryBehavior } : {}),
       },
     } : {
-      applicationFailureInfo: {
-        type: String(metadata?.type ?? 'NexusOperationError'),
-        nonRetryable: Boolean(retryOverride === false),
-        ...(payloadDetails ? { details: payloadDetails } : {}),
-      },
+      ...(nexusFailureDetails ? {
+        applicationFailureInfo: {
+          type: 'NexusFailure',
+          details: {
+            payloads: [{ metadata: { encoding: Buffer.from('json/plain') }, data: nexusFailureDetails }],
+          },
+        },
+      } : {}),
     }),
   };
+}
+
+function nexusFailureJsonObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
 }
 
 export function nexusExternalHandlerFailure(
@@ -218,7 +351,7 @@ export function nexusExternalHandlerFailure(
   retryableOverride?: boolean,
   fallbackMessage = '',
 ): NexusFailure {
-  const details = value?.details;
+  const details = nexusFailureJsonObject(value?.details);
   const type = String(details?.type ?? nexusHandlerTypeForStatus(httpStatus));
   const override = typeof details?.retryableOverride === 'boolean' ? details.retryableOverride : retryableOverride;
   const retryBehavior = override === undefined ? undefined : override
@@ -306,21 +439,34 @@ export function nexusHttpResponseFromDirectDispatch(
   if (operationError) {
     const operationFailure = operationError.failure;
     const state = String(operationError.operationState ?? 'failed').toLowerCase();
-    const cause = operationFailure?.cause;
+    const cause = operationFailure ? nexusProtoFailureToJson(operationFailure) : undefined;
     return {
       statusCode: 424,
       headers: { 'content-type': 'application/json', 'nexus-operation-state': state },
       body: Buffer.from(JSON.stringify({
-        metadata: { type: 'nexus.OperationError' },
+        metadata: { type: 'nexus.OperationError', 'unwrap-error': 'true' },
         message: String(operationFailure?.message ?? `Nexus operation ${state}`),
         ...(operationFailure?.stackTrace ? { stackTrace: operationFailure.stackTrace } : {}),
-        ...(cause ? { cause: nexusHttpFailureToJson(cause) } : {}),
+        ...(cause ? { cause } : {}),
         details: { state },
       })),
     };
   }
   const startFailure = start?.failure;
-  if (startFailure) return nexusHttpResponseFromDirectFailure(startFailure);
+  if (startFailure) {
+    // A failure in the start response is the operation's result. Task failures use the separate failure arm.
+    const state = startFailure.canceledFailureInfo ? 'canceled' : 'failed';
+    return {
+      statusCode: 424,
+      headers: { 'content-type': 'application/json', 'nexus-operation-state': state },
+      body: Buffer.from(JSON.stringify({
+        metadata: { type: 'nexus.OperationError', 'unwrap-error': 'true' },
+        message: 'operation error',
+        cause: nexusTemporalFailureToJson(startFailure),
+        details: { state },
+      })),
+    };
+  }
   return nexusHttpError(500, 'INTERNAL', 'Nexus worker returned an empty response');
 }
 
@@ -384,6 +530,13 @@ function nexusHttpResponseFromDirectFailure(failure: NexusFailure): NexusHttpRes
   }
   const retryBehavior = Number(handlerFailure.retryBehavior ?? 0);
   const retryable = retryBehavior === 1 ? true : retryBehavior === 2 ? false : undefined;
+  if (failure.nexusHandlerFailureInfo) {
+    return {
+      statusCode: nexusHttpStatusForHandlerType(String(handlerFailure.type ?? 'INTERNAL')),
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify(nexusTemporalFailureToJson(temporal.api.failure.v1.Failure.fromObject(failure)))),
+    };
+  }
   return nexusHttpError(
     nexusHttpStatusForHandlerType(String(handlerFailure.type ?? 'INTERNAL')),
     String(handlerFailure.type ?? 'INTERNAL'),
@@ -475,19 +628,20 @@ export function nexusHttpResponseFromHistory(
     terminalEvent.nexusOperationTimedOutEventAttributes;
   const failure = unsuccessful?.failure;
   const state = terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_CANCELED ? 'canceled' : 'failed';
-  const handlerFailure = nexusHttpFindHandlerFailure(failure);
-  if (handlerFailure || (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT && !started)) {
-    const type = String(handlerFailure?.type ?? 'REQUEST_TIMEOUT');
+  const handlerNode = nexusHttpFindHandlerFailureNode(failure);
+  if (handlerNode) return nexusHttpResponseFromDirectFailure(handlerNode);
+  if (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT && !started) {
+    const type = 'REQUEST_TIMEOUT';
     const statusCode = nexusHttpStatusForHandlerType(type);
     return nexusHttpError(statusCode, type, String(failure?.message ?? 'Nexus request failed'));
   }
   const cause = failure?.cause;
-  const causeFailure = cause ? nexusHttpFailureToJson(cause) : undefined;
+  const causeFailure = cause ? nexusTemporalFailureToJson(cause) : undefined;
   return {
     statusCode: 424,
     headers: { 'content-type': 'application/json', 'nexus-operation-state': state },
     body: Buffer.from(JSON.stringify({
-      metadata: { type: 'nexus.OperationError' },
+      metadata: { type: 'nexus.OperationError', 'unwrap-error': 'true' },
       message: String(failure?.message ?? `Nexus operation ${state}`),
       ...(failure?.stackTrace ? { stackTrace: failure.stackTrace } : {}),
       ...(causeFailure ? { cause: causeFailure } : {}),
@@ -499,10 +653,13 @@ export function nexusHttpResponseFromHistory(
 function nexusHttpFindHandlerFailure(
   failure: NexusFailure | null | undefined,
 ): NonNullable<NexusFailure['nexusHandlerFailureInfo']> | undefined {
+  return nexusHttpFindHandlerFailureNode(failure)?.nexusHandlerFailureInfo ?? undefined;
+}
+
+function nexusHttpFindHandlerFailureNode(failure: NexusFailure | null | undefined): NexusFailure | undefined {
   let current = failure;
   for (let depth = 0; current && depth < 16; depth++) {
-    const info = current.nexusHandlerFailureInfo;
-    if (info) return info;
+    if (current.nexusHandlerFailureInfo) return current;
     current = current.cause;
   }
   return undefined;
@@ -522,27 +679,6 @@ export function nexusHttpStatusForHandlerType(type: string): number {
     case 'UPSTREAM_TIMEOUT': return 520;
     default: return 500;
   }
-}
-
-function nexusHttpFailureToJson(failure: NexusFailure): NexusFailureJson {
-  const toNode = (current: NexusFailure): NexusFailureJson => {
-    const app = current.applicationFailureInfo;
-    return {
-      message: String(current.message ?? ''),
-      ...(current.stackTrace ? { stackTrace: current.stackTrace } : {}),
-      ...(app?.type ? { metadata: { type: String(app.type) } } : {}),
-    };
-  };
-  const root = toNode(failure);
-  let target = root;
-  let current = failure.cause;
-  for (let depth = 1; current && depth < NEXUS_FAILURE_MAX_DEPTH; depth++) {
-    const next = toNode(current);
-    target.cause = next;
-    target = next;
-    current = current.cause;
-  }
-  return root;
 }
 
 /** A value the server stored in the scheduled event's Nexus header map (see `internalNexusHttpCallbackUrlField`). */
