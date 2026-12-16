@@ -29,6 +29,8 @@ export interface WorkerDeploymentVersionLifecycleState {
   highestReactivationRevision: number;
   drainageVisibilityGraceMs?: number;
   drainageRefreshIntervalMs?: number;
+  /** The period start remains stable when the status changes to drained. */
+  drainageStartedAt?: number;
   scheduledTransitionCount?: number;
   lastCompletedDrainageTaskId?: string;
 }
@@ -43,7 +45,7 @@ type LifecycleEvent =
       drainageVisibilityGraceMs?: number; drainageRefreshIntervalMs?: number;
     }
   | {
-      type: 'drainage-checked'; taskId: string; workRemains: boolean;
+      type: 'drainage-checked'; taskId: string; taskTransitionCount: number; workRemains: boolean;
       drainageVisibilityGraceMs?: number; drainageRefreshIntervalMs?: number;
     };
 
@@ -110,14 +112,6 @@ function drainageIntervalsForState(
   };
 }
 
-function sameTimestamp(left: unknown, right: unknown): boolean {
-  if (!left || typeof left !== 'object' || !right || typeof right !== 'object') return false;
-  const leftTimestamp = left as { seconds?: unknown; nanos?: unknown };
-  const rightTimestamp = right as { seconds?: unknown; nanos?: unknown };
-  return Number(leftTimestamp.seconds ?? 0) === Number(rightTimestamp.seconds ?? 0) &&
-    Number(leftTimestamp.nanos ?? 0) === Number(rightTimestamp.nanos ?? 0);
-}
-
 function scheduledDrainageTask(context: ChasmTransitionContext, scheduledTime: number) {
   return {
     type: drainageCheckTask,
@@ -164,6 +158,9 @@ export class WorkerDeploymentVersionLifecycleService {
           return {
             state: {
               ...state,
+              ...((state.status === statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING ||
+                state.status === statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED) && drainageTime !== undefined
+                ? { drainageStartedAt: drainageTime } : {}),
               ...(state.status === statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING
                 ? { scheduledTransitionCount: context.transitionCount } : {}),
             },
@@ -262,24 +259,10 @@ export class WorkerDeploymentVersionLifecycleService {
       (state.routingRevision === routingRevision &&
         (state.status !== statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING || !intervalsChanged))) return;
 
-    let reconciledStatus = nextStatus;
-    let reconciledDrainageInfo = drainageInfo;
-    const statuses = statusValues();
-    if (state.status === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING &&
-      nextStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE) {
-      reconciledStatus = state.status;
-      reconciledDrainageInfo = state.drainageInfo;
-    } else if (state.status === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED &&
-      nextStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING &&
-      sameTimestamp(state.drainageInfo?.lastChangedTime, drainageInfo?.lastChangedTime)) {
-      reconciledStatus = state.status;
-      reconciledDrainageInfo = state.drainageInfo;
-    }
-
     await this.update(record, {
       type: 'routing-updated',
-      status: reconciledStatus,
-      ...(reconciledDrainageInfo ? { drainageInfo: reconciledDrainageInfo } : {}),
+      status: nextStatus,
+      ...(drainageInfo ? { drainageInfo } : {}),
       routingRevision,
       ...intervals,
     });
@@ -371,13 +354,14 @@ export class WorkerDeploymentVersionLifecycleService {
     if (event.type === 'routing-updated') {
       if (event.routingRevision < state.routingRevision) return { state };
       const previousStatus = state.status;
-      const nextStatus = Number(event.status);
+      const nextStatus = previousStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING &&
+        event.status === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE ? previousStatus : Number(event.status);
       if (nextStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING) {
-        const lastChangedTime = previousStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING
-          ? state.drainageInfo?.lastChangedTime ?? timestamp(context.now)
-          : event.drainageInfo?.lastChangedTime ?? timestamp(context.now);
+        const previousStart = state.drainageStartedAt ?? timestampMilliseconds(state.drainageInfo?.lastChangedTime);
+        const nextStart = timestampMilliseconds(event.drainageInfo?.lastChangedTime);
+        const laterDrainagePeriod = previousStart !== undefined && nextStart !== undefined && nextStart > previousStart;
         if (previousStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING &&
-          sameTimestamp(state.drainageInfo?.lastChangedTime, lastChangedTime)) {
+          !laterDrainagePeriod) {
           const timingChanged = state.drainageVisibilityGraceMs !== intervals.drainageVisibilityGraceMs ||
             state.drainageRefreshIntervalMs !== intervals.drainageRefreshIntervalMs;
           const nextState = {
@@ -399,7 +383,7 @@ export class WorkerDeploymentVersionLifecycleService {
           };
         }
         if (previousStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED &&
-          sameTimestamp(state.drainageInfo?.lastChangedTime, event.drainageInfo?.lastChangedTime)) {
+          !laterDrainagePeriod) {
           return { state: { ...state, routingRevision: event.routingRevision } };
         }
         const nextState: WorkerDeploymentVersionLifecycleState = {
@@ -407,23 +391,27 @@ export class WorkerDeploymentVersionLifecycleService {
           ...intervals,
           status: nextStatus,
           routingRevision: event.routingRevision,
+          drainageStartedAt: nextStart ?? context.now,
           drainageInfo: {
             ...(event.drainageInfo ?? {}),
             status: drainage.VERSION_DRAINAGE_STATUS_DRAINING,
-            lastChangedTime,
+            lastChangedTime: event.drainageInfo?.lastChangedTime ?? timestamp(context.now),
             lastCheckedTime: event.drainageInfo?.lastCheckedTime ?? timestamp(context.now),
           },
           scheduledTransitionCount: context.transitionCount,
         };
+        delete nextState.lastCompletedDrainageTaskId;
         return {
           state: nextState,
-          tasks: [scheduledDrainageTask(context, context.now + intervals.drainageVisibilityGraceMs)],
+          tasks: [scheduledDrainageTask(context, (nextStart ?? context.now) + intervals.drainageVisibilityGraceMs)],
         };
       }
       if (nextStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT ||
         nextStatus === statuses.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING) {
         const nextState = { ...state, ...intervals, status: nextStatus, routingRevision: event.routingRevision };
         delete nextState.drainageInfo;
+        delete nextState.drainageStartedAt;
+        delete nextState.lastCompletedDrainageTaskId;
         return {
           state: nextState,
         };
@@ -453,6 +441,7 @@ export class WorkerDeploymentVersionLifecycleService {
         ...intervals,
         status: statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING,
         highestReactivationRevision: event.revisionNumber,
+        drainageStartedAt: context.now,
         drainageInfo: {
           status: drainage.VERSION_DRAINAGE_STATUS_DRAINING,
           lastChangedTime: timestamp(context.now),
@@ -460,6 +449,7 @@ export class WorkerDeploymentVersionLifecycleService {
         },
         scheduledTransitionCount: context.transitionCount,
       };
+      delete nextState.lastCompletedDrainageTaskId;
       return {
         state: nextState,
         tasks: [scheduledDrainageTask(context, context.now + intervals.drainageVisibilityGraceMs)],
@@ -468,13 +458,12 @@ export class WorkerDeploymentVersionLifecycleService {
 
     if (event.type === 'drainage-checked') {
       if (state.status !== statuses.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING ||
-        state.lastCompletedDrainageTaskId === event.taskId) return { state };
+        state.lastCompletedDrainageTaskId === event.taskId ||
+        (state.scheduledTransitionCount !== undefined && state.scheduledTransitionCount !== event.taskTransitionCount)) return { state };
       const drainageInfo = {
         ...(state.drainageInfo ?? {}),
         status: event.workRemains ? drainage.VERSION_DRAINAGE_STATUS_DRAINING : drainage.VERSION_DRAINAGE_STATUS_DRAINED,
-        ...(event.workRemains || !state.drainageInfo?.lastChangedTime
-          ? { lastChangedTime: event.workRemains ? state.drainageInfo?.lastChangedTime ?? timestamp(context.now) : timestamp(context.now) }
-          : {}),
+        lastChangedTime: event.workRemains ? state.drainageInfo?.lastChangedTime ?? timestamp(context.now) : timestamp(context.now),
         lastCheckedTime: timestamp(context.now),
       };
       return {
@@ -506,14 +495,18 @@ export class WorkerDeploymentVersionLifecycleService {
     try {
       await this.engine.updateComponent({
         key: context.key,
-        event: { type: 'drainage-checked', taskId: context.task.id, workRemains, ...intervals },
+        event: {
+          type: 'drainage-checked', taskId: context.task.id, taskTransitionCount: context.task.transitionCount,
+          workRemains, ...intervals,
+        },
         now: context.now,
       });
     } catch (error) {
       if (!(error instanceof ChasmConcurrentUpdateError)) throw error;
       const current = await this.engine.readComponent<WorkerDeploymentVersionLifecycleState>(context.key);
       if (current.lastCompletedDrainageTaskId !== context.task.id &&
-        current.status === statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING) throw error;
+        current.status === statusValues().WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING &&
+        (current.scheduledTransitionCount ?? context.task.transitionCount) === context.task.transitionCount) throw error;
     }
   }
 
