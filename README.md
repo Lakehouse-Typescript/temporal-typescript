@@ -43,8 +43,8 @@ Batch activity operations preserve their per-target idempotency keys across Hist
 | Area | State | How it is verified |
 | --- | --- | --- |
 | SQLite persistence (single process) | Production-ready | Unit tests and live end-to-end tests on every change |
-| PostgreSQL persistence | Production-ready | Live end-to-end and database contract tests against PostgreSQL 16 in CI |
-| MySQL 8.0 persistence | Production-ready; first start on an empty database takes one to three minutes while the schema is created | Live end-to-end and database contract tests against MySQL 8.0 in CI |
+| PostgreSQL persistence | Production-ready | On-demand end-to-end and database contract tests against PostgreSQL 16 |
+| MySQL 8.0 persistence | Production-ready; first start on an empty database takes one to three minutes while the schema is created | On-demand end-to-end and database contract tests against MySQL 8.0 |
 | Cassandra persistence | Production-ready | Store contracts plus live end-to-end tests against Cassandra 5.0.9 |
 | Elasticsearch Visibility | Production-ready | Live end-to-end tests against Elasticsearch 9.6.0 |
 | OpenSearch Visibility | Production-ready | Live end-to-end tests against OpenSearch 3.10.1 |
@@ -86,4 +86,4 @@ npm run build            # compile to dist/
 npm run bench            # throughput and history-length benchmark
 ```
 
-`npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL; see [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on the minimum supported Node.js version and current 22 and 24 releases (with the coverage threshold and an `npm audit` of runtime dependencies on 24), plus `test:databases` against PostgreSQL 16 and MySQL 8.0 on Node.js 24. The on-demand [Optional integrations workflow](.github/workflows/integrations.yml) verifies Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
+`npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL. See [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on the minimum supported Node.js version and current 22 and 24 releases, with the coverage threshold and an `npm audit` of runtime dependencies on 24. The [Optional integrations workflow](.github/workflows/integrations.yml) runs PostgreSQL and MySQL database checks on demand and runs Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication on a schedule or on demand. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
