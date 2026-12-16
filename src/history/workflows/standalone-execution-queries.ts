@@ -15,6 +15,7 @@ import type {
   WorkflowListCursor,
   VisibilityOrder,
   VisibilityQueryExpression,
+  VisibilityQueryValue,
   WorkflowRecord,
   WorkflowSortValue,
   WorkflowStatus,
@@ -29,6 +30,7 @@ import { remapVisibilityFilterAliases, searchAttributeTypesWithAliases } from '.
 import {
   parseVisibilityOrderBy,
   parseVisibilityQueryExpression,
+  tokenizeText,
   VisibilityQueryError,
 } from '../../visibility-query.js';
 import {
@@ -45,6 +47,12 @@ export type StandaloneExecutionQueriesHost = Pick<WorkflowServiceHost,
   | 'activityExecutionListInfos' | 'asyncStore' | 'countGroupByIndex' | 'listVisibilityWorkflowsPage'
   | 'standaloneActivityWorkflowId' | 'standaloneNexusOperationId' | 'standaloneNexusWorkflowId'
 >;
+
+export type StandaloneVisibilityValueReader = (
+  info: Record<string, unknown>,
+  attributeName: string,
+  attributeType?: number,
+) => VisibilityQueryValue | VisibilityQueryValue[] | undefined;
 
 export class StandaloneExecutionQueries {
   constructor(private readonly host: StandaloneExecutionQueriesHost) {}
@@ -705,7 +713,7 @@ export class StandaloneExecutionQueries {
     recordKey: string,
     matchSets: Map<string, Set<string>>,
     localAttributes: ReadonlySet<string> = activityExecutionQueryAttributes,
-    queryValue: (info: Record<string, unknown>, attributeName: string) => string | number | boolean | undefined =
+    queryValue: StandaloneVisibilityValueReader =
       (activityInfo, attributeName) => this.activityExecutionQueryValue(activityInfo, attributeName),
   ): boolean {
     if (!this.activityExecutionQueryHasLocalPredicate(expression, localAttributes)) {
@@ -734,13 +742,14 @@ export class StandaloneExecutionQueries {
   private activityExecutionPredicateMatches(
     info: Record<string, unknown>,
     expression: Extract<VisibilityQueryExpression, { kind: 'predicate' }>,
-    queryValue: (info: Record<string, unknown>, attributeName: string) => string | number | boolean | undefined =
+    queryValue: StandaloneVisibilityValueReader =
       (activityInfo, attributeName) => this.activityExecutionQueryValue(activityInfo, attributeName),
   ): boolean {
-    const actual = queryValue(info, expression.attributeName);
-    if (expression.operator === 'IS NULL') return actual === undefined;
-    if (expression.operator === 'IS NOT NULL') return actual !== undefined;
-    if (actual === undefined) {
+    const actual = queryValue(info, expression.attributeName, expression.attributeType);
+    const actualValues = actual === undefined ? [] : Array.isArray(actual) ? actual : [actual];
+    if (expression.operator === 'IS NULL') return actualValues.length === 0;
+    if (expression.operator === 'IS NOT NULL') return actualValues.length !== 0;
+    if (!actualValues.length) {
       return expression.operator === '!=' || expression.operator === 'NOT IN' ||
         expression.operator === 'NOT STARTS_WITH';
     }
@@ -753,18 +762,25 @@ export class StandaloneExecutionQueries {
     const values = expression.attributeName === 'ExecutionStatus'
       ? expression.values.map(value => this.activityExecutionStatusQueryValue(value))
       : expression.values;
+    const indexedValueType = temporal.api.enums.v1.IndexedValueType;
+    if (expression.attributeType === indexedValueType.INDEXED_VALUE_TYPE_TEXT) {
+      const tokens = actualValues.flatMap(value => tokenizeText(String(value)));
+      const queryTokens = values.flatMap(value => tokenizeText(String(value)));
+      const matches = tokens.some(token => queryTokens.includes(token));
+      return expression.operator === '!=' ? !matches : matches;
+    }
     switch (expression.operator) {
-      case '=': return values.some(value => equals(actual, value));
-      case '!=': return values.every(value => !equals(actual, value));
-      case 'IN': return values.some(value => equals(actual, value));
-      case 'NOT IN': return values.every(value => !equals(actual, value));
-      case '>': return compare(actual, values[0]!) > 0;
-      case '>=': return compare(actual, values[0]!) >= 0;
-      case '<': return compare(actual, values[0]!) < 0;
-      case '<=': return compare(actual, values[0]!) <= 0;
-      case 'BETWEEN': return compare(actual, values[0]!) >= 0 && compare(actual, values[1]!) <= 0;
-      case 'STARTS_WITH': return String(actual).startsWith(String(values[0] ?? ''));
-      case 'NOT STARTS_WITH': return !String(actual).startsWith(String(values[0] ?? ''));
+      case '=':
+      case 'IN': return actualValues.some(actual => values.some(value => equals(actual, value)));
+      case '!=':
+      case 'NOT IN': return !actualValues.some(actual => values.some(value => equals(actual, value)));
+      case '>': return actualValues.some(actual => compare(actual, values[0]!) > 0);
+      case '>=': return actualValues.some(actual => compare(actual, values[0]!) >= 0);
+      case '<': return actualValues.some(actual => compare(actual, values[0]!) < 0);
+      case '<=': return actualValues.some(actual => compare(actual, values[0]!) <= 0);
+      case 'BETWEEN': return actualValues.some(actual => compare(actual, values[0]!) >= 0 && compare(actual, values[1]!) <= 0);
+      case 'STARTS_WITH': return actualValues.some(actual => String(actual).startsWith(String(values[0] ?? '')));
+      case 'NOT STARTS_WITH': return !actualValues.some(actual => String(actual).startsWith(String(values[0] ?? '')));
       default: return false;
     }
   }
@@ -782,6 +798,13 @@ export class StandaloneExecutionQueries {
       case 'TaskQueue': return typeof info.taskQueue === 'string' ? info.taskQueue : undefined;
       case 'ExecutionStatus': return this.activityExecutionStatusName(info.status);
       case 'StartTime': return timestampMilliseconds(info.scheduleTime as { seconds?: unknown; nanos?: number | null } | undefined);
+      case 'CloseTime':
+      case 'ExecutionTime': {
+        const value = attributeName === 'CloseTime' ? info.closeTime : info.executionTime;
+        return value == null ? undefined : timestampMilliseconds(value as { seconds?: unknown; nanos?: number | null });
+      }
+      case 'StateTransitionCount': return info.stateTransitionCount == null ? undefined : Number(info.stateTransitionCount);
+      case 'HistorySizeBytes': return info.stateSizeBytes == null ? undefined : Number(info.stateSizeBytes);
       default: return undefined;
     }
   }
