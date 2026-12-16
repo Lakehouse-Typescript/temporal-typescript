@@ -183,7 +183,7 @@ export interface WorkerDeploymentServiceDependencies {
  *
  * Invariants:
  * - Every deployment write is a compare-and-set on `conflictVersion` (`commitWorkerDeploymentInfoAsync`);
- *   a client-supplied conflict token that no longer matches is rejected with ABORTED, and a manager
+ *   a client-supplied conflict token that no longer matches is rejected with FAILED_PRECONDITION, and a manager
  *   identity, once set, must match the caller's identity for routing changes and deletes.
  * - Every change to a deployment's routing (current / ramping version, version or deployment delete,
  *   first poll of a version) invalidates the namespace's dispatch routing cache, and a routing change

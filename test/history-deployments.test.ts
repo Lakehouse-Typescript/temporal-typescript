@@ -171,7 +171,7 @@ test('setting the current version requires pollers, checks the conflict token an
     (error: RpcError) => error.code === status.FAILED_PRECONDITION && /has no pollers/.test(error.message));
   await assert.rejects(service.setWorkerDeploymentCurrentVersion({
     namespace: 'default', deploymentName: 'orders', buildId: 'v1', allowNoPollers: true, conflictToken: Buffer.from('7'),
-  }), rpcCode(status.ABORTED));
+  }), rpcCode(status.FAILED_PRECONDITION));
 
   const response = await service.setWorkerDeploymentCurrentVersion({
     namespace: 'default', deploymentName: 'orders', buildId: 'v1', allowNoPollers: true, identity: 'operator',

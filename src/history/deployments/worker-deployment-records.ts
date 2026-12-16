@@ -261,11 +261,11 @@ export function assertWorkerDeploymentConflict(
   record: WorkerDeploymentRecord,
   token: Uint8Array | null | undefined,
 ): void {
-  if (token === undefined || token === null) return;
+  if (!token?.byteLength) return;
   const tokenText = Buffer.from(token).toString('utf8');
   const expected = /^\d+$/.test(tokenText) ? Number(tokenText) : Number.NaN;
   if (!Number.isSafeInteger(expected) || expected !== record.conflictVersion) {
-    throw new RpcError(status.ABORTED, `Worker Deployment ${record.name} changed after the supplied conflict token was issued`);
+    throw new RpcError(status.FAILED_PRECONDITION, 'conflict token mismatch');
   }
 }
 
