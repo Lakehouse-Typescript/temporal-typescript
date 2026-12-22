@@ -30,6 +30,8 @@ for (const backend of ['sqlite', 'postgres', 'mysql'] as const) {
       }));
       ids.push(id);
     }
+    await store.getTaskQueuePartitionOwners(namespaceId, taskQueue, taskQueueType);
+    assert.ok((await store.getOwnedTaskQueuePartitions!(namespaceId, taskQueue, taskQueueType)).includes(0));
     const queries: MatchingTaskCandidatePageQuery[] = [];
     const listPage = store.listCandidatePage!.bind(store);
     store.listCandidatePage = query => { queries.push(query); return listPage(query); };
