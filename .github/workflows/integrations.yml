@@ -50,7 +50,7 @@ jobs:
       TEMPORAL_TEST_MYSQL_URL: mysql://root:temporal@127.0.0.1:3306/mysql
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -73,7 +73,7 @@ jobs:
       TEMPORAL_TEST_CASSANDRA_LOCAL_DATACENTER: datacenter1
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -110,7 +110,7 @@ jobs:
       TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -152,7 +152,7 @@ jobs:
       TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -181,7 +181,7 @@ jobs:
       TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
