@@ -929,7 +929,7 @@ export class WorkflowStarts {
     const startEvent = historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
       'workflowExecutionStartedEventAttributes', {
         workflowType: { name: workflowType },
-        taskQueue: { name: taskQueue },
+        taskQueue: { name: taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
         input: started?.input,
         workflowExecutionTimeout: executionTimeout,
         workflowRunTimeout,
@@ -1083,7 +1083,7 @@ export class WorkflowStarts {
     const { versioningRevisionNumber, ...versioningEventAttributes } = versioningInheritance;
     const startEvent = historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 'workflowExecutionStartedEventAttributes', {
       workflowType: { name: workflowType },
-      taskQueue: { name: taskQueue },
+      taskQueue: { name: taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
       input: started?.input,
       workflowExecutionTimeout: started?.workflowExecutionTimeout,
       workflowRunTimeout,
@@ -1251,7 +1251,8 @@ export class WorkflowStarts {
       }
     }
     const executionKey = { namespaceId: record.namespaceId, workflowId: record.workflowId, runId };
-    const initiator = Number(attrs.initiator ?? ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW);
+    const requestedInitiator = Number(attrs.initiator ?? ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED);
+    const initiator = requestedInitiator || ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW;
     const initialVersioningBehavior = Number(attrs.initialVersioningBehavior ??
       temporal.api.enums.v1.ContinueAsNewVersioningBehavior.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED);
     const input = attrs.input;
@@ -1283,7 +1284,7 @@ export class WorkflowStarts {
       workflowTaskTimeout,
       workflowTaskCompletedEventId: completedEventId,
       backoffStartInterval,
-      initiator,
+      initiator: requestedInitiator,
       failure: continuedFailure,
       lastCompletionResult,
       header,

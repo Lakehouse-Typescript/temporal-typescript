@@ -119,6 +119,28 @@ test('a start-child command records INITIATED; the transfer pass starts the chil
   });
 });
 
+test('child initiation records a normal queue and resolves the unspecified close policy', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const policies = [
+      undefined,
+      ParentClosePolicy.PARENT_CLOSE_POLICY_UNSPECIFIED,
+      ParentClosePolicy.PARENT_CLOSE_POLICY_ABANDON,
+      ParentClosePolicy.PARENT_CLOSE_POLICY_REQUEST_CANCEL,
+    ];
+    for (const [index, policy] of policies.entries()) {
+      const parent = `policy-parent-${index}`;
+      const { runId } = await driver.startAndComplete(parent, [command.startChild(`child-${index}`, {
+        taskQueue: { name: 'children', kind: 0 },
+        ...(policy === undefined ? {} : { parentClosePolicy: policy }),
+      })]);
+      const event = eventAt(await driver.history(parent, runId), 5, 'START_CHILD_WORKFLOW_EXECUTION_INITIATED');
+      const attrs = event.startChildWorkflowExecutionInitiatedEventAttributes;
+      assert.equal(attrs.taskQueue.kind, enums.TaskQueueKind.TASK_QUEUE_KIND_NORMAL);
+      assert.equal(attrs.parentClosePolicy, policy || ParentClosePolicy.PARENT_CLOSE_POLICY_TERMINATE);
+    }
+  });
+});
+
 test('the child run starts with its parent links, its own task queue, type, input and timeouts', async () => {
   await withDriver(NAMESPACE, async driver => {
     const { parentRunId, childRunId } = await startParentWithChild(driver, 'parent', 'child', {

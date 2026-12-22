@@ -502,6 +502,24 @@ test('CONTINUE_AS_NEW closes the run and starts a linked successor on the same t
   });
 });
 
+test('continue-as-new preserves the requested initiator and defaults the successor initiator', async () => {
+  await withDriver('continue', async driver => {
+    for (const [index, initiator] of [undefined, ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED].entries()) {
+      const workflowId = `default-initiator-${index}`;
+      const { runId, task } = await startAndPoll(driver, workflowId);
+      await driver.completeWorkflowTask(task, [command.continueAsNew(
+        initiator === undefined ? {} : { initiator },
+      )]);
+      const oldEvents = await driver.history(workflowId, runId);
+      const continued = oldEvents.at(-1)!.workflowExecutionContinuedAsNewEventAttributes;
+      const started = (await driver.history(workflowId))[0]!.workflowExecutionStartedEventAttributes;
+      assert.equal(continued.initiator, ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED);
+      assert.equal(started.initiator, ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW);
+      assert.equal(started.taskQueue.kind, enums.TaskQueueKind.TASK_QUEUE_KIND_NORMAL);
+    }
+  });
+});
+
 test('CONTINUE_AS_NEW with a task queue starts the successor on that queue', async () => {
   await withDriver('continue', async driver => {
     const { runId, task } = await startAndPoll(driver, 'move');
