@@ -1,4 +1,5 @@
 import type { temporal as Temporal } from '@temporalio/proto';
+import { MIMEType } from 'node:util';
 import { temporal } from '../../temporal-proto.js';
 import { nexusMaxResponseBytes, nexusRequestTimeoutMs } from '../../config/runtime-settings.js';
 import type { LeasedTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
@@ -157,13 +158,70 @@ export async function readNexusHttpResponseBody(response: Response): Promise<Uin
 }
 
 export function nexusHttpPayload(data: Uint8Array, contentType: string): Temporal.api.common.v1.IPayload {
-  const encoding = contentType.toLowerCase().includes('json') ? 'json/plain' : 'binary/plain';
+  const metadata: Record<string, Uint8Array> = {};
+  const encoded = (encoding: string, messageType?: string): Temporal.api.common.v1.IPayload => {
+    metadata.encoding = Buffer.from(encoding);
+    if (messageType) metadata.messageType = Buffer.from(messageType);
+    return { metadata, data };
+  };
+  if (!contentType && !data.length) return encoded('binary/null');
+  let mediaType: MIMEType | undefined;
+  try { if (contentType) mediaType = new MIMEType(contentType); }
+  catch { /* Preserve an unrecognized content type. */ }
+  if (mediaType) {
+    const params = mediaType.params;
+    const count = [...params].length;
+    const messageType = params.get('message-type') ?? undefined;
+    switch (mediaType.essence) {
+      case 'application/x-temporal-payload': return temporal.api.common.v1.Payload.decode(data);
+      case 'application/json':
+        if (!count) return encoded('json/plain');
+        if (count === 2 && params.get('format') === 'protobuf' && messageType) return encoded('json/protobuf', messageType);
+        break;
+      case 'application/x-protobuf':
+        if (count === 1 && messageType) return encoded('binary/protobuf', messageType);
+        break;
+      case 'application/octet-stream':
+        if (!count) return encoded('binary/plain');
+        break;
+    }
+  }
+  if (contentType) metadata.type = Buffer.from(contentType);
+  return encoded('unknown/nexus-content');
+}
+
+/** Serialize a Temporal payload for a Nexus HTTP request or response. */
+export function nexusPayloadHttpContent(payload: Temporal.api.common.v1.IPayload | null | undefined): {
+  body: Uint8Array;
+  contentType: string;
+} {
+  if (!payload) return { body: new Uint8Array(), contentType: '' };
+  const metadata = payload.metadata ?? {};
+  const value = (key: string): string => Buffer.from(metadata[key] ?? []).toString('utf8');
+  const encoding = value('encoding');
+  const body = payload.data ?? new Uint8Array();
+  const keys = Object.keys(metadata);
+  const legacyType = value('content-type');
+  if (legacyType && keys.every(key => key === 'encoding' || key === 'content-type')) {
+    return { body, contentType: legacyType };
+  }
+  if (encoding === 'unknown/nexus-content' && keys.every(key => key === 'encoding' || key === 'type')) {
+    return { body, contentType: value('type') };
+  }
+  if (keys.length === 1) {
+    if (encoding === 'json/plain') return { body, contentType: 'application/json' };
+    if (encoding === 'binary/plain') return { body, contentType: 'application/octet-stream' };
+    if (encoding === 'binary/null') return { body, contentType: '' };
+  }
+  const messageType = value('messageType');
+  if (keys.length === 2 && messageType) {
+    const quoted = JSON.stringify(messageType);
+    if (encoding === 'json/protobuf') return { body, contentType: `application/json; format=protobuf; message-type=${quoted}` };
+    if (encoding === 'binary/protobuf') return { body, contentType: `application/x-protobuf; message-type=${quoted}` };
+  }
   return {
-    metadata: {
-      encoding: Buffer.from(encoding),
-      ...(contentType ? { 'content-type': Buffer.from(contentType) } : {}),
-    },
-    data,
+    body: temporal.api.common.v1.Payload.encode(payload).finish(),
+    contentType: 'application/x-temporal-payload',
   };
 }
 
@@ -404,11 +462,7 @@ export function nexusHttpResponseFromDirectDispatch(
   const start = response?.startOperation;
   if (start?.syncSuccess) {
     const syncSuccess = start.syncSuccess;
-    const payload = syncSuccess.payload;
-    const metadata = payload?.metadata;
-    const rawContentType = metadata?.['content-type'];
-    const contentType = rawContentType instanceof Uint8Array
-      ? Buffer.from(rawContentType).toString('utf8') : String(rawContentType ?? '');
+    const { body, contentType } = nexusPayloadHttpContent(syncSuccess.payload);
     const linkHeader = nexusHttpLinkHeader(syncSuccess.links);
     return {
       statusCode: 200,
@@ -417,7 +471,7 @@ export function nexusHttpResponseFromDirectDispatch(
         ...(contentType ? { 'content-type': contentType } : {}),
         ...(linkHeader ? { 'nexus-link': linkHeader } : {}),
       },
-      body: payload?.data instanceof Uint8Array ? payload.data : new Uint8Array(),
+      body,
     };
   }
   if (start?.asyncSuccess) {
@@ -614,14 +668,11 @@ export function nexusHttpResponseFromHistory(
   const terminalEvent = decodeHistoryEvent(terminal.data);
   if (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED) {
     const payload = terminalEvent.nexusOperationCompletedEventAttributes?.result;
-    const metadata = payload?.metadata;
-    const rawContentType = metadata?.['content-type'];
-    const contentType = rawContentType instanceof Uint8Array ? Buffer.from(rawContentType).toString('utf8') : String(rawContentType ?? '');
-    const data = payload?.data instanceof Uint8Array ? payload.data : new Uint8Array();
+    const { body, contentType } = nexusPayloadHttpContent(payload);
     return {
       statusCode: 200,
       headers: { 'nexus-operation-state': 'succeeded', ...(contentType ? { 'content-type': contentType } : {}) },
-      body: data,
+      body,
     };
   }
   const unsuccessful = terminalEvent.nexusOperationFailedEventAttributes ?? terminalEvent.nexusOperationCanceledEventAttributes ??

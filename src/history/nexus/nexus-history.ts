@@ -135,7 +135,7 @@ export function nexusOperationFailure(
   cause: NexusFailure | undefined,
   started?: Pick<NexusOperationStartedAttributes, 'operationId' | 'operationToken'> | null,
 ): NexusFailure {
-  const message = String(cause?.message ?? 'Nexus operation failed');
+  const message = 'nexus operation completed unsuccessfully';
   const boundedCause = cause ? nexusFailureAtMostDepth(cause, NEXUS_FAILURE_MAX_DEPTH - 1) : undefined;
   return {
     message,

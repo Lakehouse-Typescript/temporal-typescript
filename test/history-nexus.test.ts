@@ -198,7 +198,9 @@ test('an inbound task-queue request rejects non-public callback hosts unless the
     matchingClient: {
       async dispatchNexusTask(_namespaceId, _taskQueue, request) {
         dispatched.push(request);
-        return { response: { startOperation: { syncSuccess: { payload: { data: Buffer.from('ok') } } } } };
+        return { response: { startOperation: { syncSuccess: {
+          payload: { metadata: { encoding: Buffer.from('binary/plain') }, data: Buffer.from('ok') },
+        } } } };
       },
       async respondNexusTaskDispatch() {},
       async respondWorkerCommand() {},

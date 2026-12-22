@@ -1,7 +1,60 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nexusExternalFailureFromJson, nexusHttpResponseFromDirectDispatch } from '../src/history/nexus/nexus-http.js';
+import {
+  nexusExternalFailureFromJson,
+  nexusHttpPayload,
+  nexusHttpResponseFromDirectDispatch,
+  nexusPayloadHttpContent,
+} from '../src/history/nexus/nexus-http.js';
+import { nexusOperationFailure } from '../src/history/nexus/nexus-history.js';
 import { temporal } from '../src/temporal-proto.js';
+
+test('Nexus HTTP payloads preserve Temporal encodings and metadata', () => {
+  const body = Buffer.from('hello');
+  const cases = [
+    ['application/json', 'json/plain', undefined],
+    ['application/octet-stream', 'binary/plain', undefined],
+    ['application/json; format=protobuf; message-type="example.Message"', 'json/protobuf', 'example.Message'],
+    ['application/x-protobuf; message-type="example.Message"', 'binary/protobuf', 'example.Message'],
+    ['text/plain', 'unknown/nexus-content', undefined],
+    ['application/json; charset=utf-8', 'unknown/nexus-content', undefined],
+    ['', 'unknown/nexus-content', undefined],
+  ] as const;
+  for (const [contentType, encoding, messageType] of cases) {
+    const payload = nexusHttpPayload(body, contentType);
+    assert.equal(Buffer.from(payload.metadata?.encoding ?? []).toString(), encoding);
+    assert.equal(payload.metadata?.messageType ? Buffer.from(payload.metadata.messageType).toString() : undefined, messageType);
+    const http = nexusPayloadHttpContent(payload);
+    const restored = nexusHttpPayload(http.body, http.contentType);
+    assert.deepEqual(Object.fromEntries(Object.entries(restored.metadata ?? {}).map(([key, value]) => [key, Buffer.from(value)])),
+      Object.fromEntries(Object.entries(payload.metadata ?? {}).map(([key, value]) => [key, Buffer.from(value)])));
+    assert.deepEqual(Buffer.from(restored.data ?? []), body);
+  }
+  const empty = nexusHttpPayload(new Uint8Array(), '');
+  assert.equal(Buffer.from(empty.metadata?.encoding ?? []).toString(), 'binary/null');
+  assert.throws(() => nexusHttpPayload(Uint8Array.of(255), 'application/x-temporal-payload'));
+  const custom = { metadata: { encoding: Buffer.from('json/plain'), custom: Buffer.from('value') }, data: body };
+  const wrapped = nexusPayloadHttpContent(custom);
+  assert.equal(wrapped.contentType, 'application/x-temporal-payload');
+  const restored = nexusHttpPayload(wrapped.body, wrapped.contentType);
+  assert.deepEqual(temporal.api.common.v1.Payload.encode(restored).finish(), temporal.api.common.v1.Payload.encode(custom).finish());
+  const withoutMetadata = nexusPayloadHttpContent({ data: body });
+  assert.equal(withoutMetadata.contentType, 'application/x-temporal-payload');
+  assert.deepEqual(Buffer.from(nexusHttpPayload(withoutMetadata.body, withoutMetadata.contentType).data ?? []), body);
+  const response = nexusHttpResponseFromDirectDispatch({ startOperation: { syncSuccess: {
+    payload: { metadata: { encoding: Buffer.from('json/plain') }, data: body },
+  } } });
+  assert.equal(response.headers['content-type'], 'application/json');
+  assert.deepEqual(Buffer.from(response.body), body);
+});
+
+test('Nexus operation failures retain the cause under the standard wrapper', () => {
+  const cause = { message: 'specific failure', applicationFailureInfo: { type: 'Example' } };
+  const failure = nexusOperationFailure({ endpoint: 'endpoint', service: 'service', operation: 'operation' }, 7, cause);
+  assert.equal(failure.message, 'nexus operation completed unsuccessfully');
+  assert.deepEqual(failure.cause, cause);
+  assert.equal(failure.nexusOperationExecutionFailureInfo?.scheduledEventId, 7);
+});
 
 test('direct Nexus operation failures retain their state and Temporal cause', () => {
   for (const [state, info] of [

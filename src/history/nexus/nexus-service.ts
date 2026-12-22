@@ -95,6 +95,7 @@ import {
   nexusHttpResponseFromHistory,
   nexusHttpRetryableOverride,
   nexusHttpStoredValue,
+  nexusPayloadHttpContent,
   nexusWorkerHeader,
   readNexusHttpResponseBody,
 } from './nexus-http.js';
@@ -497,19 +498,9 @@ export class NexusService {
       return;
     }
 
-    const input = scheduled.input;
-    const inputBytes = input?.data instanceof Uint8Array ? Buffer.from(input.data) : Buffer.alloc(0);
-    if (!cancel && input) {
-      const metadata = input.metadata;
-      const contentTypeValue = metadata?.['content-type'];
-      const encodingValue = metadata?.encoding;
-      const contentType = contentTypeValue instanceof Uint8Array ? Buffer.from(contentTypeValue).toString('utf8') : String(contentTypeValue ?? '');
-      const encoding = encodingValue instanceof Uint8Array ? Buffer.from(encodingValue).toString('utf8') : String(encodingValue ?? '');
-      if (contentType) headers.set('Content-Type', contentType);
-      else if (encoding === 'json/plain') headers.set('Content-Type', 'application/json');
-      else if (encoding === 'binary/plain') headers.set('Content-Type', 'application/octet-stream');
-      else if (inputBytes.length > 0) headers.set('Content-Type', 'application/octet-stream');
-    }
+    const input = cancel ? { body: new Uint8Array(), contentType: '' } : nexusPayloadHttpContent(scheduled.input);
+    const inputBytes = Buffer.from(input.body);
+    if (!cancel && input.contentType) headers.set('Content-Type', input.contentType);
 
     const circuitDestination = nexusCircuitDestination(scheduled) || endpointUrl.origin;
     const circuitAdmission = this.deps.nexusCircuitBreaker.acquire(record.namespaceId, circuitDestination, requestTimeoutMs + 1_000);
@@ -620,7 +611,21 @@ export class NexusService {
         await this.appendNexusTaskResult(task, currentRecord, history, event, true);
         return;
       }
-      const result = responseBody.length ? nexusHttpPayload(responseBody, response.headers.get('content-type') ?? '') : undefined;
+      let result: temporalProtoTypes.api.common.v1.IPayload | undefined;
+      try {
+        const contentType = response.headers.get('content-type') ?? '';
+        if (responseBody.length || contentType) result = nexusHttpPayload(responseBody, contentType);
+      } catch {
+        const failure = nexusExternalHandlerFailure(400, { message: 'Nexus endpoint returned an invalid Temporal payload' }, false);
+        const event = historyEvent(currentRecord.nextEventId, EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
+          'nexusOperationFailedEventAttributes', {
+            scheduledEventId: task.scheduledEventId,
+            failure: nexusOperationFailure(currentScheduled, task.scheduledEventId, failure),
+            requestId,
+          });
+        await this.appendNexusTaskResult(task, currentRecord, history, event, true);
+        return;
+      }
       const event = historyEvent(currentRecord.nextEventId, EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED,
         'nexusOperationCompletedEventAttributes', {
           scheduledEventId: task.scheduledEventId,
@@ -1042,7 +1047,9 @@ export class NexusService {
       return this.cancelNexusHttpOperation(endpointId, service, operation, requestUrl, requestHeaders, signal);
     }
 
-    const inputPayload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '');
+    let inputPayload: temporalProtoTypes.api.common.v1.IPayload;
+    try { inputPayload = nexusHttpPayload(body, requestHeaders['content-type'] ?? ''); }
+    catch { return nexusHttpError(400, 'BAD_REQUEST', 'Invalid Nexus payload'); }
     if (this.payloadExceedsBlobSizeLimit(workerNamespace.name, inputPayload)) {
       return nexusHttpError(400, 'BAD_REQUEST', 'input exceeds size limit');
     }
@@ -2338,8 +2345,10 @@ export class NexusService {
     if (!['succeeded', 'failed', 'canceled'].includes(state)) {
       throw new RpcError(status.INVALID_ARGUMENT, 'Nexus-Operation-State must be succeeded, failed, or canceled');
     }
-    if (state === 'succeeded' && body.length) {
-      const result = nexusHttpPayload(body, contentType || 'application/octet-stream');
+    let result: temporalProtoTypes.api.common.v1.IPayload | undefined;
+    if (state === 'succeeded' && (body.length || contentType)) {
+      try { result = nexusHttpPayload(body, contentType); }
+      catch { throw new RpcError(status.INVALID_ARGUMENT, 'Invalid Nexus payload'); }
       if (this.payloadExceedsBlobSizeLimit(namespace.name, result)) {
         throw new RpcError(status.INVALID_ARGUMENT, 'result exceeds size limit');
       }
@@ -2368,15 +2377,6 @@ export class NexusService {
     const effectiveStarted = started ?? { operationId: operationToken, operationToken };
     let terminalEvent: Uint8Array;
     if (state === 'succeeded') {
-      const mimeType = contentType || 'application/octet-stream';
-      const encoding = mimeType.toLowerCase().includes('json') ? 'json/plain' : 'binary/plain';
-      const result = body.length ? {
-        metadata: {
-          encoding: Buffer.from(encoding),
-          'content-type': Buffer.from(mimeType),
-        },
-        data: body,
-      } : undefined;
       terminalEvent = historyEvent(record.nextEventId + events.length,
         EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED, 'nexusOperationCompletedEventAttributes', {
           scheduledEventId: task.scheduledEventId,
