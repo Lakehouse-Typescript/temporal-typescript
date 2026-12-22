@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — 2026-12-22
+
+- Adds embedded server support and expands workflow updates, schedules, and matching behavior.
+- Improves FIFO fairness, task queue handling, and shard lease recovery across persistence backends.
+- Strengthens Nexus delivery, workflow lifecycle, and SDK interoperability.
+
 ## 0.2.0
 
 - Expanded workflow scheduling, callback handling, Nexus delivery, and workflow update processing.
