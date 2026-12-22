@@ -562,6 +562,9 @@ export class PostgresTaskLifecycleStore {
     if (!namespaceId || !owner || !Number.isFinite(leaseMs) || leaseMs <= 0 ||
       !await this.host.hasOwnedHistoryShards()) return undefined;
     const candidateNow = Date.now();
+    const order = kind === 'timer' || kind === 'timeout'
+      ? 'available_at, created_at, temporal_task_id, id'
+      : 'created_at, id';
     const candidates = await this.host.pool.query<{ id: string; namespace_id: string; history_shard_id: string | number }>(`SELECT id, namespace_id, history_shard_id
       FROM tasks WHERE poll_namespace_id = $1 AND (task_queue = $2 OR ($2 = '' AND task_kind = 'worker-command'))
         AND task_kind = $3
@@ -572,7 +575,7 @@ export class PostgresTaskLifecycleStore {
             AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
         AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = tasks.namespace_id
           AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = $5)
-      ORDER BY created_at, id LIMIT 250`,
+      ORDER BY ${order} LIMIT 250`,
     [namespaceId, taskQueue, kind, candidateNow, this.host.localClusterName, this.host.coordinator.hostId]);
     for (const candidate of candidates.rows) {
       let task: LeasedTask | undefined;

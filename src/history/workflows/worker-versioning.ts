@@ -609,11 +609,12 @@ export class WorkerVersioningDispatch {
     taskQueue: string,
     taskQueueType: number,
     transaction?: AsyncTaskStartTransactionContext,
+    candidateHistory?: readonly Uint8Array[],
   ): Promise<boolean> {
     const mode = Number(deploymentOptions?.workerVersioningMode ?? temporal.api.enums.v1.WorkerVersioningMode.WORKER_VERSIONING_MODE_UNVERSIONED);
     const workflowHistory = transaction
       ? await this.host.taskStartTransactionHistoryView(transaction, workflow)
-      : await this.host.asyncStore.listHistory(workflow);
+      : candidateHistory ?? await this.host.asyncStore.listHistory(workflow);
     const legacyTarget = await this.legacyBuildIdForTaskAsync(
       namespaceId, task, workflow, workflowHistory, taskQueue, taskQueueType, transaction,
     );

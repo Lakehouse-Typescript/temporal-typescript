@@ -1,5 +1,5 @@
 import type { WorkflowKey, WorkflowUpdateAdmissionRecord } from '../domain.js';
-import { EventType, decodeHistoryEvent, eventAttributes } from '../history/events.js';
+import { EventType, decodeHistoryEvent, type HistoryEventDecoder } from '../history/events.js';
 import { compareStringsOrdinal } from '../string-order.js';
 
 export type WorkflowUpdateAdmissionMutation =
@@ -49,9 +49,10 @@ function workflowTerminal(eventType: number): boolean {
     eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW;
 }
 
-function admissionRecord(key: WorkflowKey, eventData: Uint8Array): WorkflowUpdateAdmissionRecord | undefined {
-  const event = decodeHistoryEvent(eventData);
-  const attributes = eventAttributes(eventData, 'workflowExecutionUpdateAdmittedEventAttributes');
+type DecodedHistoryEvent = ReturnType<typeof decodeHistoryEvent>;
+
+function admissionRecord(key: WorkflowKey, event: DecodedHistoryEvent): WorkflowUpdateAdmissionRecord | undefined {
+  const attributes = event.workflowExecutionUpdateAdmittedEventAttributes;
   const request = attributes?.request as { meta?: { updateId?: unknown } } | undefined;
   const id = updateId(request?.meta?.updateId);
   const eventId = Number(event.eventId ?? 0);
@@ -67,35 +68,35 @@ function admissionRecord(key: WorkflowKey, eventData: Uint8Array): WorkflowUpdat
   return { ...key, updateId: id, admittedEventId: eventId, admittedAt };
 }
 
-function terminalUpdateId(eventData: Uint8Array): string {
-  const event = decodeHistoryEvent(eventData);
+function terminalUpdateId(event: DecodedHistoryEvent): string {
   if (event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED) {
-    return updateId(eventAttributes(eventData, 'workflowExecutionUpdateAcceptedEventAttributes')?.protocolInstanceId);
+    return updateId(event.workflowExecutionUpdateAcceptedEventAttributes?.protocolInstanceId);
   }
   if (event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED) {
-    return updateId(eventAttributes(eventData, 'workflowExecutionUpdateRejectedEventAttributes')?.protocolInstanceId);
+    return updateId(event.workflowExecutionUpdateRejectedEventAttributes?.protocolInstanceId);
   }
-  return updateId(eventAttributes(eventData, 'workflowExecutionUpdateCompletedEventAttributes')?.meta?.updateId);
+  return updateId(event.workflowExecutionUpdateCompletedEventAttributes?.meta?.updateId);
 }
 
 export function workflowUpdateAdmissionChanges(
   key: WorkflowKey,
   events: readonly Uint8Array[],
+  decodeEvent: HistoryEventDecoder = decodeHistoryEvent,
 ): WorkflowUpdateAdmissionChanges {
   let clearWorkflow = false;
   const updates = new Map<string, WorkflowUpdateAdmissionRecord | null>();
   for (const eventData of events) {
-    const event = decodeHistoryEvent(eventData);
+    const event = decodeEvent(eventData);
     if (workflowTerminal(event.eventType)) {
       clearWorkflow = true;
       updates.clear();
       continue;
     }
     if (event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED) {
-      const record = admissionRecord(key, eventData);
+      const record = admissionRecord(key, event);
       if (record) updates.set(record.updateId, record);
     } else if (updateTerminal(event.eventType)) {
-      const id = terminalUpdateId(eventData);
+      const id = terminalUpdateId(event);
       if (id) updates.set(id, null);
     }
   }
@@ -117,10 +118,10 @@ export function workflowUpdateAdmissionsFromHistory(
     if (workflowTerminal(event.eventType)) {
       admissions.clear();
     } else if (event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED) {
-      const record = admissionRecord(key, eventData);
+      const record = admissionRecord(key, event);
       if (record) admissions.set(record.updateId, record);
     } else if (updateTerminal(event.eventType)) {
-      const id = terminalUpdateId(eventData);
+      const id = terminalUpdateId(event);
       if (id) admissions.delete(id);
     }
   }

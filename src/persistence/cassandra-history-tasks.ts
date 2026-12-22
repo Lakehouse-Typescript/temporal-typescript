@@ -12,6 +12,10 @@ import {
   type CassandraHistoryTaskLookup,
 } from './cassandra-history-task-codec.js';
 import { CassandraRowType } from './cassandra-row-types.js';
+import {
+  CassandraHistoryTaskDueIndexRebuildError,
+} from '../error-definitions.js';
+
 
 export type CassandraHistoryTaskKind = 'transfer' | 'timer' | 'replication' | 'visibility' | 'history';
 
@@ -120,12 +124,7 @@ const taskPayloadLookupConcurrency = 8;
 
 export type CassandraHistoryTaskDueIndexSource = 'transfer' | 'outbound';
 
-export class CassandraHistoryTaskDueIndexRebuildError extends Error {
-  constructor() {
-    super('Cassandra History task due index was repaired and is rebuilding');
-    this.name = 'CassandraHistoryTaskDueIndexRebuildError';
-  }
-}
+export { CassandraHistoryTaskDueIndexRebuildError } from '../error-definitions.js';
 
 interface CassandraHistoryTaskDueIndexPayload {
   formatVersion: 1;

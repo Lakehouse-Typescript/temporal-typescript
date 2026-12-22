@@ -207,6 +207,8 @@ function internalWorkflowSource(metadata: Metadata | undefined, trusted: boolean
  * server, as the tests use it. The server builds these from ServerConfig (src/server/history-role.ts).
  */
 export interface TemporalWorkflowServiceOptions {
+  /** Base URL for Nexus completion callbacks. */
+  nexusCallbackUrl?: string | undefined;
   /** How long a long poll waits for a task, in milliseconds. Default 50_000. */
   pollTimeoutMs?: number | undefined;
   /** Default 'typescript'. */
@@ -569,6 +571,7 @@ export class TemporalWorkflowService {
         ),
     });
     this.nexus = new NexusService({
+      callbackUrl: options.nexusCallbackUrl,
       store: this.asyncStore,
       config: this.workflowTaskCompletionPaginationConfigProvider,
       matchingClient: this.matchingClient,
@@ -1717,8 +1720,9 @@ export class TemporalWorkflowService {
     taskQueue: string,
     taskQueueType: number,
     transaction?: AsyncTaskStartTransactionContext,
+    candidateHistory?: readonly Uint8Array[],
   ): Promise<boolean> {
-    return this.versioningDispatch.canWorkerLeaseTaskAsync(namespaceId, task, workflow, deploymentOptions, buildIdCapabilities, taskQueue, taskQueueType, transaction);
+    return this.versioningDispatch.canWorkerLeaseTaskAsync(namespaceId, task, workflow, deploymentOptions, buildIdCapabilities, taskQueue, taskQueueType, transaction, candidateHistory);
   }
 
   private workflowAssignedBuildIdAsync(

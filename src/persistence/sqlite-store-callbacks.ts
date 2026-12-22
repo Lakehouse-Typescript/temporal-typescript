@@ -8,7 +8,7 @@
  * callback state commits with the events that cause it.
  */
 import { randomUUID } from 'node:crypto';
-import { decodeHistoryEvent, eventAttributes, historyEventType } from '../history/events.js';
+import { decodeHistoryEvent, eventAttributes, historyEventType, type HistoryEventDecoder } from '../history/events.js';
 import { temporal } from '../temporal-proto.js';
 import type { CallbackDeliveryRecord, NewTask, WorkflowKey, TaskStatus } from '../domain.js';
 import type { TaskRow } from './sqlite-store-rows.js';
@@ -261,12 +261,14 @@ export class SQLiteCallbackDeliveryStore {
     key: WorkflowKey,
     eventData: Uint8Array,
     workflowType: string,
+    decodeEvent: HistoryEventDecoder = decodeHistoryEvent,
   ): void {
-    const event = decodeHistoryEvent(eventData);
-    const started = eventAttributes(eventData, 'workflowExecutionStartedEventAttributes');
-    const options = eventAttributes(eventData, 'workflowExecutionOptionsUpdatedEventAttributes');
-    const admitted = eventAttributes(eventData, 'workflowExecutionUpdateAdmittedEventAttributes');
-    const accepted = eventAttributes(eventData, 'workflowExecutionUpdateAcceptedEventAttributes');
+    const event = decodeEvent(eventData);
+    const started = event.workflowExecutionStartedEventAttributes;
+    const options = event.workflowExecutionOptionsUpdatedEventAttributes;
+    const admitted = event.workflowExecutionUpdateAdmittedEventAttributes;
+    const accepted = event.workflowExecutionUpdateAcceptedEventAttributes;
+    if (!started && !options && !admitted && !accepted) return;
     const updateRequest = (admitted?.request ?? accepted?.acceptedRequest) as Record<string, unknown> | undefined;
     const workflowTrigger: CallbackDeliveryRecord['trigger'] = workflowType === '__temporal_standalone_nexus_operation__'
       ? 'nexus-operation-completed'
@@ -275,15 +277,15 @@ export class SQLiteCallbackDeliveryStore {
     const eventId = Number(event.eventId ?? 0);
     const acceptedSequencingEventId = Number(accepted?.acceptedRequestSequencingEventId ?? 0);
     const registrationEventId = acceptedSequencingEventId > 0 ? acceptedSequencingEventId : eventId;
-    const insert = this.host.db.prepare(`INSERT OR IGNORE INTO callback_deliveries(
-      id, namespace_id, workflow_id, run_id, registration_event_id, callback_index, trigger_kind, update_id,
-      callback_json, state, attempt, registration_time, last_attempt_complete_time,
-      last_attempt_failure_json, next_attempt_schedule_time, blocked_reason, request_id,
-      trigger_event_id, lease_owner, lease_until, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'standby', 0, ?, NULL, NULL, NULL, '', ?, NULL, NULL, NULL, ?)`);
     let callbackIndex = 0;
     const register = (value: unknown, trigger: CallbackDeliveryRecord['trigger'], updateId?: string): void => {
-      if (!Array.isArray(value) || trigger === 'workflow-update-completed' && !updateId) return;
+      if (!Array.isArray(value) || value.length === 0 || trigger === 'workflow-update-completed' && !updateId) return;
+      const insert = this.host.db.prepare(`INSERT OR IGNORE INTO callback_deliveries(
+        id, namespace_id, workflow_id, run_id, registration_event_id, callback_index, trigger_kind, update_id,
+        callback_json, state, attempt, registration_time, last_attempt_complete_time,
+        last_attempt_failure_json, next_attempt_schedule_time, blocked_reason, request_id,
+        trigger_event_id, lease_owner, lease_until, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'standby', 0, ?, NULL, NULL, NULL, '', ?, NULL, NULL, NULL, ?)`);
       for (const callback of value as Array<Record<string, unknown>>) {
         insert.run(
           randomUUID(), key.namespaceId, key.workflowId, key.runId, registrationEventId, callbackIndex++, trigger, updateId ?? null,

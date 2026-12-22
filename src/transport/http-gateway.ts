@@ -391,16 +391,58 @@ function valueFromJson(value: unknown): Record<string, unknown> {
   throw new RpcError(status.INVALID_ARGUMENT, 'Value must be a JSON value');
 }
 
-function fromFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
+function temporalPayloadType(type: ProtoMessageReflection): 'payload' | 'payloads' | undefined {
+  const name = type.fullName.replace(/^\./, '');
+  if (name === 'temporal.api.common.v1.Payload') return 'payload';
+  if (name === 'temporal.api.common.v1.Payloads') return 'payloads';
+  return undefined;
+}
+
+function decodePayloadBase64(value: unknown): Buffer | undefined {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(value) || value.length % 4 === 1) return undefined;
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64').replace(/=+$/, '') !== value.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '')) {
+    return undefined;
+  }
+  return bytes;
+}
+
+function payloadFromJson(value: unknown): Record<string, unknown> {
+  if (value === null) return { metadata: { encoding: Buffer.from('binary/null') } };
+  if (isRecord(value) && isRecord(value.metadata) && typeof value.metadata.encoding === 'string') {
+    const keys = Object.keys(value);
+    const metadata = Object.entries(value.metadata).map(([key, item]) => [key, decodePayloadBase64(item)] as const);
+    const data = decodePayloadBase64(value.data);
+    const binaryNull = decodePayloadBase64(value.metadata.encoding)?.toString('utf8') === 'binary/null';
+    if (metadata.every(([, bytes]) => bytes !== undefined) &&
+      ((keys.length === 2 && keys.includes('data') && data !== undefined) ||
+       (keys.length === 1 && binaryNull))) {
+      return { metadata: Object.fromEntries(metadata), ...(data ? { data } : {}) };
+    }
+  }
+  if (isRecord(value) && Object.hasOwn(value, '_protoMessageType')) {
+    if (typeof value._protoMessageType !== 'string') {
+      throw new RpcError(status.INVALID_ARGUMENT, '_protoMessageType must be a string');
+    }
+    const { _protoMessageType: messageType, ...data } = value;
+    return {
+      metadata: { encoding: Buffer.from('json/protobuf'), messageType: Buffer.from(messageType) },
+      data: Buffer.from(JSON.stringify(data)),
+    };
+  }
+  return { metadata: { encoding: Buffer.from('json/plain') }, data: Buffer.from(JSON.stringify(value)) };
+}
+
+function fromFieldJson(field: ProtoFieldReflection, value: unknown, payloadShorthand = true): unknown {
   if (field.rule === 'repeated') {
     if (!Array.isArray(value)) throw new RpcError(status.INVALID_ARGUMENT, `${field.name} must be an array`);
-    return value.map(item => fromFieldJson(withoutCollection(field), item));
+    return value.map(item => fromFieldJson(withoutCollection(field), item, payloadShorthand));
   }
   if (field.keyType) {
     if (!isRecord(value)) throw new RpcError(status.INVALID_ARGUMENT, `${field.name} must be a JSON object`);
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [
       key,
-      fromFieldJson(withoutCollection(field), item),
+      fromFieldJson(withoutCollection(field), item, payloadShorthand),
     ]));
   }
   if (isEnum(field.resolvedType)) return enumNumber(field, value);
@@ -412,10 +454,15 @@ function fromFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
     return Buffer.from(value, 'base64');
   }
   if (field.resolvedType && 'fields' in field.resolvedType) {
+    const payloadType = temporalPayloadType(field.resolvedType);
+    if (payloadShorthand && payloadType === 'payload') return payloadFromJson(value);
+    if (payloadShorthand && payloadType === 'payloads' && (Array.isArray(value) || value === null)) {
+      return { payloads: (value ?? []).map(payloadFromJson) };
+    }
     const special = fromWellKnownJson(field.resolvedType, value);
     if (special !== undefined) return special;
     if (!isRecord(value)) throw new RpcError(status.INVALID_ARGUMENT, `${field.name} must be a JSON object`);
-    return fromProtoJson(field.resolvedType, value);
+    return fromProtoJson(field.resolvedType, value, payloadShorthand);
   }
   if (['int32', 'uint32', 'sint32', 'fixed32', 'sfixed32', 'float', 'double'].includes(field.type)) {
     if (field.type === 'float' || field.type === 'double') return floatingJsonValue(value, field.name);
@@ -434,12 +481,16 @@ function fromFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
   return value;
 }
 
-function fromProtoJson(type: ProtoMessageReflection, value: Record<string, unknown>): Record<string, unknown> {
+function fromProtoJson(
+  type: ProtoMessageReflection,
+  value: Record<string, unknown>,
+  payloadShorthand = true,
+): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     const field = findField(type, key);
     if (!field) throw new RpcError(status.INVALID_ARGUMENT, `Unknown field ${key} for ${type.fullName}`);
-    output[field.name] = fromFieldJson(field, item);
+    output[field.name] = fromFieldJson(field, item, payloadShorthand);
   }
   return output;
 }
@@ -529,7 +580,7 @@ function listValueToJson(value: Record<string, unknown>): unknown[] {
   return items.map(item => isRecord(item) ? valueToJson(item) : item);
 }
 
-function toWellKnownJson(type: ProtoMessageReflection, value: unknown): unknown {
+function toWellKnownJson(type: ProtoMessageReflection, value: unknown, payloadShorthand = true): unknown {
   if (isWellKnown(type, 'Timestamp')) return timestampToJson(value);
   if (isWellKnown(type, 'Duration')) return durationToJson(value);
   if (isWellKnown(type, 'Empty')) return {};
@@ -552,7 +603,7 @@ function toWellKnownJson(type: ProtoMessageReflection, value: unknown): unknown 
         const special = toWellKnownJson(embedded, decoded);
         return { '@type': typeUrl, value: special };
       }
-      return { '@type': typeUrl, ...(decoded ? toProtoJson(embedded, decoded as Record<string, unknown>) : {}) };
+      return { '@type': typeUrl, ...(decoded ? toProtoJson(embedded, decoded as Record<string, unknown>, payloadShorthand) : {}) };
     } catch {
       return { '@type': typeUrl, value: Buffer.from(bytes).toString('base64') };
     }
@@ -575,17 +626,40 @@ function toWellKnownJson(type: ProtoMessageReflection, value: unknown): unknown 
   return undefined;
 }
 
-function toFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
+function payloadToJson(value: unknown): { handled: boolean; value?: unknown } {
+  if (!isRecord(value) || !isRecord(value.metadata)) return { handled: false };
+  const bytes = (item: unknown): Buffer | undefined => item instanceof Uint8Array
+    ? Buffer.from(item) : decodePayloadBase64(item);
+  const encoding = bytes(value.metadata.encoding)?.toString('utf8');
+  const keys = Object.keys(value.metadata);
+  if (encoding === 'binary/null') return { handled: true, value: null };
+  if (encoding !== 'json/plain' && encoding !== 'json/protobuf') return { handled: false };
+  const messageType = bytes(value.metadata.messageType)?.toString('utf8');
+  if (encoding === 'json/plain' ? keys.length !== 1 : keys.length !== 2 || !messageType) return { handled: false };
+  const data = bytes(value.data);
+  if (!data) return { handled: false };
+  let decoded: unknown;
+  try { decoded = JSON.parse(data.toString('utf8')) as unknown; } catch {
+    throw new RpcError(status.INTERNAL, 'Response payload contains invalid JSON');
+  }
+  if (encoding === 'json/protobuf') {
+    if (!isRecord(decoded)) return { handled: false };
+    return { handled: true, value: { ...decoded, _protoMessageType: messageType } };
+  }
+  return { handled: true, value: decoded };
+}
+
+function toFieldJson(field: ProtoFieldReflection, value: unknown, payloadShorthand = true): unknown {
   if (value === undefined || value === null) return undefined;
   if (field.rule === 'repeated') {
     if (!Array.isArray(value)) return [];
-    return value.map(item => toFieldJson(withoutCollection(field), item));
+    return value.map(item => toFieldJson(withoutCollection(field), item, payloadShorthand));
   }
   if (field.keyType) {
     if (!isRecord(value)) return {};
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [
       key,
-      toFieldJson(withoutCollection(field), item),
+      toFieldJson(withoutCollection(field), item, payloadShorthand),
     ]));
   }
   if (isEnum(field.resolvedType)) {
@@ -597,8 +671,17 @@ function toFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
     return bytes.toString('base64');
   }
   if (field.resolvedType && 'fields' in field.resolvedType) {
-    const special = toWellKnownJson(field.resolvedType, value);
-    return special === undefined ? toProtoJson(field.resolvedType, value as Record<string, unknown>) : special;
+    const payloadType = temporalPayloadType(field.resolvedType);
+    if (payloadShorthand && payloadType === 'payload') {
+      const payload = payloadToJson(value);
+      if (payload.handled) return payload.value;
+    }
+    if (payloadShorthand && payloadType === 'payloads' && isRecord(value) && Array.isArray(value.payloads)) {
+      const payloads = value.payloads.map(payloadToJson);
+      if (payloads.every(payload => payload.handled)) return payloads.map(payload => payload.value);
+    }
+    const special = toWellKnownJson(field.resolvedType, value, payloadShorthand);
+    return special === undefined ? toProtoJson(field.resolvedType, value as Record<string, unknown>, payloadShorthand) : special;
   }
   if (['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'].includes(field.type)) {
     return integerResponseValue(field.type, value, field.name);
@@ -610,11 +693,11 @@ function toFieldJson(field: ProtoFieldReflection, value: unknown): unknown {
   return value;
 }
 
-function toProtoJson(type: ProtoMessageReflection, value: Record<string, unknown>): Record<string, unknown> {
+function toProtoJson(type: ProtoMessageReflection, value: Record<string, unknown>, payloadShorthand = true): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   for (const field of fieldsOf(type)) {
     const fieldValue = value[field.name] ?? value[field.protoName ?? ''];
-    const jsonValue = toFieldJson(field, fieldValue);
+    const jsonValue = toFieldJson(field, fieldValue, payloadShorthand);
     if (jsonValue !== undefined) output[field.jsonName ?? field.name] = jsonValue;
   }
   return output;
@@ -970,7 +1053,8 @@ export function grpcStatusName(code: number): string {
 
 function hasJsonContentType(request: IncomingMessage): boolean {
   const contentType = String(request.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
-  return contentType === 'application/json' || contentType.endsWith('+json');
+  return /^application\/json(?:\+(?:pretty|no-payload-shorthand))*$/.test(contentType) ||
+    contentType.endsWith('+json');
 }
 
 async function readJsonBody(
@@ -1124,12 +1208,16 @@ function queryMessageUsesScalarJson(type: ProtoMessageReflection): boolean {
 export class TemporalHttpGateway {
   private readonly routes: CompiledRoute[];
   private readonly requestConcurrencyLimiter: ConcurrencyLimiter;
+  private readonly bodyConcurrencyLimiter: ConcurrencyLimiter;
   private readonly requestBodyBudget: InboundBodyBudget;
 
   constructor(private readonly services: HttpGatewayService[], private readonly options: HttpGatewayOptions) {
     this.routes = buildRoutes(services);
     this.requestConcurrencyLimiter = options.concurrencyLimiter ??
       new ConcurrencyLimiter(options.maxConcurrentRequests ?? 32);
+    this.bodyConcurrencyLimiter = new ConcurrencyLimiter(
+      Math.min(4096, Math.max(128, (options.maxConcurrentRequests ?? 32) * 4)),
+    );
     this.requestBodyBudget = options.bodyBudget ?? new InboundBodyBudget(512 * 1024 * 1024);
     if (options.trustProxyTls === true && !options.trustedProxyCidrs?.length) {
       throw new Error('TEMPORAL_HTTP_API_TRUSTED_PROXIES is required when TEMPORAL_HTTP_API_TRUST_PROXY is enabled');
@@ -1194,8 +1282,7 @@ export class TemporalHttpGateway {
         .end(JSON.stringify({ code: 16, status: 'UNAUTHENTICATED', message: 'Remote HTTP API requests require HTTPS' }));
       return true;
     }
-    const releaseRequestSlot = this.requestConcurrencyLimiter.tryAcquire();
-    if (!releaseRequestSlot) {
+    const rejectCapacity = (): true => {
       drainOrCloseRejectedHttpRequest(request, response);
       response.writeHead(503, {
         'content-type': 'application/json; charset=utf-8',
@@ -1207,17 +1294,25 @@ export class TemporalHttpGateway {
         message: 'HTTP API request capacity is full',
       }));
       return true;
+    };
+    const hasBody = Number(request.headers['content-length'] ?? 0) > 0 ||
+      request.headers['transfer-encoding'] !== undefined;
+    const releaseBodySlot = hasBody ? this.bodyConcurrencyLimiter.tryAcquire() : undefined;
+    if (hasBody && !releaseBodySlot) {
+      return rejectCapacity();
     }
+    const slots: { releaseRequest?: () => void } = {};
     const bodyBudgetLease = this.requestBodyBudget.createLease();
     if (response.destroyed || response.writableEnded) {
-      releaseRequestSlot();
+      releaseBodySlot?.();
       bodyBudgetLease.release();
       return true;
     }
     const releaseOnResponseComplete = (): void => {
       response.off('finish', releaseOnResponseComplete);
       response.off('close', releaseOnResponseComplete);
-      releaseRequestSlot();
+      slots.releaseRequest?.();
+      releaseBodySlot?.();
       bodyBudgetLease.release();
     };
     response.once('finish', releaseOnResponseComplete);
@@ -1229,9 +1324,19 @@ export class TemporalHttpGateway {
     const readBody = (): Promise<unknown> => route.body
       ? readJsonBody(request, response, this.options.maxRequestBytes, bodyBudgetLease)
       : rejectUnexpectedBody(request, response, this.options.maxRequestBytes).then(() => ({}));
-    const body = await withHttpRequestDeadline(request, response, deadlineMonotonicMs, readBody);
+    let body: unknown;
+    try {
+      body = await withHttpRequestDeadline(request, response, deadlineMonotonicMs, readBody);
+    } finally {
+      releaseBodySlot?.();
+    }
+    if (response.destroyed || response.writableEnded) return true;
+    const releaseRequestSlot = this.requestConcurrencyLimiter.tryAcquire();
+    if (!releaseRequestSlot) return rejectCapacity();
+    slots.releaseRequest = releaseRequestSlot;
     if (route.body) setBodyPath(rawRequest, route.method.resolvedRequestType, route.body, body);
     for (const key of new Set(url.searchParams.keys())) {
+      if (key === 'pretty' || key === 'noPayloadShorthand') continue;
       const fieldPath = key.split('.').map(camelCase).join('.');
       const current: unknown = fieldPath.split('.').reduce<unknown>((cursor, segment) =>
         isRecord(cursor) ? cursor[segment] : undefined, rawRequest);
@@ -1282,7 +1387,8 @@ export class TemporalHttpGateway {
       assignPathValue(rawRequest, route.method.resolvedRequestType, route.captures[index]!, value);
     }
     assertHttpJsonNestingDepth(rawRequest);
-    const typedRequest = fromProtoJson(route.method.resolvedRequestType, rawRequest);
+    const payloadShorthand = !String(request.headers['content-type'] ?? '').toLowerCase().includes('no-payload-shorthand');
+    const typedRequest = fromProtoJson(route.method.resolvedRequestType, rawRequest, payloadShorthand);
     const metadata = requestMetadata(request);
     const remoteAddress = request.socket.remoteAddress;
     const remotePort = request.socket.remotePort;
@@ -1311,19 +1417,23 @@ export class TemporalHttpGateway {
       markCancelled,
     );
     if (response.destroyed || response.writableEnded) return true;
-    const json = toProtoJson(route.method.resolvedResponseType, handlerResult as Record<string, unknown>);
+    const accept = String(request.headers.accept ?? '').toLowerCase();
+    const responseShorthand = !url.searchParams.has('noPayloadShorthand') && !accept.includes('no-payload-shorthand');
+    const pretty = url.searchParams.has('pretty') || accept.includes('+pretty');
+    const json = toProtoJson(route.method.resolvedResponseType, handlerResult as Record<string, unknown>, responseShorthand);
     if (performance.now() >= deadlineMonotonicMs) {
       markCancelled();
       closeHttpRequestAfterResponse(request, response);
       throw new RpcError(status.DEADLINE_EXCEEDED, 'Request deadline exceeded');
     }
-    const serializedJson = JSON.stringify(json);
+    const serializedJson = JSON.stringify(json, null, pretty ? 2 : undefined);
     if (performance.now() >= deadlineMonotonicMs) {
       markCancelled();
       closeHttpRequestAfterResponse(request, response);
       throw new RpcError(status.DEADLINE_EXCEEDED, 'Request deadline exceeded');
     }
-    response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    const contentType = `application/json${pretty ? '+pretty' : ''}${responseShorthand ? '' : '+no-payload-shorthand'}`;
+    response.writeHead(200, { 'content-type': `${contentType}; charset=utf-8`, 'cache-control': 'no-store' })
       .end(serializedJson);
     return true;
   }

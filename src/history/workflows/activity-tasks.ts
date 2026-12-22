@@ -329,6 +329,8 @@ export class ActivityTasks {
     if (pause?.resetAttempts) await transaction.setActivityPause({ ...pause, resetAttempts: false, updatedAt: now });
     const storedExecution = await transaction.getActivityExecutionState(this.host.key(workflow), task.scheduledEventId);
     const previousExecution = pause?.resetAttempts ? undefined : storedExecution;
+    // Matching leases can be handed off repeatedly without starting an activity.
+    const activityAttempt = Math.max(1, previousExecution?.attempt ?? 1);
     const history = await this.host.taskStartTransactionHistoryView(transaction, workflow);
     const scheduled = history.find(data => historyEventId(data) === task.scheduledEventId);
     const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
@@ -349,7 +351,7 @@ export class ActivityTasks {
       triggerEventId: eventId,
       timeoutType: 'activity-start-to-close',
       availableAt: now + startToCloseMs,
-      attempt: Math.max(0, task.attempt - 1), triggerAttempt: Math.max(0, task.attempt - 1),
+      attempt: activityAttempt - 1, triggerAttempt: activityAttempt - 1,
     });
     const heartbeatMs = durationMilliseconds(options?.heartbeatTimeout);
     if (heartbeatMs > 0) timeoutTasks.push({
@@ -358,7 +360,7 @@ export class ActivityTasks {
       triggerEventId: eventId,
       timeoutType: 'activity-heartbeat',
       availableAt: now + heartbeatMs,
-      attempt: Math.max(0, task.attempt - 1), triggerAttempt: Math.max(0, task.attempt - 1),
+      attempt: activityAttempt - 1, triggerAttempt: activityAttempt - 1,
     });
     return {
       eventData: new Uint8Array(),
@@ -368,7 +370,7 @@ export class ActivityTasks {
       activityExecutionStateUpdate: {
         ...this.host.key(workflow),
         scheduledEventId: task.scheduledEventId,
-        attempt: task.attempt,
+        attempt: activityAttempt,
         state: 'started',
         startedAt: now,
         identity,
@@ -429,7 +431,7 @@ export class ActivityTasks {
       startedTime: executionState?.state === 'started' && executionState.startedAt !== undefined
         ? timestamp(executionState.startedAt)
         : startedEvent ? decodeHistoryEvent(startedEvent).eventTime : timestamp(),
-      attempt: leased.task.attempt,
+      attempt: Math.max(1, executionState?.attempt ?? 1),
       scheduleToCloseTimeout: options?.scheduleToCloseTimeout,
       startToCloseTimeout: options?.startToCloseTimeout,
       heartbeatTimeout: options?.heartbeatTimeout,
@@ -1330,7 +1332,7 @@ export class ActivityTasks {
     const resetAttemptCount = !standalone && Boolean(
       (await this.host.asyncStore.getActivityPause(this.host.key(record), task.scheduledEventId))?.resetAttempts,
     );
-    const attemptForRetry = resetAttemptCount ? 1 : task.attempt;
+    const attemptForRetry = resetAttemptCount ? 1 : Math.max(1, executionState?.attempt ?? task.attempt);
     const cancelRequested = activityHistoryIndex.hasCancelRequest(task.scheduledEventId);
     const scheduleTime = scheduledEvent
       ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime)
@@ -1663,14 +1665,14 @@ export class ActivityTasks {
         taskQueue: task.taskQueue,
         scheduledEventId: task.scheduledEventId,
         availableAt: nextAttemptScheduledAt,
-        attempt: pause.resetAttempts ? 0 : Math.max(0, task.attempt - 1),
+        attempt: pause.resetAttempts ? 0 : Math.max(0, (executionState?.attempt ?? task.attempt) - 1),
       };
       const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
       const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
       const activityExecutionStateUpdate: ActivityExecutionStateRecord = {
         ...this.host.key(record),
         scheduledEventId: task.scheduledEventId,
-        attempt: pause.resetAttempts ? 1 : Math.max(1, task.attempt),
+        attempt: pause.resetAttempts ? 1 : Math.max(1, executionState?.attempt ?? task.attempt),
         state: 'scheduled',
         ...(executionState?.startedByPrincipal
           ? { startedByPrincipal: executionState.startedByPrincipal } : {}),

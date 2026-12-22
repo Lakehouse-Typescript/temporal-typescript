@@ -129,7 +129,8 @@ export function createOutboxDrains(deps: OutboxDeliveryDependencies): OutboxDrai
   async function drainReplicationOutbox(): Promise<BackgroundBatchResult> {
     const result: BackgroundBatchResult = { processed: 0, failures: 0 };
     const historyStore = asyncStore;
-    if (!historyStore || !cassandraPrimaryStore && !await historyStore.isHistoryClusterLeader() ||
+    if (!historyStore || !cassandraPrimaryStore && !replicationAuthConfig) return result;
+    if (!cassandraPrimaryStore && !await historyStore.isHistoryClusterLeader() ||
       cassandraPrimaryStore && !await historyStore.hasOwnedHistoryShards()) return result;
     if (cassandraPrimaryStore) {
       try {

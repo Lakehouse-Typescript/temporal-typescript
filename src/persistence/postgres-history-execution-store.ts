@@ -502,6 +502,11 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     return this.coordinator.ownedShardIds();
   }
 
+  async listOwnedHistoryShardRanges() {
+    if (this.closed || !this.started) return [];
+    return this.coordinator.ownedShardRanges();
+  }
+
   async getHistoryShardOwnerAddress(shardId: number): Promise<string | undefined> {
     if (this.closed || !this.started) return undefined;
     return this.coordinator.getShardOwnerAddress(shardId);
@@ -549,6 +554,10 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
 
   getWorkflowUpdateAdmissionIndexVersion(shardId: number): Promise<number> {
     return this.updateAdmissions.getWorkflowUpdateAdmissionIndexVersion(shardId);
+  }
+
+  prepareWorkflowUpdateRecoveryPage(shardId: number, pageSize: number) {
+    return this.updateAdmissions.prepareWorkflowUpdateRecoveryPage(shardId, pageSize);
   }
 
   setWorkflowUpdateAdmissionIndexVersion(shardId: number, version: number): Promise<void> {
@@ -3171,13 +3180,11 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
       [key.namespaceId, key.workflowId, key.runId])
       : undefined;
     const previousEvent = previous?.rows[0]?.event_data;
-    const previousVersion = previousEvent ? historyEventVersion(previousEvent) : undefined;
+    const previousDecoded = previousEvent ? decodeHistoryEvent(previousEvent) : undefined;
+    const previousVersion = previousEvent ? historyEventVersion(previousEvent, previousDecoded) : undefined;
     const currentEventVersion = namespaceRow.is_global_namespace ? namespaceEventVersion : previousVersion ?? 0;
-    const previousTime = previousEvent
-      ? (() => {
-          const event = decodeHistoryEvent(previousEvent);
-          return Number(event.eventTime?.seconds ?? 0) * 1000 + Number(event.eventTime?.nanos ?? 0) / 1_000_000;
-        })()
+    const previousTime = previousDecoded
+      ? Number(previousDecoded.eventTime?.seconds ?? 0) * 1000 + Number(previousDecoded.eventTime?.nanos ?? 0) / 1_000_000
       : 0;
     let normalized = normalizeEventTimes(eventsToAppend, previousTime)
       .map(eventData => historyEventWithVersion(eventData, currentEventVersion));

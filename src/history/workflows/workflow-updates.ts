@@ -23,8 +23,11 @@ import type {
   WorkflowKey,
   WorkflowRecord,
   WorkflowUpdateAdmissionCursor,
+  WorkflowUpdateAdmissionPage,
   WorkflowUpdateAdmissionRecord,
 } from '../../domain.js';
+import { HistoryShardOwnershipLostError } from '../../domain.js';
+import type { HistoryShardRange } from '../../persistence/store.js';
 import { decodeHistoryEvent, eventAttributes, EventType, historyEvent } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import type { ProtoMessage } from '../../transport/proto-types.js';
@@ -530,38 +533,74 @@ export class WorkflowUpdates {
   }
 
   private async recoverOwnedWorkflowUpdateShards(): Promise<void> {
-    const ownedShards = await this.host.asyncStore.listOwnedHistoryShardIds();
+    const ranges = await this.host.asyncStore.listOwnedHistoryShardRanges?.();
+    const ownedShards = ranges?.map(range => range.shardId) ?? await this.host.asyncStore.listOwnedHistoryShardIds();
     const owned = new Set(ownedShards);
     for (const [shardId] of this.host.workflowUpdateRecoveredRanges) {
       if (owned.has(shardId)) continue;
       this.host.workflowUpdateRecoveredRanges.delete(shardId);
       this.clearWorkflowUpdateRecoveryState(shardId);
     }
+    // A verified range snapshot lets unchanged shards retain their completed recovery.
+    if (ranges) {
+      const pending = ranges.filter(range => this.host.workflowUpdateRecoveredRanges.get(range.shardId) !== range.rangeId);
+      const completed: HistoryShardRange[] = [];
+      try {
+        for (let offset = 0; offset < pending.length; offset += 4) {
+          const batch = pending.slice(offset, offset + 4);
+          const results = await Promise.all(batch.map(range => this.recoverWorkflowUpdateShard(range.shardId, range.rangeId)));
+          batch.forEach((range, index) => { if (results[index]) completed.push(range); });
+        }
+      } finally {
+        if (completed.length > 0) {
+          // The final snapshot verifies that each recovered range is still owned.
+          const latest = await this.host.asyncStore.listOwnedHistoryShardRanges!();
+          const current = new Map(latest.map(range => [range.shardId, range.rangeId]));
+          for (const range of completed) {
+            if (current.get(range.shardId) === range.rangeId) {
+              this.host.workflowUpdateRecoveredRanges.set(range.shardId, range.rangeId);
+            }
+          }
+        }
+      }
+      return;
+    }
     for (let offset = 0; offset < ownedShards.length; offset += 4) {
-      await Promise.all(ownedShards.slice(offset, offset + 4).map(shardId =>
-        this.recoverWorkflowUpdateShard(shardId)));
+      await Promise.all(ownedShards.slice(offset, offset + 4).map(shardId => this.recoverWorkflowUpdateShard(shardId)));
     }
   }
 
-  private async recoverWorkflowUpdateShard(shardId: number): Promise<void> {
-    const info = await this.host.asyncStore.getHistoryShardInfo(shardId);
-    if (!info || info.leaseUntil <= Date.now() || !await this.host.asyncStore.ownsHistoryShard(shardId)) return;
+  private async recoverWorkflowUpdateShard(shardId: number, verifiedRangeId?: number): Promise<boolean> {
+    let rangeId = verifiedRangeId;
+    if (rangeId === undefined) {
+      const info = await this.host.asyncStore.getHistoryShardInfo(shardId);
+      if (!info || info.leaseUntil <= Date.now() || !await this.host.asyncStore.ownsHistoryShard(shardId)) return false;
+      rangeId = info.rangeId;
+    }
     const recoveredRange = this.host.workflowUpdateRecoveredRanges.get(shardId);
-    if (recoveredRange === info.rangeId) return;
+    if (recoveredRange === rangeId) return false;
     if (recoveredRange !== undefined) this.clearWorkflowUpdateRecoveryState(shardId);
 
-    await this.rebuildWorkflowUpdateAdmissionIndex(shardId);
-    await this.recoverWorkflowUpdateAdmissions(shardId);
-
-    const latestInfo = await this.host.asyncStore.getHistoryShardInfo(shardId);
-    if (latestInfo?.rangeId === info.rangeId && latestInfo.leaseUntil > Date.now() &&
-      await this.host.asyncStore.ownsHistoryShard(shardId)) {
-      this.host.workflowUpdateRecoveredRanges.set(shardId, info.rangeId);
+    try {
+      const recovery = await this.host.asyncStore.prepareWorkflowUpdateRecoveryPage?.(shardId, 500);
+      await this.rebuildWorkflowUpdateAdmissionIndex(shardId, recovery?.indexVersion);
+      await this.recoverWorkflowUpdateAdmissions(shardId, recovery?.page);
+    } catch (error) {
+      if (verifiedRangeId !== undefined && error instanceof HistoryShardOwnershipLostError) return false;
+      throw error;
     }
+
+    if (verifiedRangeId !== undefined) return true;
+    const latestInfo = await this.host.asyncStore.getHistoryShardInfo(shardId);
+    if (latestInfo?.rangeId === rangeId && latestInfo.leaseUntil > Date.now() &&
+      await this.host.asyncStore.ownsHistoryShard(shardId)) {
+      this.host.workflowUpdateRecoveredRanges.set(shardId, rangeId);
+    }
+    return false;
   }
 
-  private async rebuildWorkflowUpdateAdmissionIndex(shardId: number): Promise<void> {
-    const indexVersion = await this.host.asyncStore.getWorkflowUpdateAdmissionIndexVersion(shardId);
+  private async rebuildWorkflowUpdateAdmissionIndex(shardId: number, knownVersion?: number): Promise<void> {
+    const indexVersion = knownVersion ?? await this.host.asyncStore.getWorkflowUpdateAdmissionIndexVersion(shardId);
     if (indexVersion >= 1) return;
     let pageToken: string | undefined;
     for (;;) {
@@ -594,10 +633,11 @@ export class WorkflowUpdates {
     await this.host.asyncStore.setWorkflowUpdateAdmissionIndexVersion(shardId, 1);
   }
 
-  private async recoverWorkflowUpdateAdmissions(shardId: number): Promise<void> {
+  private async recoverWorkflowUpdateAdmissions(shardId: number, initialPage?: WorkflowUpdateAdmissionPage): Promise<void> {
     let nextCursor: WorkflowUpdateAdmissionCursor | undefined;
+    let page = initialPage;
     for (;;) {
-      const page = await this.host.asyncStore.listWorkflowUpdateAdmissions(shardId, 500, nextCursor);
+      page ??= await this.host.asyncStore.listWorkflowUpdateAdmissions(shardId, 500, nextCursor);
       const grouped = new Map<string, { key: WorkflowKey; records: WorkflowUpdateAdmissionRecord[] }>();
       for (const admission of page.records) {
         const key: WorkflowKey = {
@@ -631,6 +671,7 @@ export class WorkflowUpdates {
       }
       nextCursor = page.nextCursor;
       if (!nextCursor) break;
+      page = undefined;
     }
   }
 

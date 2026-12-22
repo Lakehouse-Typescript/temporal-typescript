@@ -1,5 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { NonPublicDestinationError } from '../error-definitions.js';
+
 
 export interface ResolvedAddress {
   address: string;
@@ -21,16 +23,7 @@ export interface PublicDestinationOptions {
   lookup?: (hostname: string) => Promise<ResolvedAddress[]>;
 }
 
-export class NonPublicDestinationError extends Error {
-  /** True when the destination could not be checked (DNS failure) rather than being found non-public. */
-  readonly transient: boolean;
-
-  constructor(message: string, options: { transient?: boolean } = {}) {
-    super(message);
-    this.name = 'NonPublicDestinationError';
-    this.transient = options.transient ?? false;
-  }
-}
+export { NonPublicDestinationError } from '../error-definitions.js';
 
 function parseIPv4(address: string): number[] | undefined {
   if (isIP(address) !== 4) return undefined;

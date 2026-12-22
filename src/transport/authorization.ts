@@ -419,11 +419,13 @@ export function defaultAuthorize(claims: AuthorizationClaims, target: Authorizat
   if (isTestService) return claims.systemRole === 'admin';
 
   const authorizeNamespace = (required: AuthorizationAccess): boolean =>
-    isRoleAllowed(claims.systemRole, required) ||
     Boolean(target.namespace && isRoleAllowed(claims.namespaceRoles[target.namespace], required));
 
   if (isWorkflowService) {
+    if (methodName === 'getSystemInfo' && Object.keys(claims.namespaceRoles).length > 0) return true;
+    if (methodName === 'getSearchAttributes' && target.namespace) return authorizeNamespace('read');
     if (workflowClusterReadMethods.has(methodName)) return isRoleAllowed(claims.systemRole, 'read');
+    if (methodName === 'registerNamespace') return isRoleAllowed(claims.systemRole, 'admin');
     if (workflowNamespaceAdminMethods.has(methodName)) return authorizeNamespace('admin');
     if (workflowNamespaceWorkerMethods.has(methodName)) return authorizeNamespace('worker');
     if (workflowNamespaceWriteMethods.has(methodName)) return authorizeNamespace('write');

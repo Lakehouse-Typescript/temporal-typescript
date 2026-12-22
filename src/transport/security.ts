@@ -126,6 +126,12 @@ export function loadGrpcSecurityConfig(env: Environment = process.env): GrpcSecu
 
 const config = loadGrpcSecurityConfig();
 
+/** In-process internal calls are available when the internal transport has no TLS policy. */
+export function canUseInProcessInternalCalls(security: GrpcSecurityConfig = config): boolean {
+  return !security.internal.serverCertificate && !security.internal.outboundTlsEnabled &&
+    !security.internal.requireClientCertificate && security.internalAllowedClientNames.length === 0;
+}
+
 function serverCredentials(tls: GrpcTlsConfig): ServerCredentials {
   if (!tls.serverCertificate || !tls.serverPrivateKey) return ServerCredentials.createInsecure();
   return ServerCredentials.createSsl(tls.trustedRoots ?? null, [{

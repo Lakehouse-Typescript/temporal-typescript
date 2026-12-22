@@ -2,16 +2,32 @@
   "name": "temporal-typescript",
   "version": "0.2.0",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "description": "A Temporal-compatible workflow server with durable history and task delivery.",
   "license": "Apache-2.0",
-  "keywords": ["temporal", "workflow", "durable-execution", "server"],
+  "keywords": [
+    "temporal",
+    "workflow",
+    "durable-execution",
+    "server"
+  ],
   "bin": {
     "temporal-typescript": "bin/temporal-typescript.js"
   },
   "files": [
     "bin/",
     "dist/",
-    "src/",
     "docs/",
     "README.md",
     "CHANGELOG.md",
@@ -23,7 +39,8 @@
   "scripts": {
     "dev": "tsx src/server.ts",
     "build": "tsc -p tsconfig.json",
-    "lint": "eslint src test bench",
+    "lint": "eslint src test bench && npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "bench": "node --import tsx bench/workflow-throughput.ts",
     "bench:store": "node --import tsx bench/store-append-scaling.ts",
     "bench:signals": "node --import tsx bench/signal-scaling.ts",
@@ -32,9 +49,9 @@
     "check": "npm run lint && npm run typecheck && npm run typecheck:tests && npm test",
     "test": "tsx --test test/*.test.ts",
     "test:coverage": "node --import tsx --test --experimental-test-coverage --test-coverage-include='src/**/*.ts' --test-coverage-lines=66 test/*.test.ts",
-    "test:databases": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts 'test/{sql,mysql,postgres}-*.test.ts' 'test/*-contract*.test.ts' test/versioning-search-attribute-folds.test.ts test/history-read-cache.test.ts test/matching-task-outbox-deletes.test.ts test/outbox-pending-indexes.test.ts",
+    "test:databases": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts 'test/{sql,mysql,postgres}-*.test.ts' 'test/*-contract*.test.ts' test/versioning-search-attribute-folds.test.ts test/history-read-cache.test.ts test/matching-task-outbox-deletes.test.ts test/outbox-pending-indexes.test.ts test/workflow-update-recovery-live.test.ts",
     "test:integrations": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts test/external-visibility-live.test.ts",
-    "test:sdk": "node --import tsx --test test/sdk/*.test.mjs",
+    "test:sdk": "node --import tsx --test --test-force-exit --test-concurrency=1 test/sdk/*.test.mjs",
     "start": "node dist/server.js",
     "prepack": "npm run build"
   },
@@ -64,6 +81,7 @@
     "google-auth-library": "^11.4.0"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.10.1",

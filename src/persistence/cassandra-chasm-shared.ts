@@ -12,7 +12,7 @@ import { normalizeChasmVisibilityValues } from '../chasm/visibility.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { temporal } from '../temporal-proto.js';
 import { compareStringsOrdinal } from '../string-order.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 
 export function validateExecution(record: ChasmExecutionRecord, expectedTransitionCount: number, shardCount: number): void {
   if (!record.namespaceId || !record.businessId || !record.runId ||
@@ -111,7 +111,9 @@ function visibilityExpressionMatches(
     return visibilityExpressionMatches(record, typesByName, expression.left) ||
       visibilityExpressionMatches(record, typesByName, expression.right);
   }
-  if (expression.kind === 'not') return !visibilityExpressionMatches(record, typesByName, expression.expression);
+  if (expression.kind === 'not') {
+    return visibilityExpressionMatches(record, typesByName, negateVisibilityQueryExpression(expression.expression));
+  }
   if (expression.kind !== 'predicate') return false;
   const direct: Record<string, unknown> = {
     BusinessId: record.businessId,
@@ -133,7 +135,8 @@ function visibilityExpressionMatches(
   if (operator === 'IS NOT NULL') return rawScalars.length > 0;
   if (rawScalars.length === 0) {
     if (isDirect) return false;
-    return operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH';
+    return isVisibilityMembershipType(expression.attributeType) &&
+      (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH');
   }
   const indexedValueType = temporal.api.enums.v1.IndexedValueType;
   if (expression.attributeType === indexedValueType.INDEXED_VALUE_TYPE_TEXT) {

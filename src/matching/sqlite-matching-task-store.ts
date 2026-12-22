@@ -14,7 +14,11 @@ import {
 } from '../history/history-shards.js';
 import {
   allocateMatchingTaskPass,
+  MatchingFairnessProbeCache,
+  matchingFairCandidatesSync,
+  matchingFairnessCandidatePageSize,
   isValidMatchingTaskFairnessWeight,
+  matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
   matchingTaskFairnessWeight,
@@ -139,6 +143,7 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
   private readonly matchingHostName: string;
   private readonly matchingServiceAddress: string;
   private readonly taskQueueChanges = new MatchingTaskQueueChangeNotifier();
+  private readonly fairnessProbes = new MatchingFairnessProbeCache();
 
   constructor(
     filename: string,
@@ -471,6 +476,9 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       WHERE state = 'leased'`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS matching_tasks_ready_order
       ON matching_tasks(poll_namespace_id, task_queue, task_kind, priority_key, fairness_key, created_at, id)
+      WHERE state = 'queued'`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS matching_tasks_ready_fifo
+      ON matching_tasks(poll_namespace_id, task_queue, task_kind, priority_key, created_at, id)
       WHERE state = 'queued'`);
     const pollerColumns = this.db.prepare('PRAGMA table_info(matching_task_pollers)').all() as Array<{ name: string }>;
     if (!pollerColumns.some(column => column.name === 'identity')) {
@@ -1250,24 +1258,33 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
     }
     if (query.partitionIds?.length === 0) return { candidates: [] };
     const selectedPartitionIds = query.partitionIds === undefined ? undefined : [...new Set(query.partitionIds)];
+    if (query.orderByFifo && query.after?.afterFairnessKey) throw new Error('FIFO cursors cannot skip fairness keys');
     const partitionFilter = query.partitionId !== undefined ? 'AND partition_id = ?'
       : selectedPartitionIds ? `AND partition_id IN (${selectedPartitionIds.map(() => '?').join(', ')})` : '';
-    const afterFilter = query.after ? 'AND (priority_key, fairness_key, created_at, id) > (?, ?, ?, ?)' : '';
+    const order = query.orderByFifo ? 'priority_key, created_at, id' : 'priority_key, fairness_key, created_at, id';
+    const afterFilter = query.after
+      ? query.after.afterFairnessKey ? 'AND (priority_key, fairness_key) > (?, ?)'
+        : `AND (${order}) > (${query.orderByFifo ? '?, ?, ?' : '?, ?, ?, ?'})` : '';
+    const addCursor = (values: unknown[]) => {
+      if (!query.after) return;
+      values.push(query.after.priorityKey);
+      if (!query.orderByFifo) values.push(query.after.fairnessKey);
+      if (query.after.afterFairnessKey) return;
+      values.push(query.after.createdAt, query.after.taskId);
+    };
     let rows: MatchingTaskRow[];
     if (query.preferOrderedScan) {
       const branch = (stateFilter: string, stateValues: number[], alias: string) => {
         const values: unknown[] = [query.namespaceId, query.taskQueue, query.kind, ...stateValues];
         if (query.partitionId !== undefined) values.push(query.partitionId);
         else if (selectedPartitionIds) values.push(...selectedPartitionIds);
-        if (query.after) {
-          values.push(query.after.priorityKey, query.after.fairnessKey, query.after.createdAt, query.after.taskId);
-        }
+        addCursor(values);
         values.push(boundedLimit);
         return {
           sql: `SELECT * FROM (SELECT ${matchingCandidateTaskColumns} FROM matching_tasks
             WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ? ${stateFilter}
               ${partitionFilter} ${afterFilter}
-            ORDER BY priority_key, fairness_key, created_at, id LIMIT ?) AS ${alias}`,
+            ORDER BY ${order} LIMIT ?) AS ${alias}`,
           values,
         };
       };
@@ -1275,24 +1292,27 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       const expired = branch("AND state = 'leased' AND lease_until <= ? AND available_at <= ?",
         [now, now], 'expired_candidates');
       rows = this.db.prepare(`SELECT * FROM (${queued.sql} UNION ALL ${expired.sql}) AS matching_candidates
-        ORDER BY priority_key, fairness_key, created_at, id LIMIT ?`)
+        ORDER BY ${order} LIMIT ?`)
         .all(...queued.values, ...expired.values, boundedLimit) as MatchingTaskRow[];
     } else {
       const values: unknown[] = [query.namespaceId, query.taskQueue, query.kind, now, now, now];
       if (query.partitionId !== undefined) values.push(query.partitionId);
       else if (selectedPartitionIds) values.push(...selectedPartitionIds);
-      if (query.after) values.push(query.after.priorityKey, query.after.fairnessKey, query.after.createdAt, query.after.taskId);
+      addCursor(values);
       values.push(boundedLimit);
       rows = this.db.prepare(`SELECT ${matchingCandidateTaskColumns} FROM matching_tasks
         WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
           AND ((state = 'queued' AND available_at <= ?) OR
             (state = 'leased' AND lease_until <= ? AND available_at <= ?)) ${partitionFilter} ${afterFilter}
-        ORDER BY priority_key, fairness_key, created_at, id LIMIT ?`)
+        ORDER BY ${order} LIMIT ?`)
         .all(...values) as MatchingTaskRow[];
     }
     const last = rows.at(-1);
     return {
       candidates: rows.map(row => toLeasedTask(row, 'eligibility-check', 'matching', now + 60_000, row.attempt + 1)),
+      ...(query.includeCursors ? { cursors: rows.map(row => ({
+        priorityKey: row.priority_key, fairnessKey: row.fairness_key, createdAt: row.created_at, taskId: row.id,
+      })) } : {}),
       ...(last ? { nextCursor: {
         priorityKey: last.priority_key,
         fairnessKey: last.fairness_key,
@@ -1304,6 +1324,7 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
 
   leaseTask(options: MatchingTaskLeaseOptions): LeasedTask | undefined {
     if (options.candidateIds?.length === 0) return undefined;
+    const directFairness = options.queueConfig.fairnessEnabled === true && options.candidateIds === undefined;
     const now = Date.now();
     return this.db.transaction(() => {
       if (!this.ensureNamespaceActiveInsideTransaction(options.namespaceId)) return undefined;
@@ -1348,15 +1369,37 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       const partitionFilter = options.partitionId === undefined ? '' : 'AND partition_id = ?';
       const candidateIds = options.candidateIds === undefined ? undefined : [...new Set(options.candidateIds)];
       const candidateIdFilter = candidateIds ? `AND id IN (${candidateIds.map(() => '?').join(', ')})` : '';
+      const order = options.queueConfig.fairnessEnabled !== true && options.partitionId !== undefined
+        ? 'priority_key, created_at, id' : 'priority_key, fairness_key, created_at, id';
       const values: unknown[] = [options.namespaceId, options.taskQueue, options.kind, now, now, now];
       if (options.partitionId !== undefined) values.push(options.partitionId);
       if (candidateIds) values.push(...candidateIds);
+      const limit = directFairness ? matchingFairnessCandidatePageSize : 512;
       const rows = this.db.prepare(`SELECT * FROM matching_tasks
         WHERE poll_namespace_id = ? AND task_queue = ? AND task_kind = ?
           AND ((state = 'queued' AND available_at <= ?) OR
             (state = 'leased' AND lease_until <= ? AND available_at <= ?)) ${partitionFilter} ${candidateIdFilter}
-        ORDER BY priority_key, fairness_key, created_at, id LIMIT 512`)
+        ORDER BY ${order} LIMIT ${limit}`)
         .all(...values) as MatchingTaskRow[];
+      if (directFairness && rows.length === matchingFairnessCandidatePageSize) {
+        const query: MatchingTaskCandidatePageQuery = { namespaceId: options.namespaceId, taskQueue: options.taskQueue,
+          kind: options.kind, limit, ...(options.partitionId === undefined ? {} : { partitionId: options.partitionId }) };
+        const last = rows.at(-1)!;
+        const first: MatchingTaskCandidatePage<{ id: string }> = {
+          candidates: rows,
+          nextCursor: { priorityKey: last.priority_key, fairnessKey: last.fairness_key, createdAt: last.created_at, taskId: last.id },
+        };
+        const collected = matchingFairCandidatesSync(query, first, probe => this.listCandidatePage(probe), this.fairnessProbes.get(query));
+        this.fairnessProbes.set(query, collected.probes);
+        const extraIds = collected.page.candidates.slice(rows.length).map(candidate => candidate.id);
+        if (extraIds.length) {
+          const extraRows = this.db.prepare(`SELECT * FROM matching_tasks WHERE id IN (${extraIds.map(() => '?').join(', ')})
+            AND ((state = 'queued' AND available_at <= ?) OR
+              (state = 'leased' AND lease_until <= ? AND available_at <= ?))`)
+            .all(...extraIds, now, now, now) as MatchingTaskRow[];
+          rows.push(...extraRows);
+        }
+      }
       const eligible: Array<{ row: MatchingTaskRow; leaseMs: number }> = [];
       for (const row of rows) {
         const decision = options.eligibleTasks?.get(row.id);
@@ -1374,76 +1417,76 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       if (!eligible.length) return undefined;
 
       const fairnessEnabled = options.queueConfig.fairnessEnabled === true;
-      const weightOverrides = (options.queueConfig.fairnessWeightOverrides ?? {}) as Record<string, number>;
-      const fairnessRate = fairnessEnabled
-        ? options.queueConfig.fairnessKeysRateLimitDefault?.rateLimit?.requestsPerSecond
-        : undefined;
-      const fairnessPassDither = fairnessEnabled && options.queueConfig.fairnessPassDither === true;
-      const initialDitherOffsets = new Map<string, number>();
-      const byPriority = new Map<number, Array<{
-        row: MatchingTaskRow;
-        fairnessKey: string;
-        leaseMs: number;
-        weight: number;
-        virtualFinish: number;
-        hasFairnessState: boolean;
-        initialVirtualFinishOffset: number;
-      }>>();
-      const fairnessStateCache = eligible.length > 1 ? new Map<string, FairnessRow | undefined>() : undefined;
-      for (const item of eligible) {
-        const priority = item.row.priority_key;
-        const group = byPriority.get(priority) ?? [];
-        const fairnessKey = fairnessEnabled ? item.row.fairness_key : '';
-        const weight = fairnessEnabled
-          ? matchingTaskFairnessWeight(Number(weightOverrides[item.row.fairness_key] ?? item.row.fairness_weight))
-          : 1;
-        const stateKey = fairnessStateCache ? JSON.stringify([item.row.partition_id, priority, fairnessKey]) : '';
-        let state = fairnessStateCache?.get(stateKey);
-        if (!fairnessStateCache || !fairnessStateCache.has(stateKey)) {
-          state = this.db.prepare(`SELECT virtual_finish, updated_at FROM matching_task_fairness_state_v2
-            WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
-              AND priority_key = ? AND fairness_key = ?`)
-            .get(options.namespaceId, options.taskQueue, taskQueueType, item.row.partition_id, priority, fairnessKey) as
-            FairnessRow | undefined;
-          fairnessStateCache?.set(stateKey, state);
-        }
-        const hasFairnessState = Boolean(state && state.updated_at >= now - 60_000);
-        const ditherKey = JSON.stringify([fairnessKey, weight]);
-        let initialVirtualFinishOffset = 0;
-        if (fairnessPassDither && !hasFairnessState) {
-          initialVirtualFinishOffset = initialDitherOffsets.get(ditherKey) ??
-            matchingTaskFairnessPassDitherOffset(fairnessKey, weight);
-          initialDitherOffsets.set(ditherKey, initialVirtualFinishOffset);
-        }
-        group.push({ row: item.row, fairnessKey, leaseMs: Math.max(1_000, item.leaseMs), weight,
-          virtualFinish: hasFairnessState ? state!.virtual_finish : 0, hasFairnessState,
-          initialVirtualFinishOffset });
-        byPriority.set(priority, group);
-      }
-
-      const priorities = [...byPriority.keys()].sort((left, right) => left - right);
+      const singlePartitionFifo = !fairnessEnabled && options.partitionId !== undefined;
       let selected: { row: MatchingTaskRow; fairnessKey: string; leaseMs: number; weight: number; virtualFinish: number } | undefined;
       let selectedFairnessBucket: BucketState | undefined;
-      for (const priority of priorities) {
-        const groups = byPriority.get(priority)!;
-        const activeVirtualTime = matchingTaskFairnessVirtualTime(groups);
-        if (!fairnessEnabled && options.partitionId !== undefined) {
-          let earliest = groups[0]!;
-          for (let index = 1; index < groups.length; index += 1) {
-            const item = groups[index]!;
-            if (item.row.created_at < earliest.row.created_at ||
-              (item.row.created_at === earliest.row.created_at &&
-                compareStringsOrdinal(item.row.id, earliest.row.id) < 0)) earliest = item;
+      if (singlePartitionFifo) {
+        let earliest = eligible[0]!;
+        for (let index = 1; index < eligible.length; index += 1) {
+          const item = eligible[index]!;
+          if (item.row.priority_key < earliest.row.priority_key ||
+            (item.row.priority_key === earliest.row.priority_key &&
+              (item.row.created_at < earliest.row.created_at ||
+                (item.row.created_at === earliest.row.created_at && compareStringsOrdinal(item.row.id, earliest.row.id) < 0)))) {
+            earliest = item;
           }
-          selected = {
-            ...earliest,
-            virtualFinish: Math.max(activeVirtualTime, earliest.virtualFinish) +
-              earliest.initialVirtualFinishOffset + 1 / earliest.weight,
-          };
-        } else {
+        }
+        selected = { row: earliest.row, leaseMs: Math.max(1_000, earliest.leaseMs), fairnessKey: '', weight: 1, virtualFinish: 1 };
+      } else {
+        const weightOverrides = (options.queueConfig.fairnessWeightOverrides ?? {}) as Record<string, number>;
+        const fairnessRate = fairnessEnabled
+          ? options.queueConfig.fairnessKeysRateLimitDefault?.rateLimit?.requestsPerSecond
+          : undefined;
+        const fairnessPassDither = fairnessEnabled && options.queueConfig.fairnessPassDither === true;
+        const initialDitherOffsets = new Map<string, number>();
+        const byPriority = new Map<number, Array<{
+          row: MatchingTaskRow;
+          fairnessKey: string;
+          leaseMs: number;
+          weight: number;
+          virtualFinish: number;
+          hasFairnessState: boolean;
+          initialVirtualFinishOffset: number;
+        }>>();
+        const fairnessStateCache = eligible.length > 1
+          ? new Map<string, FairnessRow | undefined>() : undefined;
+        for (const item of eligible) {
+          const priority = item.row.priority_key;
+          const group = byPriority.get(priority) ?? [];
+          const fairnessKey = fairnessEnabled ? item.row.fairness_key : '';
+          const weight = fairnessEnabled
+            ? matchingTaskFairnessWeight(Number(weightOverrides[item.row.fairness_key] ?? item.row.fairness_weight))
+            : 1;
+          const stateKey = fairnessStateCache ? JSON.stringify([item.row.partition_id, priority, fairnessKey]) : '';
+          let state = fairnessStateCache?.get(stateKey);
+          if (!fairnessStateCache || !fairnessStateCache.has(stateKey)) {
+            state = this.db.prepare(`SELECT virtual_finish, updated_at FROM matching_task_fairness_state_v2
+              WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
+                AND priority_key = ? AND fairness_key = ?`)
+              .get(options.namespaceId, options.taskQueue, taskQueueType, item.row.partition_id, priority, fairnessKey) as
+              FairnessRow | undefined;
+            fairnessStateCache?.set(stateKey, state);
+          }
+          const hasFairnessState = Boolean(state && state.updated_at >= now - 60_000);
+          let initialVirtualFinishOffset = 0;
+          if (fairnessPassDither && !hasFairnessState) {
+            const ditherKey = JSON.stringify([fairnessKey, weight]);
+            initialVirtualFinishOffset = initialDitherOffsets.get(ditherKey) ??
+              matchingTaskFairnessPassDitherOffset(fairnessKey, weight);
+            initialDitherOffsets.set(ditherKey, initialVirtualFinishOffset);
+          }
+          group.push({ row: item.row, fairnessKey, leaseMs: Math.max(1_000, item.leaseMs), weight,
+            virtualFinish: hasFairnessState ? state!.virtual_finish : 0, hasFairnessState,
+            initialVirtualFinishOffset });
+          byPriority.set(priority, group);
+        }
+
+        const priorities = [...byPriority.keys()].sort((left, right) => left - right);
+        for (const priority of priorities) {
+          const groups = byPriority.get(priority)!;
+          const activeVirtualTime = matchingTaskFairnessVirtualTime(groups);
           const scored = groups.map(item => ({ ...item,
-            virtualFinish: Math.max(activeVirtualTime, item.virtualFinish) +
-              item.initialVirtualFinishOffset + 1 / item.weight }))
+            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item, fairnessEnabled) }))
             .sort((left, right) => left.virtualFinish - right.virtualFinish ||
               compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
               left.row.created_at - right.row.created_at || compareStringsOrdinal(left.row.id, right.row.id));
@@ -1462,21 +1505,33 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
             selected = item;
             break;
           }
+          if (selected) break;
         }
-        if (selected) break;
       }
       if (!selected) return undefined;
 
       if (queueRateState) this.consumeRateBucket(options.namespaceId, options.taskQueue, taskQueueType, 0, '', queueRateState, now);
       if (selectedFairnessBucket) this.consumeRateBucket(options.namespaceId, options.taskQueue, taskQueueType, 1,
         selected.fairnessKey, selectedFairnessBucket, now);
-      this.db.prepare(`INSERT INTO matching_task_fairness_state_v2(
-          namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key)
-        DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`)
-        .run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
-          selected.row.priority_key, selected.fairnessKey, selected.virtualFinish, now);
+      if (singlePartitionFifo) {
+        // FIFO selection does not depend on virtual time. Advance its durable state in the same write.
+        this.db.prepare(`INSERT INTO matching_task_fairness_state_v2(
+            namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+          ON CONFLICT(namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key)
+          DO UPDATE SET virtual_finish = CASE WHEN updated_at >= ? THEN MAX(0, virtual_finish) + 1 ELSE 1 END,
+            updated_at = excluded.updated_at`)
+          .run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
+            selected.row.priority_key, selected.fairnessKey, now, now - 60_000);
+      } else {
+        this.db.prepare(`INSERT INTO matching_task_fairness_state_v2(
+            namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key)
+          DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`)
+          .run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
+            selected.row.priority_key, selected.fairnessKey, selected.virtualFinish, now);
+      }
 
       const token = parseChasmActivityTaskId(selected.row.id)
         ? chasmActivityTaskToken(selected.row.id)

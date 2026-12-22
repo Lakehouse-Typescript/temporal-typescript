@@ -25,7 +25,7 @@ import {
 } from '../search-attributes.js';
 import { temporal } from '../temporal-proto.js';
 import { parseDateTimeString } from '../datetime.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { cassandraInt64, type CassandraConnection, type CassandraStatement } from './cassandra.js';
 import { commitCassandraHistoryShardBatch } from './cassandra-history-shards.js';
 import { leaseRefreshIntervalMs } from '../timers.js';
@@ -2248,6 +2248,8 @@ export class WorkflowVisibilityHistoryDocumentBuilder {
   }
 
   build(workflow: CassandraDecodedWorkflowRecord): WorkflowVisibilityDocument {
+    if (!this.indexedValues.has('RootWorkflowId')) this.replace('RootWorkflowId', workflow.workflowId);
+    if (!this.indexedValues.has('RootRunId')) this.replace('RootRunId', workflow.runId);
     const record = { ...workflow };
     delete record.currentHistoryBranchToken;
     delete record.historyVersionHistories;
@@ -2383,7 +2385,7 @@ function visibilityExpressionMatches(workflow: WorkflowVisibilityDocument, expre
   if (expression.kind === 'or') {
     return visibilityExpressionMatches(workflow, expression.left) || visibilityExpressionMatches(workflow, expression.right);
   }
-  if (expression.kind === 'not') return !visibilityExpressionMatches(workflow, expression.expression);
+  if (expression.kind === 'not') return visibilityExpressionMatches(workflow, negateVisibilityQueryExpression(expression.expression));
   if (expression.kind !== 'predicate') return false;
   const { values, attributeName, operator } = expression;
   const directValues = directSearchAttribute(workflow, attributeName);
@@ -2408,7 +2410,8 @@ function visibilityExpressionMatches(workflow: WorkflowVisibilityDocument, expre
   if (operator === 'IS NULL') return !hasValue;
   if (operator === 'IS NOT NULL') return hasValue;
   if (!foundValues?.length) {
-    return !isDirectAttribute && (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH');
+    return !isDirectAttribute && isVisibilityMembershipType(expression.attributeType) &&
+      (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH');
   }
   if (expression.attributeType === indexedValueType.INDEXED_VALUE_TYPE_TEXT) {
     const queryTokens = values.flatMap(value => tokenizeText(String(value)));

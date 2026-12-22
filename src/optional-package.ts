@@ -1,15 +1,5 @@
-/**
- * Loads a package that only some deployments need (cloud SDKs for archival and worker providers). These packages are
- * `optionalDependencies`, so an installation with `npm install --omit=optional` lacks them; using a feature that needs
- * one then fails that operation with an error naming the package, instead of failing server startup.
- */
-export class MissingOptionalPackageError extends Error {
-  constructor(readonly packageName: string, feature: string, options: { cause?: unknown } = {}) {
-    super(`${feature} needs the optional package ${packageName}, which is not installed; run npm install ${packageName}`,
-      options);
-    this.name = 'MissingOptionalPackageError';
-  }
-}
+import { MissingOptionalPackageError } from './error-definitions.js';
+export { MissingOptionalPackageError } from './error-definitions.js';
 
 /**
  * Runs `load` (an `import()` of `packageName`, written as a literal so it stays typed) and converts a missing-package

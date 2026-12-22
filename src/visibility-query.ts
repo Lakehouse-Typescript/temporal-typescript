@@ -6,6 +6,8 @@ import type {
   VisibilityQueryValue,
 } from './domain.js';
 import { parseDateTimeString, parseRfc3339DateString } from './datetime.js';
+import { VisibilityQueryError } from './error-definitions.js';
+
 
 const indexedValueType = temporal.api.enums.v1.IndexedValueType;
 const integerType = indexedValueType.INDEXED_VALUE_TYPE_INT;
@@ -23,11 +25,37 @@ type Token =
   | { kind: 'identifier' | 'word' | 'string' | 'number'; value: string }
   | { kind: 'punctuation' | 'operator'; value: string };
 
-export class VisibilityQueryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'VisibilityQueryError';
+export { VisibilityQueryError } from './error-definitions.js';
+
+/** Text and KeywordList comparisons use membership semantics, including for missing attributes. */
+export function isVisibilityMembershipType(attributeType: number): boolean {
+  return attributeType === textType || attributeType === keywordListType;
+}
+
+/** Push NOT down to predicates so missing scalar attributes retain SQL's unknown value. */
+export function negateVisibilityQueryExpression(expression: VisibilityQueryExpression): VisibilityQueryExpression {
+  if (expression.kind === 'not') return expression.expression;
+  if (expression.kind === 'and' || expression.kind === 'or') {
+    return {
+      kind: expression.kind === 'and' ? 'or' : 'and',
+      left: negateVisibilityQueryExpression(expression.left),
+      right: negateVisibilityQueryExpression(expression.right),
+    };
   }
+  if (expression.kind !== 'predicate') throw new Error('Visibility query expression is invalid');
+  if (expression.operator === 'BETWEEN') {
+    return {
+      kind: 'or',
+      left: { ...expression, operator: '<', values: [expression.values[0]!] },
+      right: { ...expression, operator: '>', values: [expression.values[1]!] },
+    };
+  }
+  const opposite: Record<Exclude<typeof expression.operator, 'BETWEEN'>, typeof expression.operator> = {
+    '=': '!=', '!=': '=', '>': '<=', '>=': '<', '<': '>=', '<=': '>',
+    'IN': 'NOT IN', 'NOT IN': 'IN', 'STARTS_WITH': 'NOT STARTS_WITH',
+    'NOT STARTS_WITH': 'STARTS_WITH', 'IS NULL': 'IS NOT NULL', 'IS NOT NULL': 'IS NULL',
+  };
+  return { ...expression, operator: opposite[expression.operator] };
 }
 
 export function validateVisibilityQueryLength(query: string): void {
@@ -173,7 +201,7 @@ export function parseVisibilityQueryExpression(
     }
 
     if (acceptWord('BETWEEN')) {
-      if (negated && !options.allowNotBetween) {
+      if (negated && options.allowNotBetween === false) {
         throw new VisibilityQueryError('NOT BETWEEN is not supported in a visibility condition');
       }
       validateOperator(attributeType, 'BETWEEN', attributeName);

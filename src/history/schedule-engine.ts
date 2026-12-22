@@ -1322,6 +1322,35 @@ function nextIntervalTime(interval: ScheduleInterval, after: number): bigint {
   return steps * interval.intervalSeconds + interval.phaseSeconds;
 }
 
+/**
+ * Skip a prefix of expired occurrences for a single, uninterrupted interval.
+ * The jitter bound makes every skipped occurrence older than the cutoff even
+ * when its actual action time is delayed. Other specs use the normal iterator.
+ */
+export function skipExpiredIntervalPrefix(
+  spec: ScheduleSpecMessage,
+  first: number,
+  cutoff: number,
+): { count: number; next: number | undefined } | undefined {
+  if (spec.interval?.length !== 1 || spec.structuredCalendar?.length ||
+      spec.excludeStructuredCalendar?.length) return undefined;
+  const interval = Number(scheduleInterval(spec.interval[0]!).intervalSeconds) * 1000;
+  if (!Number.isSafeInteger(interval) || interval <= 0 ||
+      nextScheduleTime(spec, first - 1) !== first) return undefined;
+  const jitter = Math.trunc(Number(spec.jitter?.seconds ?? 0) * 1000 +
+    Number(spec.jitter?.nanos ?? 0) / 1_000_000);
+  if (!Number.isFinite(jitter)) return undefined;
+  const maxJitter = Math.min(Math.max(0, jitter), interval, 0xffff_ffff);
+  const lastExpired = Math.min(
+    cutoff - 1 - maxJitter,
+    spec.endTime ? timestampMilliseconds(spec.endTime) : Infinity,
+  );
+  const count = Math.max(0, Math.floor((lastExpired - first) / interval) + 1);
+  if (!Number.isSafeInteger(count) || count === 0) return undefined;
+  const last = first + (count - 1) * interval;
+  return { count, next: nextScheduleTime(spec, last) };
+}
+
 export function nextScheduleTime(
   spec: ScheduleSpecMessage | null | undefined,
   after: number,

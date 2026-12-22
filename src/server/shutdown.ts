@@ -1,7 +1,7 @@
 /**
  * Graceful shutdown: answer in-flight long polls, let background runs finish, stop background work, close
  * listeners (client-facing first), then close clients and stores. When TEMPORAL_SHUTDOWN_TIMEOUT expires, the
- * remaining work is forced to stop and clients and stores get up to five additional seconds to close before exit 1.
+ * remaining work is forced to stop and clients and stores get up to five additional seconds to close.
  */
 import type { Server as HttpServer } from 'node:http';
 import type { Server } from '@grpc/grpc-js';
@@ -88,16 +88,14 @@ function closeHttpServer(enabled: boolean, target: HttpServer): Promise<void> {
 }
 
 /**
- * Returns the shutdown function. Call it after every object it closes is built; the first call wins and exits the
- * process with `requestedExitCode`, or 1 if any shutdown step failed.
+ * Returns an idempotent shutdown function. Failures are reported to the caller after resources are released.
  */
-export function createShutdown(deps: ShutdownDependencies): (requestedExitCode?: number) => void {
+export function createShutdown(deps: ShutdownDependencies): () => Promise<void> {
   const { config, lifecycle, grpc, httpServers, backgroundWork, clients, stores } = deps;
   const { roles, shutdownTimeoutMs } = config;
   const { servers, longPollDrainer, matchingLongPollDrainer } = grpc;
 
   let shutdownStepFailed = false;
-  let forcedShutdownStarted = false;
   /** Runs one shutdown step, logging (not propagating) failures so later steps still release their resources. */
   async function shutdownStep(name: string, step: () => unknown): Promise<void> {
     try {
@@ -140,17 +138,16 @@ export function createShutdown(deps: ShutdownDependencies): (requestedExitCode?:
     return clientsAndStoresClosed;
   }
 
-  return (requestedExitCode = 0): void => {
-    if (lifecycle.shuttingDown) return;
+  let closing: Promise<void> | undefined;
+  return (): Promise<void> => {
+    if (closing) return closing;
     lifecycle.shuttingDown = true;
     const startedAt = performance.now();
     const remainingMs = (): number => shutdownTimeoutMs - (performance.now() - startedAt);
     for (const processor of lifecycle.processors) clearInterval(processor);
     for (const healthService of grpc.healthServices) healthService.shutdown();
 
-    const forceShutdownTimer = setTimeout(() => {
-      forcedShutdownStarted = true;
-      console.error(`Graceful shutdown exceeded ${shutdownTimeoutMs} ms; forcing remaining work to stop`);
+    function forceListeners(): void {
       longPollDrainer.drain();
       matchingLongPollDrainer.drain();
       if (roles.runsFrontend) servers.frontend.forceShutdown();
@@ -162,12 +159,10 @@ export function createShutdown(deps: ShutdownDependencies): (requestedExitCode?:
         httpServer.closeAllConnections();
         if (httpServer.listening) httpServer.close();
       }
-      // Stores still get a bounded chance to flush before the process exits.
-      void withTimeout(closeClientsAndStores(), 5_000).finally(() => process.exit(1));
-    }, shutdownTimeoutMs);
+    }
 
-    void (async () => {
-      // 1. Stop admitting long polls, answer them, and let their cancellation cleanup finish before closing stores.
+    async function gracefulShutdown(): Promise<void> {
+      // Answer long polls before closing their backing stores.
       const answeredPolls = longPollDrainer.drain() + matchingLongPollDrainer.drain();
       if (answeredPolls > 0) console.log(`Shutdown answered ${answeredPolls} in-flight long polls`);
       const pollCleanup = Promise.all([
@@ -175,22 +170,23 @@ export function createShutdown(deps: ShutdownDependencies): (requestedExitCode?:
         matchingLongPollDrainer.waitForHandlers(),
       ]);
       if (!await withTimeout(pollCleanup, Math.max(0, remainingMs() - 5_000))) {
+        shutdownStepFailed = true;
         console.error('In-flight long-poll cleanup did not finish before the shutdown deadline');
+      } else {
+        await pollCleanup;
       }
-      // 2. Finish background runs while Matching and History are still reachable, then stop background work.
       if (!await withTimeout(waitForBackgroundRuns(lifecycle), Math.max(0, remainingMs() - 5_000))) {
+        shutdownStepFailed = true;
         console.error('Background processors did not finish before the shutdown deadline');
       }
       await stopBackgroundWork();
-      // 3. Drain ingress while downstream services remain available for accepted requests.
       await Promise.all([
         closeGrpcServer(roles.runsFrontend, servers.frontend),
         closeGrpcServer(roles.runsInternalHistoryApi, servers.historyApi),
         closeHttpServer(roles.runsHttpIngress, httpServers.callback),
       ]);
-      // Admin RPCs can call Matching, so finish them before Matching drains.
+      // Admin calls can use Matching, which in turn uses History.
       await closeGrpcServer(roles.runsAdminService, servers.admin);
-      // Matching RPCs call History while preparing polls, evaluating candidates, and starting tasks.
       await closeGrpcServer(roles.runsMatching, servers.matching);
       await closeGrpcServer(roles.runsHistoryService, servers.history);
       await Promise.all([
@@ -198,15 +194,26 @@ export function createShutdown(deps: ShutdownDependencies): (requestedExitCode?:
         closeHttpServer(true, httpServers.metrics),
       ]);
       await waitForBackgroundRuns(lifecycle);
-      // 4. Close clients, then stores.
       await closeClientsAndStores();
-      clearTimeout(forceShutdownTimer);
-      process.exit(requestedExitCode !== 0 || shutdownStepFailed || forcedShutdownStarted || remainingMs() <= 0 ? 1 : 0);
-    })().catch(async error => {
-      console.error('Shutdown error', error);
-      await withTimeout(closeClientsAndStores(), Math.max(1_000, remainingMs()));
-      clearTimeout(forceShutdownTimer);
-      process.exit(1);
-    });
+      if (shutdownStepFailed) throw new Error('A shutdown step failed');
+    }
+
+    closing = (async () => {
+      const graceful = gracefulShutdown();
+      if (!await withTimeout(graceful, remainingMs())) {
+        console.error(`Graceful shutdown exceeded ${shutdownTimeoutMs} ms; forcing remaining work to stop`);
+        forceListeners();
+        await withTimeout(closeClientsAndStores(), 5_000);
+        throw new Error(`Graceful shutdown exceeded ${shutdownTimeoutMs} ms`);
+      }
+      try {
+        await graceful;
+      } catch (error) {
+        forceListeners();
+        await withTimeout(closeClientsAndStores(), 5_000);
+        throw error;
+      }
+    })();
+    return closing;
   };
 }

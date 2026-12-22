@@ -1,6 +1,5 @@
 /**
- * Startup failure reporting. src/server.ts imports this module first, so the handler below is in place before any
- * other module runs its top-level code (several read and validate environment variables as they load).
+ * Startup failure reporting for the CLI. The CLI installs the handler before loading the server modules.
  *
  * Until startup finishes, a configuration error stops the process with its message on one line instead of an
  * uncaught exception's stack trace. A configuration error is an EnvironmentConfigError, or any error whose message
@@ -27,9 +26,8 @@ function reportStartupFailure(error: unknown): void {
   process.exit(1);
 }
 
-process.on('uncaughtException', reportStartupFailure);
-
-/** Called once every listener is up: from then on, an uncaught error is reported by Node's default handler. */
-export function startupFinished(): void {
-  process.off('uncaughtException', reportStartupFailure);
+/** Installs the CLI's startup-only handler and returns a function that removes it. */
+export function installStartupFailureHandler(): () => void {
+  process.on('uncaughtException', reportStartupFailure);
+  return () => { process.off('uncaughtException', reportStartupFailure); };
 }

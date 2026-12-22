@@ -32,7 +32,7 @@ import type {
   WorkflowVisibilityProjectionOutboxItem,
 } from './store.js';
 import { systemSearchAttributes } from '../search-attributes.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { temporalNamespaceDivisionSql } from '../chasm/archetypes.js';
 import {
   workflowCursorAfterSql,
@@ -140,7 +140,7 @@ export class SQLiteWorkflowVisibilityStore {
         const root = started?.rootWorkflowExecution as Record<string, unknown> | undefined;
         for (const [name, value] of [
           ['ParentWorkflowId', parent?.workflowId], ['ParentRunId', parent?.runId],
-          ['RootWorkflowId', root?.workflowId], ['RootRunId', root?.runId],
+          ['RootWorkflowId', root?.workflowId ?? key.workflowId], ['RootRunId', root?.runId ?? key.runId],
         ] as Array<[string, unknown]>) {
           if (typeof value !== 'string' || !value) continue;
           this.replaceWorkflowSearchAttributeInsideTransaction(
@@ -787,8 +787,7 @@ export class SQLiteWorkflowVisibilityStore {
       return { sql: `(${left.sql} ${expression.kind.toUpperCase()} ${right.sql})`, values: [...left.values, ...right.values] };
     }
     if (expression.kind === 'not') {
-      const nested = this.compileVisibilityQuerySql(expression.expression, indexTable, outerAlias);
-      return { sql: `NOT COALESCE((${nested.sql}), FALSE)`, values: nested.values };
+      return this.compileVisibilityQuerySql(negateVisibilityQueryExpression(expression.expression), indexTable, outerAlias);
     }
     if (expression.kind !== 'predicate') throw new Error('Visibility query expression is invalid');
 
@@ -864,7 +863,7 @@ export class SQLiteWorkflowVisibilityStore {
       const matching = exists(condition);
       const matchingValues = [...baseValues, String(queryValues[0]), String(queryValues[0])];
       if (operator === 'STARTS_WITH') return { sql: matching, values: matchingValues };
-      return notMatching(matching, matchingValues);
+      return { sql: exists(`NOT (${condition})`), values: matchingValues };
     }
     if (operator === 'BETWEEN') condition = `${valueColumn} BETWEEN ? AND ?`;
     else if (operator === 'IN' || operator === 'NOT IN') {
@@ -873,14 +872,15 @@ export class SQLiteWorkflowVisibilityStore {
         : { sql: 'FALSE', values: [] };
       condition = `${valueColumn} IN (${queryValues.map(() => '?').join(', ')})`;
     } else {
-      // Negated custom-attribute comparisons complement the positive EXISTS predicate, including when the attribute is absent.
       condition = `${valueColumn} ${operator === '!=' ? '=' : operator} ?`;
     }
 
     const matching = exists(condition);
     const matchingValues = [...baseValues, ...queryValues];
     if (operator === '!=' || operator === 'NOT IN') {
-      return notMatching(matching, matchingValues);
+      return isVisibilityMembershipType(attributeType)
+        ? notMatching(matching, matchingValues)
+        : { sql: exists(`NOT (${condition})`), values: matchingValues };
     }
     return { sql: matching, values: matchingValues };
   }

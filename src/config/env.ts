@@ -1,3 +1,4 @@
+import { EnvironmentConfigError } from '../error-definitions.js';
 /**
  * Strict environment-variable parsing. Every helper treats an unset or blank variable as "use the fallback"
  * and throws an error that names the variable when a value is present but invalid, so a typo never turns
@@ -5,12 +6,7 @@
  */
 export type Environment = Readonly<Record<string, string | undefined>>;
 
-export class EnvironmentConfigError extends Error {
-  constructor(readonly variable: string, message: string) {
-    super(message);
-    this.name = 'EnvironmentConfigError';
-  }
-}
+export { EnvironmentConfigError } from '../error-definitions.js';
 
 export interface IntegerRange {
   min?: number;

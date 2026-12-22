@@ -134,6 +134,8 @@ export interface HttpIngressConfig {
 }
 
 export interface NexusConfig {
+  /** Base URL sent to Nexus handlers for completion callbacks. */
+  callbackUrl: string;
   callbackMaxRequestBytes: number;
   callbackMaxConcurrentRequests: number;
   callbackRatePerNamespace: number;
@@ -371,7 +373,7 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
   const replicationAuthConfig = replicationAuthConfigFromEnvironment(replicationMaxRequestBytes, env, { localClusterName });
   const versionCheckDisabled = envBoolean('TEMPORAL_VERSION_CHECK_DISABLED', false, env);
   const shutdownTimeoutMs = envDuration('TEMPORAL_SHUTDOWN_TIMEOUT', 30_000, { min: 1_000, max: 10 * 60_000 }, env);
-  const healthHost = env.TEMPORAL_HEALTH_HOST ?? '0.0.0.0';
+  const healthHost = env.TEMPORAL_HEALTH_HOST ?? '127.0.0.1';
   const healthPort = envPort('TEMPORAL_HEALTH_PORT', 7260, {}, env);
   const matchingHealthHost = env.TEMPORAL_MATCHING_HEALTH_HOST ?? healthHost;
   const matchingHealthPort = envPort('TEMPORAL_MATCHING_HEALTH_PORT', 7261, {}, env);
@@ -475,6 +477,7 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
       trustLoopback: httpTrustLoopbackSetting,
     },
     nexus: {
+      callbackUrl: env.TEMPORAL_NEXUS_CALLBACK_URL ?? localClusterHttpAddress,
       callbackMaxRequestBytes: nexusCallbackMaxRequestBytes,
       callbackMaxConcurrentRequests: nexusCallbackMaxConcurrentRequests,
       callbackRatePerNamespace: nexusCallbackRatePerNamespace,
@@ -493,14 +496,4 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
       chasm: moduleList(env.TEMPORAL_CHASM_MODULES),
     },
   };
-}
-
-/**
- * Nexus operations read TEMPORAL_NEXUS_CALLBACK_URL when they build callback URLs; an unset value defaults to this
- * cluster's HTTP address. This is the one setting the server writes back into the environment.
- */
-export function applyNexusCallbackUrlDefault(env: NodeJS.ProcessEnv, config: ServerConfig): void {
-  if (env.TEMPORAL_NEXUS_CALLBACK_URL === undefined) {
-    env.TEMPORAL_NEXUS_CALLBACK_URL = config.cluster.httpAddress;
-  }
 }

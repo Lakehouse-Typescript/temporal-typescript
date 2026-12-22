@@ -168,6 +168,8 @@ export type NexusStore = Pick<NativeAsyncEventStore,
  * stay owned by `TemporalWorkflowService`; Nexus only reaches them through these callbacks.
  */
 export interface NexusServiceDependencies {
+  /** Per-server callback base, when supplied by the host. */
+  readonly callbackUrl?: string | undefined;
   /** History store; the workflow service passes its observed store so append side effects still fire. */
   readonly store: NexusStore;
   /** Dynamic configuration for Nexus payload limits and completion-callback retry backoff. */
@@ -467,7 +469,7 @@ export class NexusService {
       if (!cancel) {
         const callerNamespace = await this.deps.store.getNamespaceById(record.namespaceId);
         if (!callerNamespace) throw new Error('Caller namespace was not found');
-        const callbackUrl = new URL(nexusCallbackUrl(callerNamespace.name));
+        const callbackUrl = new URL(nexusCallbackUrl(callerNamespace.name, this.deps.callbackUrl));
         callbackUrl.searchParams.set('callback', 'true');
         endpointUrl.searchParams.set('callback', callbackUrl.toString());
         headers.set('Nexus-Callback-Token', nexusCompletionToken(task.taskToken, String(scheduled.requestId ?? '')));

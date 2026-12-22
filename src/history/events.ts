@@ -39,6 +39,8 @@ export function decodeHistoryEvent(data: Uint8Array): Temporal.api.history.v1.Hi
   return temporal.api.history.v1.HistoryEvent.decode(data);
 }
 
+export type HistoryEventDecoder = (data: Uint8Array) => ReturnType<typeof decodeHistoryEvent>;
+
 function historyEventVersionValue(value: unknown): bigint {
   let version: bigint;
   try {
@@ -50,8 +52,11 @@ function historyEventVersionValue(value: unknown): bigint {
   return version;
 }
 
-export function historyEventVersion(data: Uint8Array): bigint {
-  return historyEventVersionValue(decodeHistoryEvent(data).version);
+export function historyEventVersion(
+  data: Uint8Array,
+  decodedEvent?: ReturnType<typeof decodeHistoryEvent>,
+): bigint {
+  return historyEventVersionValue((decodedEvent ?? decodeHistoryEvent(data)).version);
 }
 
 export function historyVersionHistoryItems(events: readonly Uint8Array[]): Array<{ eventId: bigint; version: bigint }> {
@@ -61,7 +66,7 @@ export function historyVersionHistoryItems(events: readonly Uint8Array[]): Array
   for (const data of events) {
     const event = decodeHistoryEvent(data);
     const eventId = BigInt(event.eventId?.toString() ?? '0');
-    const version = historyEventVersion(data);
+    const version = historyEventVersionValue(event.version);
     if (eventId < 1n || (previousEventId !== undefined && eventId !== previousEventId + 1n)) {
       throw new RangeError('History version history requires a contiguous event sequence');
     }
@@ -344,6 +349,7 @@ export function historyEventWithVersion(
 export function assertHistoryEventVersionsNonDecreasing(
   events: readonly Uint8Array[],
   previousVersion?: number | bigint,
+  decodeEvent: HistoryEventDecoder = decodeHistoryEvent,
 ): void {
   let lastVersion: bigint | undefined;
   if (previousVersion !== undefined) {
@@ -353,7 +359,7 @@ export function assertHistoryEventVersionsNonDecreasing(
     if (lastVersion < 0n) throw new RangeError('Previous History event version is invalid');
   }
   for (const data of events) {
-    const version = historyEventVersion(data);
+    const version = historyEventVersionValue(decodeEvent(data).version);
     if (lastVersion !== undefined && version < lastVersion) {
       throw new RangeError('Workflow History event versions cannot move backward');
     }
@@ -381,34 +387,37 @@ export function historyEventsForWorkflowStart(
   }
   let newHistoryVersion = targetCurrentVersion;
   if (newEventVersionStartId !== undefined && targetCurrentVersion === 0n) {
-    const previousHistoryEvent = events.find(data => {
+    for (const data of events) {
       const event = decodeHistoryEvent(data);
-      return BigInt(event.eventId?.toString() ?? '0') === BigInt(newEventVersionStartId - 1);
-    });
-    if (previousHistoryEvent) {
-      const previousVersion = historyEventVersion(previousHistoryEvent);
+      if (BigInt(event.eventId?.toString() ?? '0') !== BigInt(newEventVersionStartId - 1)) continue;
+      const previousVersion = historyEventVersion(data, event);
       newHistoryVersion = previousVersion === 0n && startVersion !== undefined && startVersion !== null
         ? BigInt(startVersion) : previousVersion;
+      break;
     }
   }
   const versionedEvents = events.map(data => {
     let targetVersion = newHistoryVersion;
+    let event: ReturnType<typeof decodeHistoryEvent> | undefined;
     if (newEventVersionStartId !== undefined) {
-      const event = decodeHistoryEvent(data);
+      event = decodeHistoryEvent(data);
       if (BigInt(event.eventId?.toString() ?? '0') < BigInt(newEventVersionStartId)) {
-        const existingVersion = historyEventVersion(data);
+        const existingVersion = historyEventVersion(data, event);
         targetVersion = existingVersion === 0n && startVersion !== undefined && startVersion !== null
           ? BigInt(startVersion) : existingVersion;
       }
     }
-    return historyEventWithVersion(data, targetVersion);
+    return historyEventWithVersion(data, targetVersion, event);
   });
   assertHistoryEventVersionsNonDecreasing(versionedEvents);
   return versionedEvents;
 }
 
-export function historyEventVersionNumber(data: Uint8Array): number | undefined {
-  const version = historyEventVersion(data);
+export function historyEventVersionNumber(
+  data: Uint8Array,
+  decodedEvent?: ReturnType<typeof decodeHistoryEvent>,
+): number | undefined {
+  const version = historyEventVersionValue((decodedEvent ?? decodeHistoryEvent(data)).version);
   if (version > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
   return Number(version);
 }

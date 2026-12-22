@@ -33,6 +33,7 @@ import {
 } from '../history/events.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { temporal } from '../temporal-proto.js';
+import { systemSearchAttributes } from '../search-attributes.js';
 import { scheduleIsPaused } from './schedule-query.js';
 import { ensurePostgresColumns, withPostgresTransaction } from './postgres.js';
 import { type TaskRow, workflowPriority, workflowTimeSkippingState } from './postgres-history-rows.js';
@@ -49,6 +50,7 @@ export const HISTORY_SCHEMA_METHODS = [
   'applyHistorySchema', 'runSchemaMigration', 'backfillWorkflowHistoryShards', 'backfillWorkflowHistoryBatches',
   'backfillWorkflowExecutionTimes',
   'backfillWorkflowPriorities', 'backfillTaskSchedulingMetadata', 'backfillWorkflowSearchAttributeValues',
+  'backfillRootWorkflowSearchAttributes',
   'backfillWorkflowTimeSkipping', 'backfillCallbackDeliveries',
 ] as const;
 
@@ -825,6 +827,8 @@ export class PostgresHistorySchema {
         WHERE sticky_task_queue <> ''`);
       await client.query(`CREATE INDEX IF NOT EXISTS tasks_workflow_execution
         ON tasks(namespace_id, workflow_id, run_id, state, task_kind, available_at)`);
+      await client.query(`CREATE INDEX IF NOT EXISTS tasks_scheduled_event_lookup
+        ON tasks(namespace_id, workflow_id, run_id, task_kind, scheduled_event_id, state, created_at)`);
       await client.query(`CREATE INDEX IF NOT EXISTS tasks_workflow_invalidation
         ON tasks(namespace_id, workflow_id, run_id, task_kind, scheduled_event_id)
         WHERE state IN ('queued', 'leased')`);
@@ -1568,6 +1572,7 @@ export class PostgresHistorySchema {
             AND archived_workflow_events.run_id = archived_workflow_executions.run_id), 0)`);
       await this.backfillTaskSchedulingMetadata(client, taskSchedulingMetadataNeedsBackfill);
       await this.backfillWorkflowSearchAttributeValues(client);
+      await this.backfillRootWorkflowSearchAttributes(client);
       await this.backfillWorkflowTimeSkipping(client);
       await this.backfillCallbackDeliveries(client);
       if (upgradeLegacyColumns) {
@@ -1712,6 +1717,22 @@ export class PostgresHistorySchema {
         }, false);
         await client.query(`UPDATE tasks SET priority_key = $1, fairness_key = $2, fairness_weight = $3
           WHERE id = $4`, [priority.priorityKey, priority.fairnessKey, priority.fairnessWeight, row.id]);
+      }
+    });
+  }
+
+  private async backfillRootWorkflowSearchAttributes(client: PoolClient): Promise<void> {
+    await this.runSchemaMigration(client, 'root-workflow-search-attributes-v1', async () => {
+      for (const [executions, values] of [
+        ['workflow_executions', 'workflow_search_attribute_values'],
+        ['archived_workflow_executions', 'archived_workflow_search_attribute_values'],
+      ] as const) {
+        for (const [name, column] of [['RootWorkflowId', 'workflow_id'], ['RootRunId', 'run_id']] as const) {
+          await client.query(`INSERT INTO ${values}(
+            namespace_id, workflow_id, run_id, attribute_name, attribute_type, value_index, value_text
+          ) SELECT namespace_id, workflow_id, run_id, $1, $2, 0, ${column} FROM ${executions} WHERE 1 = 1
+            ON CONFLICT DO NOTHING`, [name, systemSearchAttributes[name]]);
+        }
       }
     });
   }

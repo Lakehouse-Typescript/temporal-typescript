@@ -28,11 +28,14 @@ import {
   toMatchingWorkflowTaskQueueResponse,
 } from './matching-protocol.js';
 import {
+  matchingFairCandidates,
+  matchingFairnessCandidatePageSize,
   matchingTaskKindsForQueueType,
   matchingTaskPollerHistoryMs,
   type AsyncMatchingTaskStore,
   type MatchingTaskCandidatePage,
   type MatchingTaskCandidateCursor,
+  type MatchingFairnessProbeState,
   type MatchingTaskCandidatePageQuery,
   type MatchingTaskQueueQuery,
 } from './matching-task-store.js';
@@ -748,6 +751,7 @@ interface MatchingCandidateScanState {
   orderedScanRejected: boolean;
   orderedScanBaselineMs?: number;
   orderedScanPlanRevision: number;
+  fairnessProbes?: MatchingFairnessProbeState;
 }
 
 type PollKind = 'workflow' | 'activity' | 'nexus';
@@ -1246,6 +1250,7 @@ export class TemporalMatchingRpcService {
     }
     const pollForwardAt = monotonicNow() + pollForwardingGraceMs;
     let matchingCandidateScanStartIndex = 0;
+    const fifoByQueue = new Map<string, boolean>([[taskQueue, context.queueConfig?.fairnessEnabled !== true]]);
     const emptyResponse = (): MatchingPollResponse => this.emptyPollResponse(pollKind);
     const scalingDecision = (
       recordTargetPoller = true,
@@ -1400,9 +1405,10 @@ export class TemporalMatchingRpcService {
             matchingCandidateScanPageCount < matchingCandidateScanPageBudget; scanRequestsVisited += 1) {
             const scanRequest = candidateScanRequests[(startIndex + scanRequestsVisited) % candidateScanRequests.length]!;
             const { taskQueue: candidateTaskQueue, kind, partitionId, normalizedPartitionIds } = scanRequest;
+              const fifo = fifoByQueue.get(candidateTaskQueue) ?? false;
               const scanKey = JSON.stringify([
                 namespaceId, candidateTaskQueue, taskQueueType, kind, candidateScanIdentity,
-                partitionId ?? null, normalizedPartitionIds,
+                partitionId ?? null, normalizedPartitionIds, fifo,
               ]);
               let scanState = this.matchingCandidateScanState(scanKey, Date.now());
               let scanRevision = scanState.revision;
@@ -1414,15 +1420,26 @@ export class TemporalMatchingRpcService {
                 namespaceId,
                 taskQueue: candidateTaskQueue,
                 kind,
-                limit: matchingCandidatePageSize,
+                limit: fifo ? matchingCandidatePageSize : matchingFairnessCandidatePageSize,
+                ...(fifo ? { orderByFifo: true } : {}),
                 ...(partitionId === undefined ? {} : { partitionId }),
                 ...(partitionId === undefined ? { partitionIds: normalizedPartitionIds } : {}),
               };
-              const fetchCandidatePage = (after?: MatchingTaskCandidateCursor) => {
+              const fetchCandidatePage = async (after?: MatchingTaskCandidateCursor) => {
                 const query = { ...pageQuery, ...(after === undefined ? {} : { after }) };
-                return enableAdaptiveOrderedScan
+                const page = await (enableAdaptiveOrderedScan
                   ? this.listMatchingCandidatePageWithAdaptiveScan(scanKey, scanState, scanRevision, query)
-                  : this.listMatchingCandidatePage(query);
+                  : this.listMatchingCandidatePage(query));
+                if (fifo) return page;
+                const previousProbes = scanState.fairnessProbes;
+                const collected = await matchingFairCandidates(query, page,
+                  probe => this.listMatchingCandidatePage(probe), previousProbes);
+                if (this.matchingCandidateScanStates.get(scanKey) === scanState && scanState.revision === scanRevision &&
+                  scanState.fairnessProbes === previousProbes) {
+                  if (collected.probes) scanState.fairnessProbes = collected.probes;
+                  else delete scanState.fairnessProbes;
+                }
+                return collected.page;
               };
               let candidatePage = await fetchCandidatePage(scanState.cursor);
               matchingCandidateScanPageCount += 1;
@@ -1459,6 +1476,12 @@ export class TemporalMatchingRpcService {
                 pollRequest,
                 candidates,
               });
+              const evaluatedFifo = evaluated.queueConfig?.fairnessEnabled !== true;
+              if (fifo !== evaluatedFifo) {
+                fifoByQueue.set(candidateTaskQueue, evaluatedFifo);
+                matchingCandidateScanAdvanced = true;
+                continue;
+              }
               for (const candidate of candidates) {
                 const reason = evaluated.decisions.get(candidate.id)?.dropReason;
                 if (!reason) continue;
@@ -1775,6 +1798,7 @@ export class TemporalMatchingRpcService {
     const state = this.matchingCandidateScanStates.get(key);
     if (!state || state.revision !== expectedRevision) return false;
     state.cursor = cursor;
+    delete state.fairnessProbes;
     state.revision += 1;
     if (cursor === undefined) {
       state.preferOrderedScan = false;
@@ -2556,7 +2580,7 @@ export class TemporalMatchingRpcService {
     return { cancelledCount };
   }
 
-  private async syncTaskQueueTask(request: SyncTaskQueueTaskRequest): Promise<EmptyMessage> {
+  async syncTaskQueueTask(request: SyncTaskQueueTaskRequest): Promise<EmptyMessage> {
     const payload = request.payload instanceof Uint8Array
       ? Buffer.from(request.payload)
       : Buffer.from(String(request.payload ?? ''), 'base64');

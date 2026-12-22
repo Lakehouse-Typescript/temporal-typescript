@@ -31,7 +31,7 @@ import {
 import { temporal } from '../temporal-proto.js';
 import { parseDateTimeString } from '../datetime.js';
 import { systemSearchAttributes } from '../search-attributes.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { temporalNamespaceDivisionSql } from '../chasm/archetypes.js';
 import {
   workflowCursorAfterSql,
@@ -113,7 +113,7 @@ export function postgresWorkflowFilterSql(
       return '(' + compileExpression(expression.left) + ' ' + expression.kind.toUpperCase() + ' ' +
         compileExpression(expression.right) + ')';
     }
-    if (expression.kind === 'not') return 'NOT COALESCE((' + compileExpression(expression.expression) + '), FALSE)';
+    if (expression.kind === 'not') return compileExpression(negateVisibilityQueryExpression(expression.expression));
     if (expression.kind !== 'predicate') throw new Error('Visibility query expression is invalid');
     const column = directColumns[expression.attributeName];
     const operator = expression.operator;
@@ -170,8 +170,8 @@ export function postgresWorkflowFilterSql(
     const queryValues = expression.values;
     if (operator === 'STARTS_WITH' || operator === 'NOT STARTS_WITH') {
       const prefix = String(queryValues[0] ?? '');
-      const matches = exists('left((' + comparisonColumn + ')::text, char_length(' + parameter(prefix) + ')) = ' + parameter(prefix));
-      return operator === 'STARTS_WITH' ? matches : 'NOT (' + matches + ')';
+      const condition = 'left((' + comparisonColumn + ')::text, char_length(' + parameter(prefix) + ')) = ' + parameter(prefix);
+      return exists(operator === 'STARTS_WITH' ? condition : 'NOT (' + condition + ')');
     }
     let condition: string;
     if (operator === 'BETWEEN') {
@@ -184,7 +184,7 @@ export function postgresWorkflowFilterSql(
     }
     const matches = exists(condition);
     return operator === '!=' || operator === 'NOT IN'
-      ? 'NOT (' + matches + ')'
+      ? isVisibilityMembershipType(expression.attributeType) ? 'NOT (' + matches + ')' : exists('NOT (' + condition + ')')
       : matches;
   };
   if (filter.visibilityQuery) predicates.push(compileExpression(filter.visibilityQuery));
@@ -664,8 +664,8 @@ export class PostgresWorkflowVisibilityStore {
         for (const [name, value] of [
           ['ParentWorkflowId', parent?.workflowId],
           ['ParentRunId', parent?.runId],
-          ['RootWorkflowId', root?.workflowId],
-          ['RootRunId', root?.runId],
+          ['RootWorkflowId', root?.workflowId ?? key.workflowId],
+          ['RootRunId', root?.runId ?? key.runId],
         ] as Array<[string, unknown]>) {
           if (typeof value === 'string' && value) {
             const type = systemSearchAttributes[name];

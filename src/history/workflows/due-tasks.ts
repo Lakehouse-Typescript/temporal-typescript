@@ -696,7 +696,7 @@ export class DueTaskProcessor {
         }
         if (visibilityEnabled) {
           const searchAttributes = await this.host.archival.archivedSearchAttributes(
-            namespace.id, archived.history, archived.workflow.reportedProblems,
+            namespace.id, archived.history, archived.workflow.reportedProblems, key,
           );
           await this.host.archival.visibilityArchiverForNamespace(namespace).archive(
             key,

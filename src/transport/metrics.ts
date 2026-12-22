@@ -20,6 +20,7 @@ import {
   httpRequestHasBody,
 } from './http-request-lifecycle.js';
 import { compareStringsOrdinal } from '../string-order.js';
+import { envBoolean } from '../config/env.js';
 
 const durationBucketsSeconds = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10] as const;
 /** Store calls range from sub-millisecond SQLite reads to multi-second contended transactions. */
@@ -974,15 +975,17 @@ export function prometheusServerInterceptor(metrics: PrometheusRpcMetrics): Serv
 }
 
 export interface PrometheusHttpConfig {
+  enabled?: boolean;
   host: string;
   port: number;
   bearerToken: string | undefined;
 }
 
-export function prometheusHttpConfigFromEnvironment(): PrometheusHttpConfig {
-  const host = (process.env.TEMPORAL_METRICS_HOST ?? '127.0.0.1').trim();
-  const port = Number(process.env.TEMPORAL_METRICS_PORT ?? 9090);
-  const bearerToken = process.env.TEMPORAL_METRICS_BEARER_TOKEN?.trim() || undefined;
+export function prometheusHttpConfigFromEnvironment(environment: Readonly<Record<string, string | undefined>> = process.env): PrometheusHttpConfig {
+  const enabled = envBoolean('TEMPORAL_METRICS_ENABLED', true, environment);
+  const host = (environment.TEMPORAL_METRICS_HOST ?? '127.0.0.1').trim();
+  const port = Number(environment.TEMPORAL_METRICS_PORT ?? 9090);
+  const bearerToken = environment.TEMPORAL_METRICS_BEARER_TOKEN?.trim() || undefined;
   if (!host) throw new Error('TEMPORAL_METRICS_HOST must not be empty');
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
     throw new Error('TEMPORAL_METRICS_PORT must be an integer from 1 to 65535');
@@ -993,7 +996,7 @@ export function prometheusHttpConfigFromEnvironment(): PrometheusHttpConfig {
   if (!isLoopbackHost(host) && !bearerToken) {
     throw new Error('A non-loopback TEMPORAL_METRICS_HOST requires TEMPORAL_METRICS_BEARER_TOKEN');
   }
-  return { host, port, bearerToken };
+  return { enabled, host, port, bearerToken };
 }
 
 function hasValidBearerToken(request: IncomingMessage, token: string | undefined): boolean {

@@ -385,10 +385,11 @@ export class PostgresCallbackDeliveryStore {
     workflowType: string,
   ): Promise<void> {
     const event = decodeHistoryEvent(eventData);
-    const started = eventAttributes(eventData, 'workflowExecutionStartedEventAttributes');
-    const options = eventAttributes(eventData, 'workflowExecutionOptionsUpdatedEventAttributes');
-    const admitted = eventAttributes(eventData, 'workflowExecutionUpdateAdmittedEventAttributes');
-    const accepted = eventAttributes(eventData, 'workflowExecutionUpdateAcceptedEventAttributes');
+    const started = event.workflowExecutionStartedEventAttributes;
+    const options = event.workflowExecutionOptionsUpdatedEventAttributes;
+    const admitted = event.workflowExecutionUpdateAdmittedEventAttributes;
+    const accepted = event.workflowExecutionUpdateAcceptedEventAttributes;
+    if (!started && !options && !admitted && !accepted) return;
     const updateRequest = (admitted?.request ?? accepted?.acceptedRequest) as Record<string, unknown> | undefined;
     const workflowTrigger: CallbackDeliveryRecord['trigger'] = workflowType === '__temporal_standalone_nexus_operation__'
       ? 'nexus-operation-completed'

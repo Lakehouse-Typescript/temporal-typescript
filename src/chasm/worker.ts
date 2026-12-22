@@ -4,6 +4,8 @@ import { retryDelayMsWithJitter } from '../persistence/retry-backoff.js';
 import { leaseRefreshIntervalMs, monotonicNow } from '../timers.js';
 import { ChasmEngine } from './engine.js';
 import { ChasmRegistry } from './registry.js';
+import { ChasmTaskLeaseLostError } from '../error-definitions.js';
+
 
 export interface ChasmTaskWorkerOptions {
   workerId?: string;
@@ -15,12 +17,7 @@ export interface ChasmTaskWorkerOptions {
 export const CHASM_TASK_WORKER_LEASE_MS = 30_000;
 export const CHASM_TASK_WORKER_MAX_ATTEMPTS = 20;
 
-export class ChasmTaskLeaseLostError extends Error {
-  constructor(taskId: string, workerId: string) {
-    super(`CHASM task lease ${taskId} is no longer owned by ${workerId}`);
-    this.name = 'ChasmTaskLeaseLostError';
-  }
-}
+export { ChasmTaskLeaseLostError } from '../error-definitions.js';
 
 export class ChasmTaskWorker {
   private readonly workerId: string;

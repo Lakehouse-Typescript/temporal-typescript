@@ -4,9 +4,9 @@
  * `cacheStatements` makes `prepare` return the statement compiled earlier for the same SQL text.
  *
  * A statement is shared only while it is idle: one held open by an `iterate()` loop that awaits between rows is
- * `busy`, and a call for the same SQL meanwhile gets a fresh statement. The stores use no statement modifiers
- * (`pluck`, `raw`, `expand`, `safeIntegers`) that would carry over between uses. The cache keeps the most recently
- * used `maxEntries` statements, so SQL built with a varying number of placeholders cannot grow it without bound.
+ * `busy`, and a call for the same SQL meanwhile gets a fresh statement. Callers keep a consistent mode for each
+ * SQL text and reset temporary modifiers after use. The cache keeps the most recently used `maxEntries` statements,
+ * so SQL built with a varying number of placeholders cannot grow it without bound.
  */
 import type { Database, Statement } from 'better-sqlite3';
 

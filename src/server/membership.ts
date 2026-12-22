@@ -8,6 +8,7 @@ import type { ClusterServiceRole, FrontendHostLease, NativeAsyncEventStore } fro
 import { ClusterMembershipCoordinator } from '../transport/cluster-membership.js';
 import { FrontendMembershipCoordinator } from '../transport/frontend-membership.js';
 import type { ServerConfig } from './config.js';
+import type { RegisterStartupCleanup } from './startup-resources.js';
 
 export interface ServerMembership {
   /** Present on frontend roles; its live host count scales the frontend rate limits. */
@@ -20,6 +21,7 @@ export function startMembership(
   config: ServerConfig,
   asyncStore: NativeAsyncEventStore | undefined,
   historyClient: TemporalHistoryClient | undefined,
+  registerCleanup?: RegisterStartupCleanup,
 ): ServerMembership {
   const { roles, serviceRole } = config;
   let frontendMembershipCoordinator: FrontendMembershipCoordinator | undefined;
@@ -35,6 +37,8 @@ export function startMembership(
     frontendMembershipCoordinator = new FrontendMembershipCoordinator(frontendMembership, {
       serviceAddress: config.frontendAddress,
     });
+    const coordinator = frontendMembershipCoordinator;
+    registerCleanup?.(() => coordinator.close());
     frontendMembershipCoordinator.start();
   }
   const clusterMembershipStore = asyncStore ?? (historyClient ? {
@@ -61,6 +65,8 @@ export function startMembership(
     clusterMembershipCoordinator = new ClusterMembershipCoordinator(clusterMembershipStore, {
       members: clusterMembershipMembers,
     });
+    const coordinator = clusterMembershipCoordinator;
+    registerCleanup?.(() => coordinator.close());
     clusterMembershipCoordinator.start();
   }
   return { frontend: frontendMembershipCoordinator, cluster: clusterMembershipCoordinator };

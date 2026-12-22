@@ -14,6 +14,7 @@ import type { NativeAsyncEventStore } from '../persistence/store.js';
 import { FrontendRateLimiter } from '../transport/frontend-rate-limiter.js';
 import type { PrometheusRpcMetrics } from '../transport/metrics.js';
 import type { ServerConfig } from './config.js';
+import type { RegisterStartupCleanup } from './startup-resources.js';
 
 export interface DynamicConfig {
   /** Per-namespace dynamic config (TEMPORAL_DYNAMIC_CONFIG_FILE_PATH); not watched until startDynamicSettings. */
@@ -48,15 +49,18 @@ export function startDynamicSettings(
   dynamicConfig: DynamicConfig,
   asyncStore: NativeAsyncEventStore | undefined,
   prometheusMetrics: PrometheusRpcMetrics,
+  registerCleanup?: RegisterStartupCleanup,
 ): NexusSettings {
   const nexusRetryPolicyProvider = asyncStore
     ? new NexusRetryPolicyProvider(nexusRetryPolicyFromEnvironment())
     : undefined;
+  if (nexusRetryPolicyProvider) registerCleanup?.(() => nexusRetryPolicyProvider.close());
   const nexusRetryPolicyFile = config.nexus.retryPolicyFile;
   if (nexusRetryPolicyProvider && nexusRetryPolicyFile) nexusRetryPolicyProvider.watch(nexusRetryPolicyFile);
   const nexusCircuitBreakerSettingsProvider = asyncStore
     ? new NexusCircuitBreakerSettingsProvider(nexusCircuitBreakerSettingsFromEnvironment())
     : undefined;
+  if (nexusCircuitBreakerSettingsProvider) registerCleanup?.(() => nexusCircuitBreakerSettingsProvider.close());
   const dynamicConfigFilePath = config.dynamicConfigFilePath;
   if (dynamicConfigFilePath) {
     dynamicConfig.provider.watch(dynamicConfigFilePath);

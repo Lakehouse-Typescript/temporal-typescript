@@ -28,6 +28,8 @@ import { standaloneNexusWorkflowType } from '../nexus/nexus-history.js';
 import { systemSearchAttributes } from '../../search-attributes.js';
 import { remapVisibilityFilterAliases, searchAttributeTypesWithAliases } from '../../search-attribute-aliases.js';
 import {
+  isVisibilityMembershipType,
+  negateVisibilityQueryExpression,
   parseVisibilityOrderBy,
   parseVisibilityQueryExpression,
   tokenizeText,
@@ -480,7 +482,9 @@ export class StandaloneExecutionQueries {
     }
     if (expression.kind === 'predicate') return result;
     if (expression.kind === 'not') {
-      return this.activityExecutionStoreQueryExpressions(expression.expression, result, localAttributes);
+      return this.activityExecutionStoreQueryExpressions(
+        negateVisibilityQueryExpression(expression.expression), result, localAttributes,
+      );
     }
     this.activityExecutionStoreQueryExpressions(expression.left, result, localAttributes);
     return this.activityExecutionStoreQueryExpressions(expression.right, result, localAttributes);
@@ -721,8 +725,8 @@ export class StandaloneExecutionQueries {
     }
     if (expression.kind === 'predicate') return this.activityExecutionPredicateMatches(info, expression, queryValue);
     if (expression.kind === 'not') {
-      return !this.activityExecutionVisibilityQueryMatches(
-        expression.expression, info, recordKey, matchSets, localAttributes, queryValue,
+      return this.activityExecutionVisibilityQueryMatches(
+        negateVisibilityQueryExpression(expression.expression), info, recordKey, matchSets, localAttributes, queryValue,
       );
     }
     if (expression.kind === 'and') {
@@ -750,8 +754,8 @@ export class StandaloneExecutionQueries {
     if (expression.operator === 'IS NULL') return actualValues.length === 0;
     if (expression.operator === 'IS NOT NULL') return actualValues.length !== 0;
     if (!actualValues.length) {
-      return expression.operator === '!=' || expression.operator === 'NOT IN' ||
-        expression.operator === 'NOT STARTS_WITH';
+      return isVisibilityMembershipType(expression.attributeType) && (expression.operator === '!=' ||
+        expression.operator === 'NOT IN' || expression.operator === 'NOT STARTS_WITH');
     }
     const compare = (left: string | number | boolean, right: string | number | boolean): number => {
       if (typeof left === 'number' && typeof right === 'number') return left - right;

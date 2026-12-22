@@ -388,8 +388,8 @@ export function nexusHttpRetryableOverride(response: Response): boolean | undefi
   return value === 'true' ? true : value === 'false' ? false : undefined;
 }
 
-export function nexusCallbackUrl(namespace: string): string {
-  const callbackBase = process.env.TEMPORAL_NEXUS_CALLBACK_URL ??
+export function nexusCallbackUrl(namespace: string, baseUrl?: string): string {
+  const callbackBase = baseUrl ?? process.env.TEMPORAL_NEXUS_CALLBACK_URL ??
     `http://127.0.0.1:${process.env.TEMPORAL_HTTP_PORT ?? '7243'}`;
   return new URL(`/namespaces/${encodeURIComponent(namespace)}/nexus/callback`, callbackBase).toString();
 }

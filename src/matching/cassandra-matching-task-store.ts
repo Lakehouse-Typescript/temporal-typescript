@@ -19,7 +19,11 @@ import {
 } from '../history/history-shards.js';
 import {
   allocateMatchingTaskPass,
+  MatchingFairnessProbeCache,
+  matchingFairCandidates,
+  matchingFairnessCandidatePageSize,
   isValidMatchingTaskFairnessWeight,
+  matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
   matchingTaskFairnessWeight,
@@ -403,16 +407,16 @@ function compareCassandraText(left: string, right: string): number {
   return leftOffset === left.length ? (rightOffset === right.length ? 0 : -1) : 1;
 }
 
-function compareCandidateRows(left: CassandraMatchingTaskRow, right: CassandraMatchingTaskRow): number {
+function compareCandidateRows(left: CassandraMatchingTaskRow, right: CassandraMatchingTaskRow, fifo: boolean): number {
   return (left.priority_key ?? 0) - (right.priority_key ?? 0) ||
-    compareCassandraText(left.fairness_key ?? '', right.fairness_key ?? '') ||
+    (fifo ? 0 : compareCassandraText(left.fairness_key ?? '', right.fairness_key ?? '')) ||
     Number(left.created_at ?? 0n) - Number(right.created_at ?? 0n) ||
     compareCassandraText(left.task_id, right.task_id);
 }
 
-function compareCandidateCursors(left: MatchingTaskCandidateCursor, right: MatchingTaskCandidateCursor): number {
+function compareCandidateCursors(left: MatchingTaskCandidateCursor, right: MatchingTaskCandidateCursor, fifo: boolean): number {
   return left.priorityKey - right.priorityKey ||
-    compareCassandraText(left.fairnessKey, right.fairnessKey) ||
+    (fifo ? 0 : compareCassandraText(left.fairnessKey, right.fairnessKey)) ||
     left.createdAt - right.createdAt ||
     compareCassandraText(left.taskId, right.taskId) ||
     compareBigInts(BigInt(left.revision ?? '0'), BigInt(right.revision ?? '0'));
@@ -506,6 +510,7 @@ function projectionCasStatement(
 /** Cassandra-backed Matching membership and queue-partition ownership coordination. */
 export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
   private readonly taskQueueChanges = new MatchingTaskQueueChangeNotifier();
+  private readonly fairnessProbes = new MatchingFairnessProbeCache();
   private readonly namespaceTaskQueueIndexCache = new Set<string>();
   private readonly taskQueueMetadataKeyCache = new Set<string>();
   private readonly historyShardCount: number;
@@ -1784,6 +1789,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       ? Math.max(1, Math.min(512, Math.floor(requestedLimit)))
       : 512;
     if (query.partitionId !== undefined && query.partitionIds !== undefined) throw new Error('Specify either one Matching partition or a partition set');
+    if (query.orderByFifo && query.after?.afterFairnessKey) throw new Error('FIFO cursors cannot skip fairness keys');
     if (query.partitionIds?.length === 0) return { candidates: [] };
     const selected = query.partitionId !== undefined ? [query.partitionId]
       : query.partitionIds === undefined ? Array.from({ length: matchingTaskQueuePartitionCount }, (_, index) => index)
@@ -1794,17 +1800,30 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     }
     const rawScanBudget = 1_024;
     const maxContinuationPageStates = 8;
-    const fetchSize = Math.max(1, Math.floor(rawScanBudget / selected.length));
+    const fetchSize = Math.max(1, Math.min(Math.floor(rawScanBudget / selected.length),
+      query.includeCursors ? boundedLimit : rawScanBudget));
+    const fifo = query.orderByFifo === true;
+    const compareCursors = (left: MatchingTaskCandidateCursor, right: MatchingTaskCandidateCursor) =>
+      compareCandidateCursors(left, right, fifo);
+    const indexTable = fifo ? 'ts_matching_tasks_by_queue_fifo' : 'ts_matching_tasks_by_queue';
+    const clustering = fifo ? 'priority_key, created_at, task_id, revision'
+      : 'priority_key, fairness_key, created_at, task_id, revision';
     const after = query.after && !query.after.startFromHead ? query.after : undefined;
     const cursorFilter = after
-      ? after.revision === undefined
-        ? 'AND (priority_key, fairness_key, created_at, task_id) > (?, ?, ?, ?)'
-        : 'AND (priority_key, fairness_key, created_at, task_id, revision) > (?, ?, ?, ?, ?)'
+      ? after.afterFairnessKey ? 'AND (priority_key, fairness_key) > (?, ?)'
+        : after.revision === undefined
+        ? fifo ? 'AND (priority_key, created_at, task_id) > (?, ?, ?)'
+          : 'AND (priority_key, fairness_key, created_at, task_id) > (?, ?, ?, ?)'
+        : `AND (${clustering}) > (${fifo ? '?, ?, ?, ?' : '?, ?, ?, ?, ?'})`
       : '';
     const baseParameters: unknown[] = [query.namespaceId, query.taskQueue, matchingTaskQueueType(query.kind)];
     if (after) {
-      baseParameters.push(after.priorityKey, after.fairnessKey, BigInt(after.createdAt), after.taskId);
-      if (after.revision !== undefined) baseParameters.push(cassandraInt64(after.revision, 'candidate index revision'));
+      baseParameters.push(after.priorityKey);
+      if (!fifo) baseParameters.push(after.fairnessKey);
+      if (!after.afterFairnessKey) {
+        baseParameters.push(BigInt(after.createdAt), after.taskId);
+        if (after.revision !== undefined) baseParameters.push(cassandraInt64(after.revision, 'candidate index revision'));
+      }
     }
     const storedPageStates = query.after?.cassandraPageStates ?? {};
     const resumedPartitions = selected.filter(partition =>
@@ -1819,6 +1838,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           taskId: query.after.taskId,
           ...(query.after.revision === undefined ? {} : { revision: query.after.revision }),
           ...(query.after.startFromHead ? { startFromHead: true } : {}),
+          ...(query.after.afterFairnessKey ? { afterFairnessKey: true } : {}),
         }
         : { priorityKey: 0, fairnessKey: '', createdAt: 0, taskId: '', revision: '0', startFromHead: true };
       const boundedPageStates = [...pageStates]
@@ -1836,8 +1856,8 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     }> = [];
 
     const readPartition = async (currentPartition: number, pageStateToken?: string): Promise<void> => {
-      const page = await this.connection.execute(`SELECT priority_key, fairness_key, created_at, task_id, revision
-        FROM ts_matching_tasks_by_queue
+      const page = await this.connection.execute(`SELECT ${clustering}
+        FROM ${indexTable}
         WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ? ${cursorFilter}`,
       [...baseParameters.slice(0, 3), currentPartition, ...baseParameters.slice(3)], {
         fetchSize,
@@ -1845,14 +1865,14 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       });
       const indexedRows = page.rows as unknown as Array<Record<string, unknown>>;
       const indexed = indexedRows.map(value => {
-        if (typeof value.task_id !== 'string' || typeof value.fairness_key !== 'string') {
+        if (typeof value.task_id !== 'string' || (!fifo && typeof value.fairness_key !== 'string')) {
           throw new Error('Cassandra Matching candidate index returned a row with an invalid clustering key');
         }
         const revision = cassandraInt64(value.revision, 'task index revision');
         return {
           cursor: {
             priorityKey: safeNumber(value.priority_key, 'candidate priority'),
-            fairnessKey: value.fairness_key,
+            fairnessKey: fifo ? '' : value.fairness_key as string,
             createdAt: safeNumber(value.created_at, 'candidate creation time'),
             taskId: value.task_id,
             revision: revision.toString(),
@@ -1878,7 +1898,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         });
         return;
       }
-      const lastScanned = indexed.map(value => value.cursor).sort(compareCandidateCursors).at(-1);
+      const lastScanned = indexed.map(value => value.cursor).sort(compareCursors).at(-1);
       byPartition.push({
         partitionId: currentPartition,
         indexedRows: indexed,
@@ -1915,34 +1935,65 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       partitionId: partition.partitionId,
       ...indexedRow,
     })));
-    await forEachConcurrent(indexedRows, 32, async indexedRow => {
-      const row = await this.getTaskById(indexedRow.taskId);
-      if (!row || row.deleted || row.poll_namespace_id !== query.namespaceId || row.task_queue !== query.taskQueue ||
-        row.task_kind !== query.kind || row.partition_id !== indexedRow.partitionId || row.revision !== indexedRow.revision) return;
-      const isQueued = row.state === 'queued' && row.available_at !== null && row.available_at <= BigInt(now);
-      const isExpiredLease = row.state === 'leased' && row.lease_until !== null &&
-        row.lease_until <= BigInt(now) && row.available_at !== null && row.available_at <= BigInt(now);
-      if (!isQueued && !isExpiredLease) return;
-      partitionsById.get(indexedRow.partitionId)?.candidates.push({ row, cursor: indexedRow.cursor });
-    });
-
     const unfinishedPartitions = byPartition.filter(partition => partition.hasMore);
     const frontier = unfinishedPartitions.length > 0
       ? unfinishedPartitions.map(partition => partition.lastScanned)
         .filter((cursor): cursor is MatchingTaskCandidateCursor => cursor !== undefined)
-        .sort(compareCandidateCursors)[0]
+        .sort(compareCursors)[0]
       : byPartition.map(partition => partition.lastScanned)
         .filter((cursor): cursor is MatchingTaskCandidateCursor => cursor !== undefined)
-        .sort(compareCandidateCursors).at(-1);
+        .sort(compareCursors).at(-1);
+    const isReadyIndexRow = (row: CassandraMatchingTaskRow | undefined, indexedRow: (typeof indexedRows)[number]) => {
+      if (!row || row.deleted || row.poll_namespace_id !== query.namespaceId || row.task_queue !== query.taskQueue ||
+        row.task_kind !== query.kind || row.partition_id !== indexedRow.partitionId || row.revision !== indexedRow.revision) return false;
+      const isQueued = row.state === 'queued' && row.available_at !== null && row.available_at <= BigInt(now);
+      const isExpiredLease = row.state === 'leased' && row.lease_until !== null &&
+        row.lease_until <= BigInt(now) && row.available_at !== null && row.available_at <= BigInt(now);
+      return isQueued || isExpiredLease;
+    };
+    if (query.includeCursors) {
+      // A small probe needs only its first live rows, even when every partition has a page.
+      const ordered = indexedRows.filter(row => frontier === undefined || compareCursors(row.cursor, frontier) <= 0)
+        .sort((left, right) => compareCursors(left.cursor, right.cursor));
+      const live: Array<{ row: CassandraMatchingTaskRow; cursor: MatchingTaskCandidateCursor }> = [];
+      for (let offset = 0; offset < ordered.length && live.length < boundedLimit; offset += boundedLimit) {
+        const batch = ordered.slice(offset, offset + boundedLimit);
+        const fetched = new Array<CassandraMatchingTaskRow | undefined>(batch.length);
+        await forEachConcurrent(batch.map((indexedRow, index) => ({ indexedRow, index })), 32, async ({ indexedRow, index }) => {
+          fetched[index] = await this.getTaskById(indexedRow.taskId);
+        });
+        for (let index = 0; index < batch.length && live.length < boundedLimit; index += 1) {
+          const indexedRow = batch[index]!;
+          const row = fetched[index];
+          if (row && isReadyIndexRow(row, indexedRow)) live.push({ row, cursor: indexedRow.cursor });
+        }
+      }
+      const nextCursor = live.length === boundedLimit ? live.at(-1)?.cursor : frontier;
+      return {
+        candidates: live.map(({ row }) => toLeasedTask(row, 'eligibility-check', 'matching', Date.now() + 60_000,
+          (row.attempt ?? 0) + 1)),
+        cursors: live.map(candidate => candidate.cursor),
+        ...(unfinishedPartitions.length ? { hasMore: true } : {}),
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+      };
+    }
+    await forEachConcurrent(indexedRows, 32, async indexedRow => {
+      const row = await this.getTaskById(indexedRow.taskId);
+      if (!row || !isReadyIndexRow(row, indexedRow)) return;
+      partitionsById.get(indexedRow.partitionId)?.candidates.push({ row, cursor: indexedRow.cursor });
+    });
+
     const rows = byPartition.flatMap(partition => partition.candidates)
-      .filter(candidate => frontier === undefined || compareCandidateCursors(candidate.cursor, frontier) <= 0)
-      .sort((left, right) => compareCandidateRows(left.row, right.row) || compareCandidateCursors(left.cursor, right.cursor))
+      .filter(candidate => frontier === undefined || compareCursors(candidate.cursor, frontier) <= 0)
+      .sort((left, right) => compareCandidateRows(left.row, right.row, fifo) || compareCursors(left.cursor, right.cursor))
       .slice(0, boundedLimit);
     const candidates = rows.map(({ row }) => toLeasedTask(row, 'eligibility-check', 'matching', Date.now() + 60_000,
       (row.attempt ?? 0) + 1));
     const nextCursor = rows.length === boundedLimit ? rows.at(-1)?.cursor : frontier;
     return {
       candidates,
+      ...(query.includeCursors ? { cursors: rows.map(candidate => candidate.cursor) } : {}),
+    ...(unfinishedPartitions.length ? { hasMore: true } : {}),
       ...(nextCursor === undefined ? {} : { nextCursor }),
     };
   }
@@ -2059,10 +2110,20 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         }
       }
 
-      const candidateIds = options.candidateIds === undefined
-        ? (await this.listCandidates(options.namespaceId, options.taskQueue, options.kind,
-          512, options.partitionId)).map(candidate => candidate.id)
-        : [...new Set(options.candidateIds)];
+      let candidateIds = options.candidateIds === undefined ? undefined : [...new Set(options.candidateIds)];
+      if (!candidateIds) {
+        const fairnessEnabled = options.queueConfig.fairnessEnabled === true;
+        const query: MatchingTaskCandidatePageQuery = { namespaceId: options.namespaceId, taskQueue: options.taskQueue,
+          kind: options.kind, limit: fairnessEnabled ? matchingFairnessCandidatePageSize : 512,
+          partitionId: options.partitionId, orderByFifo: !fairnessEnabled };
+        const first = await this.listCandidatePage(query);
+        const collected = fairnessEnabled
+          ? await matchingFairCandidates(query, first, probe => this.listCandidatePage(probe), this.fairnessProbes.get(query))
+          : undefined;
+        if (collected) this.fairnessProbes.set(query, collected.probes);
+        const page = collected?.page ?? first;
+        candidateIds = page.candidates.map(candidate => candidate.id);
+      }
       const candidateRows = new Array<CassandraMatchingTaskRow | undefined>(candidateIds.length);
       await forEachConcurrent(candidateIds.map((candidateId, index) => ({ candidateId, index })), 32, async ({ candidateId, index }) => {
         candidateRows[index] = await this.getTaskById(candidateId);
@@ -2136,8 +2197,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       for (const group of byPriority.values()) {
         const activeVirtualTime = matchingTaskFairnessVirtualTime(group);
         for (const candidate of group) {
-          candidate.finish = Math.max(activeVirtualTime, candidate.virtualFinish) +
-            candidate.initialVirtualFinishOffset + 1 / candidate.weight;
+          candidate.finish = matchingTaskFairnessFinish(activeVirtualTime, candidate, fairnessEnabled);
         }
       }
       // Ties break on the effective fairness key: with fairness disabled every task shares the key '', so equal
@@ -2806,6 +2866,7 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, created_at, task_id, revision
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue, taskQueueType,
         row.partition_id, row.priority_key, row.fairness_key, row.created_at, row.task_id, row.revision]),
+      this.writeTaskFifoIndex(row),
       this.connection.execute(`INSERT INTO ts_matching_tasks_by_subqueue(
           namespace_id, task_queue, task_queue_type, subqueue_index, task_pass, temporal_task_id, task_id, revision
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue, taskQueueType,
@@ -2823,6 +2884,15 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     }
     indexWrites.push(this.writeTaskExpiryIndexes(row));
     await Promise.all(indexWrites);
+  }
+
+  private async writeTaskFifoIndex(row: CassandraMatchingTaskRow): Promise<void> {
+    if (row.deleted || !row.poll_namespace_id || !row.task_queue || !row.task_kind || row.partition_id === null ||
+      row.priority_key === null || row.created_at === null) return;
+    await this.connection.execute(`INSERT INTO ts_matching_tasks_by_queue_fifo(
+        namespace_id, task_queue, task_queue_type, partition_id, priority_key, created_at, task_id, revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue,
+      matchingTaskQueueType(row.task_kind), row.partition_id, row.priority_key, row.created_at, row.task_id, row.revision]);
   }
 
   private async writeTaskExpiryIndexes(row: CassandraMatchingTaskRow): Promise<void> {
@@ -2912,6 +2982,10 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         AND task_queue_type = ? AND partition_id = ? AND priority_key = ? AND fairness_key = ?
         AND created_at = ? AND task_id = ? AND revision = ?`, [row.poll_namespace_id, row.task_queue,
         taskQueueType, row.partition_id, row.priority_key, row.fairness_key, row.created_at, row.task_id, row.revision]),
+      this.connection.execute(`DELETE FROM ts_matching_tasks_by_queue_fifo WHERE namespace_id = ? AND task_queue = ?
+        AND task_queue_type = ? AND partition_id = ? AND priority_key = ? AND created_at = ? AND task_id = ?
+        AND revision = ?`, [row.poll_namespace_id, row.task_queue, taskQueueType, row.partition_id,
+        row.priority_key, row.created_at, row.task_id, row.revision]),
       this.connection.execute(`DELETE FROM ts_matching_tasks_by_subqueue WHERE namespace_id = ? AND task_queue = ?
         AND task_queue_type = ? AND subqueue_index = ? AND task_pass = ? AND temporal_task_id = ?
         AND task_id = ? AND revision = ?`, [row.poll_namespace_id, row.task_queue, taskQueueType,
@@ -3720,6 +3794,14 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         VALUES (?, ?)`, ['matching-queue-kind-queued-index-v1', new Date()]);
     }
 
+    const fifoIndexMigration = await this.connection.execute(`SELECT migration_id
+      FROM ts_matching_schema_migrations WHERE migration_id = ?`, ['matching-queue-fifo-index-v1']);
+    if (!fifoIndexMigration.rows.length) {
+      if (workflowIndexMigration.rows.length) await this.backfillTaskQueueFifoIndex();
+      await this.connection.execute(`INSERT INTO ts_matching_schema_migrations(migration_id, completed_at)
+        VALUES (?, ?)`, ['matching-queue-fifo-index-v1', new Date()]);
+    }
+
     const namespaceTaskQueueMetadataMigration = await this.connection.execute(`SELECT migration_id
       FROM ts_matching_schema_migrations WHERE migration_id = ?`, ['matching-namespace-task-queue-metadata-index-v1']);
     if (!namespaceTaskQueueMetadataMigration.rows.length) {
@@ -3813,6 +3895,23 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.poll_namespace_id, row.task_queue, taskQueueType,
           row.partition_id, row.priority_key, row.available_at, row.task_id, row.revision, row.created_at]);
         await this.removeStaleTaskQueueBacklogIndex(row);
+      });
+      pageState = page.pageState ? Buffer.from(page.pageState, 'hex') : undefined;
+    } while (pageState);
+  }
+
+  private async backfillTaskQueueFifoIndex(): Promise<void> {
+    let pageState: Buffer | undefined;
+    do {
+      const page = await this.connection.execute('SELECT * FROM ts_matching_tasks_by_id', [], {
+        fetchSize: 500,
+        ...(pageState ? { pageState } : {}),
+      });
+      const rows = page.rows.map(row => matchingTaskRow(row as unknown as Record<string, unknown>));
+      await forEachConcurrent(rows, 32, async row => {
+        if (!row.deleted && (row.state === 'queued' || row.state === 'leased' || row.state === 'started')) {
+          await this.writeTaskFifoIndex(row);
+        }
       });
       pageState = page.pageState ? Buffer.from(page.pageState, 'hex') : undefined;
     } while (pageState);

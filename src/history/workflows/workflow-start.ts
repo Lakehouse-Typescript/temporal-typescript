@@ -648,7 +648,7 @@ export class WorkflowStarts {
         parent: Boolean(parent),
         startDelayMs,
       });
-      return this.workflowStartResponse(record, true, eagerWorkflowTask);
+      return this.workflowStartResponse(record, true, eagerWorkflowTask, runId);
     } finally {
       businessIdReuseReservation?.release();
     }
@@ -764,12 +764,15 @@ export class WorkflowStarts {
     record: WorkflowRecord,
     started: boolean,
     eagerWorkflowTask?: Record<string, unknown>,
+    knownFirstRunId?: string,
   ): Promise<WorkflowStartResponse> {
-    const startEvent = await this.host.asyncStore.getHistoryEvent(this.host.key(record), 1);
+    const startEvent = knownFirstRunId === undefined
+      ? await this.host.asyncStore.getHistoryEvent(this.host.key(record), 1)
+      : undefined;
     const attributes = startEvent ? eventAttributes(startEvent, 'workflowExecutionStartedEventAttributes') : undefined;
     return {
       runId: record.runId,
-      firstExecutionRunId: attributes?.firstExecutionRunId ?? record.runId,
+      firstExecutionRunId: knownFirstRunId ?? attributes?.firstExecutionRunId ?? record.runId,
       started,
       status: workflowStatus(record.status),
       ...(eagerWorkflowTask ? { eagerWorkflowTask } : {}),

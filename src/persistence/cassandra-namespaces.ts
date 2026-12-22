@@ -17,6 +17,8 @@ import { temporal } from '../temporal-proto.js';
 import type { CassandraConnection } from './cassandra.js';
 import { cassandraInt64 } from './cassandra-int64.js';
 import { isDeletedNamespaceRename } from './deleted-namespace-name.js';
+import { CassandraNamespaceIdConflictError } from '../error-definitions.js';
+
 
 const NAMESPACE_METADATA_READ_CONCURRENCY = 16;
 
@@ -412,12 +414,7 @@ export interface CassandraNamespaceStoreOptions {
   updateRetries?: number;
 }
 
-export class CassandraNamespaceIdConflictError extends Error {
-  constructor(readonly id: string, readonly existingName: string, readonly requestedName: string) {
-    super(`Cassandra namespace ID ${id} is already assigned to ${existingName}`);
-    this.name = 'CassandraNamespaceIdConflictError';
-  }
-}
+export { CassandraNamespaceIdConflictError } from '../error-definitions.js';
 
 export class CassandraNamespaceStore {
   private readonly localClusterName: string;

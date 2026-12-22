@@ -9,11 +9,11 @@ import type { GrpcServers } from './grpc-services.js';
 function bindGrpcServer(
   target: Server,
   bindAddress: string,
-  credentials: ReturnType<typeof grpcServerCredentials>,
+  credentials: typeof grpcServerCredentials,
   description: string,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    target.bindAsync(bindAddress, credentials, (error, boundPort) => {
+    target.bindAsync(bindAddress, credentials(), (error, boundPort) => {
       if (error) {
         reject(new Error(`${description} could not listen on ${bindAddress}: ${error.message}`));
         return;
@@ -58,23 +58,23 @@ export async function startListeners(deps: ListenerDependencies): Promise<Promis
   const { roles } = config;
   const listenerStartups: Promise<void>[] = [];
   if (roles.runsFrontend) {
-    listenerStartups.push(bindGrpcServer(grpcServers.frontend, config.frontendAddress, grpcServerCredentials(),
+    listenerStartups.push(bindGrpcServer(grpcServers.frontend, config.frontendAddress, grpcServerCredentials,
       'Temporal TypeScript API'));
   }
   if (roles.runsInternalHistoryApi) {
-    listenerStartups.push(bindGrpcServer(grpcServers.historyApi, config.history.serviceAddress, grpcInternalServerCredentials(),
+    listenerStartups.push(bindGrpcServer(grpcServers.historyApi, config.history.serviceAddress, grpcInternalServerCredentials,
       'Temporal TypeScript internal History API'));
   }
   if (roles.runsMatching) {
-    listenerStartups.push(bindGrpcServer(grpcServers.matching, config.matching.address, grpcInternalServerCredentials(),
+    listenerStartups.push(bindGrpcServer(grpcServers.matching, config.matching.address, grpcInternalServerCredentials,
       'Temporal TypeScript Matching service'));
   }
   if (roles.runsHistoryService) {
-    listenerStartups.push(bindGrpcServer(grpcServers.history, config.history.address, grpcInternalServerCredentials(),
+    listenerStartups.push(bindGrpcServer(grpcServers.history, config.history.address, grpcInternalServerCredentials,
       'Temporal TypeScript History service'));
   }
   if (roles.runsAdminService) {
-    listenerStartups.push(bindGrpcServer(grpcServers.admin, config.adminAddress, grpcInternalServerCredentials(),
+    listenerStartups.push(bindGrpcServer(grpcServers.admin, config.adminAddress, grpcInternalServerCredentials,
       'Temporal TypeScript Admin service'));
   }
   if (roles.runsHttpIngress) {
@@ -87,10 +87,12 @@ export async function startListeners(deps: ListenerDependencies): Promise<Promis
       console.log(`Temporal TypeScript service health endpoint listening on http://${host}:${port}/healthz`);
     }));
   }
-  listenerStartups.push(listenHttpServer(metricsServer, metricsConfig.port, metricsConfig.host,
-    'Prometheus metrics endpoint').then(() => {
-    console.log(`Prometheus metrics endpoint listening on http://${metricsConfig.host}:${metricsConfig.port}/metrics`);
-  }));
+  if (metricsConfig.enabled !== false) {
+    listenerStartups.push(listenHttpServer(metricsServer, metricsConfig.port, metricsConfig.host,
+      'Prometheus metrics endpoint').then(() => {
+      console.log(`Prometheus metrics endpoint listening on http://${metricsConfig.host}:${metricsConfig.port}/metrics`);
+    }));
+  }
   return (await Promise.allSettled(listenerStartups))
     .filter((result): result is PromiseRejectedResult => result.status === 'rejected');
 }

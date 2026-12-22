@@ -37,6 +37,7 @@ import {
   type ActivityTaskPollRequest,
   type DispatchNexusTaskResponse,
   type DispatchWorkerCommandResponse,
+  type EmptyMessage,
   type FrontendPollResponse,
   type GetTaskQueuePartitionDiagnosticsResponse,
   type GetTaskQueueTasksResponse,
@@ -51,6 +52,7 @@ import {
   type NexusResponse,
   type NexusTaskPollRequest,
   type NexusTaskPollResponse,
+  type SyncTaskQueueTaskRequest,
   type TaskPollRequest,
   type WorkflowTaskPollRequest,
 } from './matching-rpc-types.js';
@@ -90,6 +92,7 @@ function matchingPollResponseHasTask(
 
 const partitionOwnerCacheTtlMs = 1_000;
 const partitionOwnerCacheMaxEntries = 10_000;
+const defaultUnaryDeadlineMs = 10_000;
 // Must cover the server-side worker-command timeout (at most 30 s) plus transport overhead.
 const workerCommandDeadlineGraceMs = 5_000;
 // A started task that arrives after its fan-out poll settled is handed to the next poll of the same
@@ -139,6 +142,10 @@ export class TemporalMatchingClient implements MatchingPollClient {
   private readonly activePollers = new Map<string, Map<string, Map<string, Set<string>>>>();
   private readonly cancelledPollers = new Set<string>();
   private readonly partitionOwnerCache = new Map<string, { owners: MatchingPartitionOwner[]; expiresAt: number }>();
+  private localTaskSync?: {
+    address: string;
+    sync: (request: SyncTaskQueueTaskRequest) => Promise<EmptyMessage>;
+  };
   private readonly lateTaskResponses = new Map<string, LateTaskResponse[]>();
   private readonly lateTaskReceivers = new Map<string, Set<(response: MatchingPollResponse) => boolean>>();
   private lateTaskResponseCleanupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -147,6 +154,11 @@ export class TemporalMatchingClient implements MatchingPollClient {
     this.bootstrapAddresses = [...new Set((typeof address === 'string' ? [address] : [...address])
       .map(value => value.trim()).filter(Boolean))];
     if (this.bootstrapAddresses.length === 0) throw new Error('At least one Matching target address is required');
+  }
+
+  /** Routes task snapshots to the matching service listening at this address in the same process. */
+  setLocalTaskSync(address: string, sync: (request: SyncTaskQueueTaskRequest) => Promise<EmptyMessage>): void {
+    this.localTaskSync = { address, sync };
   }
 
   async pollWorkflowTaskQueue(
@@ -928,6 +940,20 @@ export class TemporalMatchingClient implements MatchingPollClient {
     deadlineMs?: number,
   ): Promise<MatchingRpcResponse<M> | undefined> {
     if (cancelled()) return Promise.resolve(undefined);
+    const local = this.localTaskSync;
+    if (methodName === 'syncTaskQueueTask' && local?.address === targetAddress) {
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new RpcError(status.DEADLINE_EXCEEDED, 'Deadline exceeded')),
+          deadlineMs ?? (longPoll ? this.timeoutMs : defaultUnaryDeadlineMs));
+        Promise.resolve().then(() => local.sync(request as SyncTaskQueueTaskRequest)).then(result => {
+          clearTimeout(timeout);
+          resolve(result as MatchingRpcResponse<M>);
+        }, error => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+      });
+    }
     const method = matchingServiceDefinition[methodName] as MatchingMethodDefinition;
     return new Promise((resolve, reject) => {
       let clientLease: AddressedGrpcClientLease<Client>;
@@ -952,7 +978,7 @@ export class TemporalMatchingClient implements MatchingPollClient {
           method.requestSerialize as (value: MatchingRpcRequest<M>) => Buffer,
           method.responseDeserialize as (value: Buffer) => MatchingRpcResponse<M>,
           request,
-          { deadline: Date.now() + (deadlineMs ?? (longPoll ? this.timeoutMs : 10_000)) },
+          { deadline: Date.now() + (deadlineMs ?? (longPoll ? this.timeoutMs : defaultUnaryDeadlineMs)) },
           (error, response) => {
             completed = true;
             clientLease.release();

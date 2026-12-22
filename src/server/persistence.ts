@@ -25,6 +25,7 @@ import { connectMySqlMatchingTaskStore } from '../matching/mysql-matching-task-s
 import type { CassandraMatchingTaskStore } from '../matching/cassandra-matching-task-store.js';
 import { HistoryShardRequestRouter } from '../transport/history-shard-router.js';
 import type { ServerConfig } from './config.js';
+import type { RegisterStartupCleanup } from './startup-resources.js';
 
 /**
  * Loads the Cassandra persistence modules. They need the optional package cassandra-driver; without it this fails with
@@ -68,6 +69,7 @@ export async function openHistoryPersistence(
   config: ServerConfig,
   dynamicConfig: WorkflowTaskCompletionPaginationConfigProvider,
   prometheusMetrics: PrometheusRpcMetrics,
+  registerCleanup?: RegisterStartupCleanup,
 ): Promise<HistoryPersistence> {
   const { serviceRole, persistence, visibility, cluster, history, roles } = config;
   const matchingTaskOutboxMode = serviceRole === 'history' || serviceRole === 'all'
@@ -78,6 +80,7 @@ export async function openHistoryPersistence(
     : new SQLiteEventStore(persistence.databasePath, cluster.name, cluster.initialFailoverVersion,
       cluster.failoverVersionIncrement, matchingTaskOutboxMode, history.shardCount,
       undefined, undefined, workflowVisibilityOutboxMode, visibility.projectionTarget);
+  if (sqliteStore) registerCleanup?.(() => sqliteStore.close());
   const usesCassandraPrimary = persistence.driver === 'cassandra' && serviceRole !== 'api' && serviceRole !== 'matching';
   const cassandra = persistence.cassandraHistoryShadowWriteEnabled || usesCassandraPrimary
     ? await loadCassandraPersistence()
@@ -86,6 +89,7 @@ export async function openHistoryPersistence(
     ? await cassandra.CassandraConnection.connect(cassandra.cassandraConnectionConfigFromEnvironment(),
       { initializeHistorySchema: true })
     : undefined;
+  if (cassandraHistoryConnection) registerCleanup?.(() => cassandraHistoryConnection.close());
   const cassandraHistoryStore = cassandra && cassandraHistoryConnection
     ? new cassandra.CassandraHistoryStore(cassandraHistoryConnection)
     : undefined;
@@ -100,6 +104,7 @@ export async function openHistoryPersistence(
       failoverVersionIncrement: cluster.failoverVersionIncrement,
     })
     : undefined;
+  if (cassandraPrimaryStore) registerCleanup?.(() => cassandraPrimaryStore.close());
   let sqlStore: PostgresHistoryExecutionStore | undefined;
   if (serviceRole !== 'api' && serviceRole !== 'matching' &&
     (persistence.driver === 'postgres' || persistence.driver === 'mysql')) {
@@ -119,8 +124,12 @@ export async function openHistoryPersistence(
       sqlStore = persistence.driver === 'postgres'
         ? await PostgresHistoryExecutionStore.connect(persistence.databaseUrl!, sqlStoreOptions)
         : await connectMySqlHistoryExecutionStore(persistence.databaseUrl!, sqlStoreOptions);
+      if (sqlStore) {
+        const openedStore = sqlStore;
+        registerCleanup?.(() => openedStore.close());
+      }
     } catch (error) {
-      await cassandraHistoryConnection?.close();
+      if (!registerCleanup) await cassandraHistoryConnection?.close();
       throw error;
     }
   }
@@ -163,11 +172,13 @@ export async function prepareHistoryData(
   config: ServerConfig,
   asyncStore: NativeAsyncEventStore | undefined,
   prometheusMetrics: PrometheusRpcMetrics,
+  registerCleanup?: RegisterStartupCleanup,
 ): Promise<HistoryData> {
   const { visibility } = config;
   const historyShardRouter = config.persistence.driver !== 'sqlite' && config.roles.runsInternalHistoryApi && asyncStore
     ? new HistoryShardRequestRouter(asyncStore)
     : undefined;
+  if (historyShardRouter) registerCleanup?.(() => historyShardRouter.close());
   await asyncStore?.ensureNamespace({
     // Cassandra stores namespace IDs as UUIDs. Other drivers retain the established `default` ID.
     id: config.persistence.driver === 'cassandra' ? randomUUID() : 'default',
@@ -210,6 +221,7 @@ export async function openMatchingPersistence(
   config: ServerConfig,
   cassandraPrimaryStore: CassandraPrimaryHistoryRuntime | undefined,
   prometheusMetrics: PrometheusRpcMetrics,
+  registerCleanup?: RegisterStartupCleanup,
 ): Promise<MatchingPersistence> {
   const { serviceRole, persistence, matching } = config;
   const historyShardCount = config.history.shardCount;
@@ -237,11 +249,15 @@ export async function openMatchingPersistence(
             address: matching.advertiseAddress,
           })
     : undefined;
+  if (matchingTaskQueueStore) registerCleanup?.(() => matchingTaskQueueStore.close());
   const uninstrumentedCassandraMatchingTaskReader = cassandra && cassandraPrimaryStore &&
     !(matchingTaskQueueStore instanceof cassandra.CassandraMatchingTaskStore)
     ? await cassandra.CassandraMatchingTaskStore.connectReader(cassandra.cassandraConnectionConfigFromEnvironment(),
       historyShardCount)
     : undefined;
+  if (uninstrumentedCassandraMatchingTaskReader) {
+    registerCleanup?.(() => uninstrumentedCassandraMatchingTaskReader.close());
+  }
   const instrumentedMatchingTaskQueueStore = matchingTaskQueueStore && instrumentStoreLatency(
     matchingTaskQueueStore,
     (operation, seconds, failed) => prometheusMetrics.recordMatchingPersistenceOperation(operation, seconds, failed),

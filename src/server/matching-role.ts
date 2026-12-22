@@ -8,6 +8,11 @@ import type { AsyncMatchingTaskStore } from '../matching/matching-task-store.js'
 import { TemporalMatchingRpcService } from '../matching/matching-rpc-service.js';
 import type { NativeAsyncEventStore } from '../persistence/store.js';
 import type { PrometheusRpcMetrics } from '../transport/metrics.js';
+import { status } from '@grpc/grpc-js';
+import { asServiceError } from '../transport/grpc.js';
+import { isLoopbackHost } from '../transport/network-address.js';
+import { matchingServiceDefinition } from '../transport/proto-service.js';
+import { canUseInProcessInternalCalls } from '../transport/security.js';
 import type { ServerConfig } from './config.js';
 import type { ServiceClients } from './service-clients.js';
 
@@ -22,6 +27,33 @@ export function createMatchingRpcService(
   return (serviceRole === 'matching' || serviceRole === 'all') && matchingTaskQueue && historyClient
     ? new TemporalMatchingRpcService(matchingTaskQueue, historyClient, 50_000, matchingForwardClient, prometheusMetrics)
     : undefined;
+}
+
+/** Connects local task delivery when the all-in-one server owns its loopback listener. */
+export function connectLocalMatchingTaskSync(
+  config: ServerConfig,
+  clients: ServiceClients,
+  service: TemporalMatchingRpcService | undefined,
+  metrics: PrometheusRpcMetrics,
+): void {
+  if (config.serviceRole !== 'all' || !clients.matchingClient || !service || !canUseInProcessInternalCalls()) return;
+  const { address, advertiseAddress } = config.matching;
+  const portSeparator = address.lastIndexOf(':');
+  if (address !== advertiseAddress || portSeparator < 0 || !isLoopbackHost(address.slice(0, portSeparator))) return;
+  const path = matchingServiceDefinition.syncTaskQueueTask!.path;
+  const [, serviceName, methodName] = path.split('/');
+  clients.matchingClient.setLocalTaskSync(address, async request => {
+    const finish = metrics.begin(serviceName!, methodName!);
+    try {
+      const result = await service.syncTaskQueueTask(request);
+      finish(status.OK);
+      return result;
+    } catch (error) {
+      const failure = asServiceError(error, path);
+      finish(failure.code);
+      throw failure;
+    }
+  });
 }
 
 /** Copies every outstanding task snapshot into a task store that has never been bootstrapped. */

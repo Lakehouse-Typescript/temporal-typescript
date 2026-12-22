@@ -20,6 +20,12 @@ import {
   defaultScheduleSpecMaxIterations,
   maximumScheduleSpecMaxIterations,
 } from './schedule-engine.js';
+import {
+  WorkflowTaskCompletionBufferLostError,
+  WorkflowTaskCompletionBufferSizeExceededError,
+  WorkflowTaskCompletionInvalidPageError,
+} from '../error-definitions.js';
+
 
 const maximumWorkflowTaskCompletionPages = 1_024;
 const paginationBufferSweepIntervalMs = 30_000;
@@ -76,26 +82,11 @@ interface BufferedTaskCompletion {
   state: 'buffered' | 'detached';
 }
 
-export class WorkflowTaskCompletionBufferLostError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'WorkflowTaskCompletionBufferLostError';
-  }
-}
+export { WorkflowTaskCompletionBufferLostError } from '../error-definitions.js';
 
-export class WorkflowTaskCompletionBufferSizeExceededError extends Error {
-  constructor() {
-    super('workflow task completion buffer size exceeds the per-workflow limit');
-    this.name = 'WorkflowTaskCompletionBufferSizeExceededError';
-  }
-}
+export { WorkflowTaskCompletionBufferSizeExceededError } from '../error-definitions.js';
 
-export class WorkflowTaskCompletionInvalidPageError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'WorkflowTaskCompletionInvalidPageError';
-  }
-}
+export { WorkflowTaskCompletionInvalidPageError } from '../error-definitions.js';
 
 export interface MergedWorkflowTaskCompletionPages {
   commands: Command[];

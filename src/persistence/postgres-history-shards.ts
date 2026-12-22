@@ -10,6 +10,7 @@ import {
 } from '../history/history-shards.js';
 import { HistoryShardLeaseRefreshLogger } from './history-shard-lease-logging.js';
 import { createPostgresPool, withPostgresTransaction } from './postgres.js';
+import type { HistoryShardRange } from './store.js';
 
 interface HistoryShardRow {
   shard_id: string | number;
@@ -151,18 +152,25 @@ export class PostgresHistoryShardCoordinator {
   async ownsAnyShard(): Promise<boolean> {
     if (this.closed || this.leases.size === 0) return false;
     const now = Date.now();
-    const result = this.serviceAddress
-      ? await this.pool.query<HistoryShardRow>(`SELECT shards.shard_id, shards.range_id, shards.owner_id, shards.lease_until,
+    const sql = this.serviceAddress
+      ? `SELECT shards.shard_id, shards.range_id, shards.owner_id, shards.lease_until,
           hosts.lease_until AS host_lease_until
         FROM history_shards AS shards JOIN history_hosts AS hosts
           ON hosts.owner_id = shards.owner_id AND hosts.instance_id = $3 AND hosts.lease_until > $2
-        WHERE shards.owner_id = $1 AND shards.lease_until > $2`, [this.ownerId, now, this.ownerInstanceId])
-      : await this.pool.query<HistoryShardRow>(`SELECT shard_id, range_id, owner_id, lease_until
-        FROM history_shards WHERE owner_id = $1 AND lease_until > $2`, [this.ownerId, now]);
-    const verifiedAt = Date.now();
-    return !this.closed && result.rows.some(row => Number(row.lease_until) > verifiedAt &&
+        WHERE shards.owner_id = $1 AND shards.lease_until > $2`
+      : `SELECT shard_id, range_id, owner_id, lease_until
+        FROM history_shards WHERE owner_id = $1 AND lease_until > $2`;
+    const values = this.serviceAddress ? [this.ownerId, now, this.ownerInstanceId] : [this.ownerId, now];
+    const isOwned = (row: HistoryShardRow, verifiedAt: number): boolean => Number(row.lease_until) > verifiedAt &&
       (!this.serviceAddress || Number(row.host_lease_until) > verifiedAt) &&
-      this.leases.get(Number(row.shard_id)) === Number(row.range_id));
+      this.leases.get(Number(row.shard_id)) === Number(row.range_id);
+    const first = await this.pool.query<HistoryShardRow>(`${sql} LIMIT 1`, values);
+    if (this.closed || !first.rows.length) return false;
+    if (isOwned(first.rows[0]!, Date.now())) return true;
+    // A stale first lease can coexist with another shard that is still owned.
+    const remaining = await this.pool.query<HistoryShardRow>(sql, values);
+    const verifiedAt = Date.now();
+    return !this.closed && remaining.rows.some(row => isOwned(row, verifiedAt));
   }
 
   async isClusterLeader(): Promise<boolean> {
@@ -177,6 +185,10 @@ export class PostgresHistoryShardCoordinator {
   }
 
   async ownedShardIds(): Promise<number[]> {
+    return (await this.ownedShardRanges()).map(range => range.shardId);
+  }
+
+  async ownedShardRanges(): Promise<HistoryShardRange[]> {
     if (this.closed || this.leases.size === 0) return [];
     const now = Date.now();
     const result = this.serviceAddress
@@ -193,7 +205,7 @@ export class PostgresHistoryShardCoordinator {
     return result.rows.filter(row => Number(row.lease_until) > verifiedAt &&
       (!this.serviceAddress || Number(row.host_lease_until) > verifiedAt) &&
       row.owner_id === this.ownerId && this.leases.get(Number(row.shard_id)) === Number(row.range_id))
-      .map(row => Number(row.shard_id));
+      .map(row => ({ shardId: Number(row.shard_id), rangeId: Number(row.range_id) }));
   }
 
   async getShardOwnerAddress(shardId: number): Promise<string | undefined> {
@@ -227,9 +239,9 @@ export class PostgresHistoryShardCoordinator {
     if (this.closed) {
       throw new HistoryShardOwnershipLostError(shardId);
     }
-    const now = Date.now();
     const result = await client.query<HistoryShardRow>(`SELECT shard_id, range_id, owner_id, lease_until
       FROM history_shards WHERE shard_id = $1 FOR UPDATE`, [shardId]);
+    const now = Date.now();
     const row = result.rows[0];
     if (!row || Number(row.lease_until) <= now) {
       this.leases.delete(shardId);
@@ -255,9 +267,11 @@ export class PostgresHistoryShardCoordinator {
         WHERE owner_id = $1 AND lease_until > $2`, [row.owner_id, now]);
       if (owner.rowCount !== 1) throw new HistoryShardOwnershipLostError(shardId, row.owner_id);
     }
-    const leaseUntil = Math.max(Number(row.lease_until), now + this.leaseMs);
-    await client.query(`UPDATE history_shards SET lease_until = $1
-      WHERE shard_id = $2 AND range_id = $3 AND owner_id = $4`, [leaseUntil, shardId, row.range_id, row.owner_id]);
+    // Background refresh usually keeps the lease fresh. Renew here only as it approaches expiry.
+    if (Number(row.lease_until) <= now + this.leaseMs / 2) {
+      await client.query(`UPDATE history_shards SET lease_until = $1
+        WHERE shard_id = $2 AND range_id = $3 AND owner_id = $4`, [now + this.leaseMs, shardId, row.range_id, row.owner_id]);
+    }
     if (locallyOwned) this.leases.set(shardId, Number(row.range_id));
     return locallyOwned;
   }

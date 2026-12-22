@@ -273,14 +273,21 @@ export class TemporalServerVersionChecker {
       timestamp: String(BigInt(Date.now()) * 1_000_000n),
       sdkInfo,
     };
+    let connectionFailed = false;
     try {
-      const response = await fetch(versionCheckUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(request),
-        redirect: 'error',
-        signal: controller.signal,
-      });
+      let response: Response;
+      try {
+        response = await fetch(versionCheckUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+          redirect: 'error',
+          signal: controller.signal,
+        });
+      } catch (error) {
+        connectionFailed = true;
+        throw error;
+      }
       if (response.status !== 200) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(`Version check returned HTTP ${response.status}`);
@@ -303,7 +310,11 @@ export class TemporalServerVersionChecker {
       const now = monotonicNow();
       if (!this.closed && (this.lastFailureLogAt === undefined || now - this.lastFailureLogAt >= versionCheckIntervalMs)) {
         this.lastFailureLogAt = now;
-        console.warn('Temporal server version check failed; keeping the saved version information');
+        if (connectionFailed) {
+          console.debug('Temporal server version service is unavailable; keeping the saved version information');
+        } else {
+          console.warn('Temporal server version check failed; keeping the saved version information');
+        }
       }
     } finally {
       clearTimeout(timeout);

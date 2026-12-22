@@ -14,7 +14,11 @@ import {
 import { createPostgresPool, ensurePostgresColumns, withPostgresTransaction } from '../persistence/postgres.js';
 import {
   allocateMatchingTaskPass,
+  MatchingFairnessProbeCache,
+  matchingFairCandidates,
+  matchingFairnessCandidatePageSize,
   isValidMatchingTaskFairnessWeight,
+  matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
   matchingTaskFairnessWeight,
@@ -155,6 +159,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
   private readonly ownsPool: boolean;
   private readonly historyShardCount: number;
   private readonly taskQueueChanges = new MatchingTaskQueueChangeNotifier();
+  private readonly fairnessProbes = new MatchingFairnessProbeCache();
   private notificationPool: Pool | undefined = undefined;
   private notificationClient: PoolClient | undefined = undefined;
   private notificationReconnectTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -1129,6 +1134,8 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
     }
     if (query.partitionIds?.length === 0) return { candidates: [] };
     const selectedPartitionIds = query.partitionIds === undefined ? undefined : [...new Set(query.partitionIds)];
+    if (query.orderByFifo && query.after?.afterFairnessKey) throw new Error('FIFO cursors cannot skip fairness keys');
+    const order = query.orderByFifo ? 'priority_key, created_at, id' : 'priority_key, fairness_key, created_at, id';
     let resultRows: Array<Record<string, unknown>>;
     if (query.preferOrderedScan) {
       const values: unknown[] = [];
@@ -1147,15 +1154,16 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
             : '';
         let afterFilter = '';
         if (query.after) {
-          afterFilter = `AND (priority_key, fairness_key, created_at, id) > ` +
-            `(${add(query.after.priorityKey)}, ${add(query.after.fairnessKey)}, ` +
-            `${add(query.after.createdAt)}, ${add(query.after.taskId)})`;
+          const cursor = [add(query.after.priorityKey)];
+          if (!query.orderByFifo) cursor.push(add(query.after.fairnessKey));
+          if (!query.after.afterFairnessKey) cursor.push(add(query.after.createdAt), add(query.after.taskId));
+          afterFilter = `AND (${query.after.afterFairnessKey ? 'priority_key, fairness_key' : order}) > (${cursor.join(', ')})`;
         }
         const limit = add(boundedLimit);
         return `SELECT * FROM (SELECT ${matchingCandidateTaskColumns} FROM matching_tasks
           WHERE poll_namespace_id = ${namespaceId} AND task_queue = ${taskQueue} AND task_kind = ${kind}
             ${stateFilter(add)} ${partitionFilter} ${afterFilter}
-          ORDER BY priority_key, fairness_key, created_at, id LIMIT ${limit}) AS ${alias}`;
+          ORDER BY ${order} LIMIT ${limit}) AS ${alias}`;
       };
       const queued = branch(parameter => `AND state = 'queued' AND available_at <= ${parameter(now)}`,
         'queued_candidates');
@@ -1163,7 +1171,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         `AND available_at <= ${parameter(now)}`, 'expired_candidates');
       const outerLimit = add(boundedLimit);
       const result = await this.pool.query(`SELECT * FROM (${queued} UNION ALL ${expired}) AS matching_candidates
-        ORDER BY priority_key, fairness_key, created_at, id LIMIT ${outerLimit}`, values);
+        ORDER BY ${order} LIMIT ${outerLimit}`, values);
       resultRows = result.rows as Array<Record<string, unknown>>;
     } else {
       const values: unknown[] = [query.namespaceId, query.taskQueue, query.kind, now];
@@ -1174,23 +1182,28 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
           : '';
       let afterFilter = '';
       if (query.after) {
-        const cursorStart = values.length + 1;
-        values.push(query.after.priorityKey, query.after.fairnessKey, query.after.createdAt, query.after.taskId);
-        afterFilter = `AND (priority_key, fairness_key, created_at, id) > ` +
-          `($${cursorStart}, $${cursorStart + 1}, $${cursorStart + 2}, $${cursorStart + 3})`;
+        const cursor = [`$${values.push(query.after.priorityKey)}`];
+        if (!query.orderByFifo) cursor.push(`$${values.push(query.after.fairnessKey)}`);
+        if (!query.after.afterFairnessKey) {
+          cursor.push(`$${values.push(query.after.createdAt)}`, `$${values.push(query.after.taskId)}`);
+        }
+        afterFilter = `AND (${query.after.afterFairnessKey ? 'priority_key, fairness_key' : order}) > (${cursor.join(', ')})`;
       }
       values.push(boundedLimit);
       const result = await this.pool.query(`SELECT ${matchingCandidateTaskColumns} FROM matching_tasks
         WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
           AND ((state = 'queued' AND available_at <= $4) OR
             (state = 'leased' AND lease_until <= $4 AND available_at <= $4)) ${partitionFilter} ${afterFilter}
-        ORDER BY priority_key, fairness_key, created_at, id LIMIT $${values.length}`, values);
+        ORDER BY ${order} LIMIT $${values.length}`, values);
       resultRows = result.rows as Array<Record<string, unknown>>;
     }
     const rows = resultRows.map(row => taskRow(row));
     const last = rows.at(-1);
     return {
       candidates: rows.map(row => toLeasedTask(row, 'eligibility-check', 'matching', now + 60_000, row.attempt + 1)),
+      ...(query.includeCursors ? { cursors: rows.map(row => ({
+        priorityKey: row.priority_key, fairnessKey: row.fairness_key, createdAt: row.created_at, taskId: row.id,
+      })) } : {}),
       ...(last ? { nextCursor: {
         priorityKey: last.priority_key,
         fairnessKey: last.fairness_key,
@@ -1202,6 +1215,17 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
 
   async leaseTask(options: MatchingTaskLeaseOptions): Promise<LeasedTask | undefined> {
     if (options.candidateIds?.length === 0) return undefined;
+    if (options.queueConfig.fairnessEnabled === true && options.candidateIds === undefined) {
+      if (options.partitionId === undefined) return undefined;
+      const query: MatchingTaskCandidatePageQuery = { namespaceId: options.namespaceId, taskQueue: options.taskQueue,
+        kind: options.kind, limit: matchingFairnessCandidatePageSize, partitionId: options.partitionId };
+      const first = await this.listCandidatePage(query);
+      const collected = await matchingFairCandidates(query, first, probe => this.listCandidatePage(probe), this.fairnessProbes.get(query));
+      this.fairnessProbes.set(query, collected.probes);
+      const page = collected.page;
+      if (!page.candidates.length) return undefined;
+      options = { ...options, candidateIds: page.candidates.map(candidate => candidate.id) };
+    }
     const now = Date.now();
     return this.transaction(async client => {
       if (!await this.ensureNamespaceActiveInsideTransaction(client, options.namespaceId)) return undefined;
@@ -1289,11 +1313,13 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
       const candidateIdFilter = candidateIds
         ? `AND id = ANY($${candidateValues.push(candidateIds)}::text[])`
         : '';
+      const order = options.queueConfig.fairnessEnabled !== true && options.partitionId !== undefined
+        ? 'priority_key, created_at, id' : 'priority_key, fairness_key, created_at, id';
       const rows = await client.query(`SELECT * FROM matching_tasks
         WHERE poll_namespace_id = $1 AND task_queue = $2 AND task_kind = $3
           AND ((state = 'queued' AND available_at <= $4) OR
             (state = 'leased' AND lease_until <= $4 AND available_at <= $4)) ${partitionFilter} ${candidateIdFilter}
-        ORDER BY priority_key, fairness_key, created_at, id
+        ORDER BY ${order}
         LIMIT 512 FOR UPDATE SKIP LOCKED`, candidateValues);
       const eligible: Array<{ row: MatchingTaskRow; leaseMs: number }> = [];
       for (const rawRow of rows.rows) {
@@ -1386,8 +1412,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         } else {
           const scored = groups.map(item => ({
             ...item,
-            virtualFinish: Math.max(activeVirtualTime, item.virtualFinish) +
-              item.initialVirtualFinishOffset + 1 / item.weight,
+            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item, fairnessEnabled),
           })).sort((left, right) => left.virtualFinish - right.virtualFinish ||
             compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
             left.row.created_at - right.row.created_at || compareStringsOrdinal(left.row.id, right.row.id));
@@ -1713,6 +1738,9 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         WHERE state = 'leased'`);
       await client.query(`CREATE INDEX IF NOT EXISTS matching_tasks_ready_order
         ON matching_tasks(poll_namespace_id, task_queue, task_kind, priority_key, fairness_key, created_at, id)
+        WHERE state = 'queued'`);
+      await client.query(`CREATE INDEX IF NOT EXISTS matching_tasks_ready_fifo
+        ON matching_tasks(poll_namespace_id, task_queue, task_kind, priority_key, created_at, id)
         WHERE state = 'queued'`);
       await client.query(`CREATE INDEX IF NOT EXISTS matching_tasks_admin_queue
         ON matching_tasks(poll_namespace_id, task_queue, task_kind, subqueue_index, task_pass, temporal_task_id)`);

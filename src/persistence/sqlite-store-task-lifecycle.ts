@@ -82,10 +82,31 @@ export type SQLiteTaskLifecycleStoreHost = Pick<SQLiteEventStoreHost,
 >;
 
 export class SQLiteTaskLifecycleStore {
+  private lastLeasedUnroutedTask: { namespaceId: string; kind: NewTask['kind'] } | undefined;
+
   constructor(private readonly host: SQLiteTaskLifecycleStoreHost) {}
 
   leaseTask(namespaceId: string, taskQueue: string, kind: NewTask['kind'], owner: string, leaseMs: number): LeasedTask | undefined {
     if (!this.host.isHistoryShardOwner()) return undefined;
+    const unrouted = taskQueue === '' && kind !== 'worker-command';
+    const recentlyLeased = unrouted && this.lastLeasedUnroutedTask?.namespaceId === namespaceId &&
+      this.lastLeasedUnroutedTask.kind === kind;
+    if (unrouted && !recentlyLeased) {
+      // Avoid taking a write lock for empty background queues. The transaction still selects
+      // and validates the task whenever this read finds a possible lease.
+      const now = Date.now();
+      // Search leases by expiry so unexpired leases do not require scanning the queue.
+      const due = this.host.statement(`SELECT 1 FROM tasks AS task
+        WHERE task.poll_namespace_id = ? AND task.task_queue = '' AND task.task_kind = ?
+          AND task.state = 'queued' AND task.available_at <= ?
+        UNION ALL
+        SELECT 1 FROM tasks AS task INDEXED BY tasks_queue_leases
+        WHERE task.poll_namespace_id = ? AND task.task_queue = '' AND task.task_kind = ?
+          AND task.state = 'leased' AND task.lease_until <= ? AND task.available_at <= ?
+          AND (task.task_kind NOT IN ('workflow', 'activity') OR task.started_event_id IS NULL)
+        LIMIT 1`).get(namespaceId, kind, now, namespaceId, kind, now, now);
+      if (!due) return undefined;
+    }
     const transaction = this.host.db.transaction(() => {
       const now = Date.now();
       const isUnroutedWorkerCommand = taskQueue === '' && kind === 'worker-command';
@@ -105,6 +126,9 @@ export class SQLiteTaskLifecycleStore {
         : '';
       const token = randomBytes(32).toString('base64url');
       const leaseUntil = now + leaseMs;
+      const order = kind === 'timer' || kind === 'timeout'
+        ? 'task.available_at ASC, task.created_at ASC, task.temporal_task_id ASC, task.id ASC'
+        : 'task.created_at ASC, task.id ASC';
       const leased = this.host.statement(`
         UPDATE tasks
         SET state = 'leased', task_token = ?, lease_owner = ?, lease_until = ?, attempt = attempt + 1,
@@ -118,7 +142,7 @@ export class SQLiteTaskLifecycleStore {
             AND EXISTS (SELECT 1 FROM namespaces WHERE namespaces.id = task.namespace_id
               AND namespaces.state IN (1, 2) AND namespaces.active_cluster_name = ?)
             ${pausedWorkflowPredicate}
-          ORDER BY task.created_at ASC
+          ORDER BY ${order}
           LIMIT 1
         ) AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?
           AND (task_kind NOT IN ('workflow', 'activity') OR started_event_id IS NULL)))
@@ -128,7 +152,13 @@ export class SQLiteTaskLifecycleStore {
       this.host.recordTaskQueueMetricEvent(namespaceId, taskQueue, kind, 'dispatch', now, leased.priority_key, leased.id);
       return leasedTask(leased);
     });
-    return transaction.immediate();
+    const leased = transaction.immediate();
+    if (unrouted) {
+      // Consecutive leases from the same queue can skip the read until a lease finds no work.
+      if (!leased) this.lastLeasedUnroutedTask = undefined;
+      else if (!recentlyLeased) this.lastLeasedUnroutedTask = { namespaceId, kind };
+    }
+    return leased;
   }
 
   leaseTaskAndAppendHistory(

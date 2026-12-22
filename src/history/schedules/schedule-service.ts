@@ -29,6 +29,7 @@ import {
   createScheduleComputeBudget,
   jitteredScheduleTime,
   normalizeScheduleSpec,
+  skipExpiredIntervalPrefix,
   type ScheduleComputeBudget,
   ScheduleComputeLimitError,
 } from '../schedule-engine.js';
@@ -80,6 +81,8 @@ import {
   searchAttributeTypesWithAliases,
 } from '../../search-attribute-aliases.js';
 import {
+  isVisibilityMembershipType,
+  negateVisibilityQueryExpression,
   parseVisibilityOrderBy,
   parseVisibilityQueryExpression,
   tokenizeText,
@@ -823,6 +826,44 @@ export class ScheduleService {
           if (await this.persistScheduleUpdate(delayed, record.conflictToken)) processed++;
           continue;
         }
+        if (!processingBufferedTime && missedCatchupWindow && schedule.spec) {
+          const cutoff = scheduleTimeNow - catchupWindow;
+          const seed = `${record.namespaceId}-${record.scheduleId}`;
+          const prefix = skipExpiredIntervalPrefix(schedule.spec, scheduledTime, cutoff);
+          let missed = prefix?.count ?? 0;
+          let next = prefix ? prefix.next : scheduledTime;
+          let actionTime = next === scheduledTime ? scheduledActionTime : undefined;
+          // Calendars and overlapping intervals are advanced in bounded batches.
+          // Keep the cursor at the first occurrence that can still be started.
+          for (let examined = 0; next !== undefined && examined < 256; examined++) {
+            const following = this.nextScheduleTime(schedule.spec, next);
+            actionTime ??= jitteredScheduleTime(schedule.spec, next, following, seed);
+            if (actionTime >= cutoff) break;
+            missed++;
+            next = following;
+            actionTime = undefined;
+          }
+          if (next !== undefined && actionTime === undefined) {
+            actionTime = jitteredScheduleTime(
+              schedule.spec, next, this.nextScheduleTime(schedule.spec, next), seed,
+            );
+          }
+          info.missedCatchupWindow = Number(info.missedCatchupWindow ?? 0) + missed;
+          info.updateTime = timestamp(now);
+          const advanced: ScheduleRecord = {
+            ...record,
+            infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, info),
+            conflictToken: randomBytes(16),
+            nextScheduledTime: next ?? null,
+            nextScheduledActionTime: actionTime ?? null,
+            nextActionTime: actionTime === undefined
+              ? null
+              : this.scheduleActionDeadline(actionTime, now, scheduleTimeNow, timeSkipping),
+            updatedAt: now,
+          };
+          if (await this.persistScheduleUpdate(advanced, record.conflictToken)) processed++;
+          continue;
+        }
         if (active && policy === ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE && !missedCatchupWindow) {
           let bufferedTime = record.bufferedTime;
           let bufferedScheduledTime = record.bufferedScheduledTime;
@@ -1553,26 +1594,42 @@ export class ScheduleService {
 
   async updateSchedule(request: UpdateScheduleRequest): Promise<unknown> {
     const namespace = await this.deps.getNamespaceAsync(request.namespace);
-    const record = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
-    const expected = request.conflictToken;
-    if (!expected?.length) throw new RpcError(status.INVALID_ARGUMENT, 'conflictToken is required');
-    if (!Buffer.from(record.conflictToken).equals(Buffer.from(expected))) {
-      throw new RpcError(status.FAILED_PRECONDITION, 'Schedule conflict token is stale');
+    const suppliedToken = request.conflictToken?.length ? request.conflictToken : undefined;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const record = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
+      if (suppliedToken && !Buffer.from(record.conflictToken).equals(Buffer.from(suppliedToken))) {
+        throw new RpcError(status.FAILED_PRECONDITION, 'Schedule conflict token is stale');
+      }
+      const updated = await this.updateScheduleRecord(request, namespace, record, suppliedToken ?? record.conflictToken);
+      if (updated) return updated;
+      if (suppliedToken) {
+        throw new RpcError(status.FAILED_PRECONDITION, 'Schedule changed while it was being updated');
+      }
     }
+    throw new RpcError(status.ABORTED, 'Schedule changed repeatedly while it was being updated');
+  }
+
+  private async updateScheduleRecord(
+    request: UpdateScheduleRequest,
+    namespace: NamespaceRecord,
+    record: ScheduleRecord,
+    expected: Uint8Array,
+  ): Promise<{ conflictToken: Uint8Array } | undefined> {
     const supplied = request.schedule;
     if (!supplied?.action?.startWorkflow) throw new RpcError(status.INVALID_ARGUMENT, 'schedule.action.startWorkflow is required');
     const requestedSearchAttributes = request.searchAttributes;
     const requestedScheduleSearchAttributes = supplied.action.startWorkflow.searchAttributes;
+    let searchAttributes = request.searchAttributes;
     validateSchedulePolicies(supplied.policies);
-    const action = supplied.action.startWorkflow;
-    if (request.searchAttributes != null) {
-      request.searchAttributes = await this.searchAttributesToFields(
-        namespace.id, request.searchAttributes, 'searchAttributes',
+    const action = { ...supplied.action.startWorkflow };
+    if (searchAttributes != null) {
+      searchAttributes = await this.searchAttributesToFields(
+        namespace.id, searchAttributes, 'searchAttributes',
       );
       action.searchAttributes = await this.searchAttributesToFields(
         namespace.id, action.searchAttributes, 'schedule.action.startWorkflow.searchAttributes',
       );
-      await this.deps.validateSearchAttributePayloads(namespace.id, request.searchAttributes, 'searchAttributes');
+      await this.deps.validateSearchAttributePayloads(namespace.id, searchAttributes, 'searchAttributes');
     } else {
       action.searchAttributes = await this.searchAttributesToFields(
         namespace.id, action.searchAttributes, 'schedule.action.startWorkflow.searchAttributes',
@@ -1586,6 +1643,7 @@ export class ScheduleService {
     const now = Date.now();
     const schedule = {
       ...supplied,
+      action: { ...supplied.action, startWorkflow: action },
       spec: normalizeScheduleSpec(supplied.spec),
       policies: normalizeSchedulePolicies(supplied.policies),
       state: { notes: '', paused: false, limitedActions: false, remainingActions: 0, ...(supplied.state ?? {}) },
@@ -1646,8 +1704,8 @@ export class ScheduleService {
       scheduleData,
       infoData,
       memoData: request.memo ? encodeMessage(temporal.api.common.v1.Memo, request.memo) : record.memoData,
-      searchAttributesData: request.searchAttributes
-        ? encodeMessage(temporal.api.common.v1.SearchAttributes, request.searchAttributes)
+      searchAttributesData: searchAttributes
+        ? encodeMessage(temporal.api.common.v1.SearchAttributes, searchAttributes)
         : record.searchAttributesData,
       conflictToken: randomBytes(16),
       nextScheduledTime: nextScheduledTime ?? null,
@@ -1663,7 +1721,7 @@ export class ScheduleService {
       bufferedScheduledTime: record.bufferedScheduledTime,
       updatedAt: now,
     };
-    if (!await this.persistScheduleUpdate(updated, expected)) throw new RpcError(status.FAILED_PRECONDITION, 'Schedule changed while it was being updated');
+    if (!await this.persistScheduleUpdate(updated, expected)) return undefined;
     return { conflictToken: updated.conflictToken };
   }
 
@@ -2499,14 +2557,15 @@ export class ScheduleService {
         this.scheduleVisibilityExpressionMatches(record, query, searchAttributes, expression.right);
     }
     if (expression.kind === 'not') {
-      return !this.scheduleVisibilityExpressionMatches(record, query, searchAttributes, expression.expression);
+      return this.scheduleVisibilityExpressionMatches(record, query, searchAttributes, negateVisibilityQueryExpression(expression.expression));
     }
     if (expression.kind !== 'predicate') return false;
     const actual = this.scheduleVisibilityValues(record, query, searchAttributes, expression.attributeName);
     const { operator, values } = expression;
     if (operator === 'IS NULL') return actual.length === 0;
     if (operator === 'IS NOT NULL') return actual.length > 0;
-    if (actual.length === 0) return operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH';
+    if (actual.length === 0) return isVisibilityMembershipType(expression.attributeType) &&
+      (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH');
     if (expression.attributeType === temporal.api.enums.v1.IndexedValueType.INDEXED_VALUE_TYPE_TEXT) {
       const actualTokens = actual.flatMap(value => typeof value === 'string' ? tokenizeText(value) : []);
       const queryTokens = values.flatMap(value => tokenizeText(String(value)));
@@ -2723,11 +2782,9 @@ export class ScheduleService {
     };
     info.actionCount = Number(info.actionCount ?? record.actionCount) + 1;
     info.recentActions = [...(info.recentActions ?? []), result].slice(-10);
-    if (!allowAll) {
-      info.runningWorkflows = [...(info.runningWorkflows ?? []).filter(execution =>
-        execution.workflowId !== workflowId || execution.runId !== runId,
-      ), { workflowId, runId }];
-    }
+    info.runningWorkflows = [...(info.runningWorkflows ?? []).filter(execution =>
+      execution.workflowId !== workflowId || execution.runId !== runId,
+    ), { workflowId, runId }];
     record.actionCount = Number(record.actionCount) + 1;
     if (!manual && schedule.state?.limitedActions) {
       schedule.state.remainingActions = Math.max(0, Number(schedule.state.remainingActions ?? 0) - 1);

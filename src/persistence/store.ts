@@ -134,9 +134,12 @@ export interface WorkflowVersionHistories {
   histories: WorkflowVersionHistory[];
 }
 
-export interface HistoryShardInfo {
+export interface HistoryShardRange {
   shardId: number;
   rangeId: number;
+}
+
+export interface HistoryShardInfo extends HistoryShardRange {
   ownerId: string;
   leaseUntil: number;
 }
@@ -1205,6 +1208,11 @@ export type NativeAsyncEventStore = Omit<AsyncEventStore,
   | 'completeMatchingTaskOutbox'
   | 'retryMatchingTaskOutbox'
 > & {
+  /** Returns the ranges currently verified as owned in one storage read. */
+  listOwnedHistoryShardRanges?(): Promise<HistoryShardRange[]>;
+  /** Initializes an empty shard's index and reads the first page under one shard lease. */
+  prepareWorkflowUpdateRecoveryPage?(shardId: number, pageSize: number):
+    Promise<{ indexVersion: number; page?: WorkflowUpdateAdmissionPage }>;
   listBufferedWorkflowEventsPage?(key: WorkflowKey, afterSequenceId: number, limit: number):
     Promise<Array<{ sequenceId: number; eventData: Uint8Array }>>;
   getBufferedWorkflowEventsReadVersion?(key: WorkflowKey): Promise<string | undefined>;

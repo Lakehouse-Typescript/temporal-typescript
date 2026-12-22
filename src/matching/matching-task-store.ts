@@ -45,12 +45,15 @@ export interface MatchingTaskCandidateCursor {
   taskId: string;
   revision?: string;
   startFromHead?: boolean;
+  afterFairnessKey?: boolean;
   cassandraPageStates?: Record<string, string>;
 }
 
-export interface MatchingTaskCandidatePage {
-  candidates: LeasedTask[];
+export interface MatchingTaskCandidatePage<T extends { id: string } = LeasedTask> {
+  candidates: T[];
   nextCursor?: MatchingTaskCandidateCursor;
+  cursors?: MatchingTaskCandidateCursor[];
+  hasMore?: boolean;
 }
 
 export interface MatchingTaskCandidatePageQuery {
@@ -62,6 +65,159 @@ export interface MatchingTaskCandidatePageQuery {
   partitionIds?: readonly number[];
   after?: MatchingTaskCandidateCursor;
   preferOrderedScan?: boolean;
+  orderByFifo?: boolean;
+  includeCursors?: boolean;
+}
+
+export const matchingFairnessCandidatePageSize = 480;
+const matchingFairnessProbeLimit = 16;
+const matchingFairnessKeyProbeRequests = 2;
+
+export interface MatchingFairnessProbeState {
+  key?: MatchingTaskCandidateCursor;
+  tail?: MatchingTaskCandidateCursor;
+}
+
+interface MatchingFairnessCandidates<T extends { id: string }> {
+  page: MatchingTaskCandidatePage<T>;
+  probes?: MatchingFairnessProbeState;
+}
+
+function* fairnessKeyProbes<T extends { id: string }>(
+  query: MatchingTaskCandidatePageQuery,
+  page: MatchingTaskCandidatePage<T>,
+  last: MatchingTaskCandidateCursor,
+  previousProbe?: MatchingTaskCandidateCursor,
+): Generator<MatchingTaskCandidatePageQuery, { page: MatchingTaskCandidatePage<T>; cursor?: MatchingTaskCandidateCursor }, MatchingTaskCandidatePage<T>> {
+  const priority = last.priorityKey;
+  let cursor = previousProbe?.priorityKey === priority ? previousProbe : last;
+  const candidates = [...page.candidates];
+  const seen = new Set(candidates.map(candidate => candidate.id));
+  let skipKey = true;
+  let key = cursor.fairnessKey;
+  for (let index = 0; index < matchingFairnessKeyProbeRequests; index += 1) {
+    const position = { ...cursor };
+    delete position.afterFairnessKey;
+    const probe = yield {
+      namespaceId: query.namespaceId, taskQueue: query.taskQueue, kind: query.kind, limit: matchingFairnessProbeLimit,
+      ...(query.partitionId === undefined ? {} : { partitionId: query.partitionId }),
+      ...(query.partitionIds === undefined ? {} : { partitionIds: query.partitionIds }),
+      preferOrderedScan: true,
+      includeCursors: true,
+      after: { ...position, ...(skipKey ? { afterFairnessKey: true } : {}) },
+    };
+    if (!probe.nextCursor) return { page: { ...page, candidates } };
+    if (probe.candidates.length === 0) {
+      if (probe.nextCursor.priorityKey !== priority) return { page: { ...page, candidates } };
+      cursor = probe.nextCursor;
+      skipKey = cursor.afterFairnessKey === true;
+      continue;
+    }
+    if (!probe.cursors) return { page: { ...page, candidates } };
+    for (let item = 0; item < probe.candidates.length; item += 1) {
+      const candidateCursor = probe.cursors[item]!;
+      if (candidateCursor.priorityKey !== priority) return { page: { ...page, candidates } };
+      if (candidateCursor.fairnessKey !== key) {
+        const candidate = probe.candidates[item]!;
+        if (!seen.has(candidate.id)) {
+          candidates.push(candidate);
+          seen.add(candidate.id);
+        }
+        key = candidateCursor.fairnessKey;
+        if (candidates.length >= page.candidates.length + matchingFairnessProbeLimit) {
+          return { page: { ...page, candidates }, cursor: candidateCursor };
+        }
+      }
+      cursor = candidateCursor;
+    }
+    skipKey = true;
+  }
+  const { priorityKey, fairnessKey, createdAt, taskId } = cursor;
+  return { page: { ...page, candidates }, cursor: { priorityKey, fairnessKey, createdAt, taskId } };
+}
+
+/**
+ * Probe other keys and rotate through the remaining tasks at the same priority.
+ * The tail lets an eligible task behind an ineligible key head be considered.
+ */
+function* fairnessCandidateProbes<T extends { id: string }>(
+  query: MatchingTaskCandidatePageQuery,
+  page: MatchingTaskCandidatePage<T>,
+  previous?: MatchingFairnessProbeState,
+): Generator<MatchingTaskCandidatePageQuery, MatchingFairnessCandidates<T>, MatchingTaskCandidatePage<T>> {
+  const last = page.nextCursor;
+  if (!last || page.candidates.length === 0 ||
+    (page.candidates.length < matchingFairnessCandidatePageSize && !page.hasMore)) return { page };
+  const keys = yield* fairnessKeyProbes(query, page, last, previous?.key);
+  const tailStart = previous?.tail?.priorityKey === last.priorityKey ? previous.tail : last;
+  const tail = yield {
+    namespaceId: query.namespaceId, taskQueue: query.taskQueue, kind: query.kind, limit: matchingFairnessProbeLimit,
+    ...(query.partitionId === undefined ? {} : { partitionId: query.partitionId }),
+    ...(query.partitionIds === undefined ? {} : { partitionIds: query.partitionIds }),
+    preferOrderedScan: true, includeCursors: true, after: tailStart,
+  };
+  const candidates = [...keys.page.candidates];
+  const seen = new Set(candidates.map(candidate => candidate.id));
+  for (let index = 0; index < tail.candidates.length; index += 1) {
+    const cursor = tail.cursors?.[index];
+    const candidate = tail.candidates[index]!;
+    if (cursor?.priorityKey !== last.priorityKey || seen.has(candidate.id)) continue;
+    candidates.push(candidate);
+    seen.add(candidate.id);
+  }
+  const tailCursor = tail.nextCursor?.priorityKey === last.priorityKey ? tail.nextCursor : undefined;
+  const probes = { ...(keys.cursor ? { key: keys.cursor } : {}), ...(tailCursor ? { tail: tailCursor } : {}) };
+  return { page: { ...page, candidates }, probes };
+}
+
+export function matchingFairCandidatesSync<T extends { id: string }>(
+  query: MatchingTaskCandidatePageQuery,
+  page: MatchingTaskCandidatePage<T>,
+  list: (query: MatchingTaskCandidatePageQuery) => MatchingTaskCandidatePage<T>,
+  previousProbe?: MatchingFairnessProbeState,
+): MatchingFairnessCandidates<T> {
+  const probes = fairnessCandidateProbes(query, page, previousProbe);
+  let step = probes.next();
+  while (!step.done) step = probes.next(list(step.value));
+  return step.value;
+}
+
+export class MatchingFairnessProbeCache {
+  private readonly cursors = new Map<string, MatchingFairnessProbeState>();
+
+  private key(query: MatchingTaskCandidatePageQuery): string {
+    return JSON.stringify([query.namespaceId, query.taskQueue, query.kind, query.partitionId ?? null, query.partitionIds ?? null]);
+  }
+
+  get(query: MatchingTaskCandidatePageQuery): MatchingFairnessProbeState | undefined {
+    const key = this.key(query);
+    const cursor = this.cursors.get(key);
+    if (cursor) {
+      this.cursors.delete(key);
+      this.cursors.set(key, cursor);
+    }
+    return cursor;
+  }
+
+  set(query: MatchingTaskCandidatePageQuery, cursor: MatchingFairnessProbeState | undefined): void {
+    const key = this.key(query);
+    this.cursors.delete(key);
+    if (!cursor) return;
+    if (this.cursors.size >= 1_024) this.cursors.delete(this.cursors.keys().next().value!);
+    this.cursors.set(key, cursor);
+  }
+}
+
+export async function matchingFairCandidates<T extends { id: string }>(
+  query: MatchingTaskCandidatePageQuery,
+  page: MatchingTaskCandidatePage<T>,
+  list: (query: MatchingTaskCandidatePageQuery) => Promise<MatchingTaskCandidatePage<T>>,
+  previousProbe?: MatchingFairnessProbeState,
+): Promise<MatchingFairnessCandidates<T>> {
+  const probes = fairnessCandidateProbes(query, page, previousProbe);
+  let step = probes.next();
+  while (!step.done) step = probes.next(await list(step.value));
+  return step.value;
 }
 
 export interface CassandraMatchingTaskLeaseOptions extends MatchingTaskLeaseOptions {
@@ -167,9 +323,8 @@ export function matchingTaskFairnessWeight(value: number): number {
 
 /**
  * Virtual time of one priority's fairness round: the earliest virtual START among the fairness keys with
- * recent state (stored virtual finish less one stride, 1 / weight). A key without recent state is scored from
- * here. Starting new keys at the earliest FINISH instead would tie a key that has waited since the round began
- * with the second task of the key just served, and the key-name tie-break would then serve one key until empty.
+ * recent state (stored virtual finish less one stride, 1 / weight). New keys use this time when they first
+ * receive a turn, while retaining their first stride during the beginning of a round.
  */
 export function matchingTaskFairnessVirtualTime(
   candidates: Iterable<{ hasFairnessState: boolean; virtualFinish: number; weight: number }>,
@@ -181,6 +336,19 @@ export function matchingTaskFairnessVirtualTime(
     virtualTime = virtualTime === undefined ? start : Math.min(virtualTime, start);
   }
   return Math.max(0, virtualTime ?? 0);
+}
+
+/** Give an unserved key a stable first finish while the current round is young. */
+export function matchingTaskFairnessFinish(
+  activeVirtualTime: number,
+  candidate: { hasFairnessState: boolean; virtualFinish: number; weight: number; initialVirtualFinishOffset: number },
+  fairnessEnabled: boolean,
+): number {
+  const stride = 1 / candidate.weight;
+  if (fairnessEnabled && !candidate.hasFairnessState) {
+    return Math.max(activeVirtualTime, stride) + candidate.initialVirtualFinishOffset;
+  }
+  return Math.max(activeVirtualTime, candidate.virtualFinish) + candidate.initialVirtualFinishOffset + stride;
 }
 
 export function matchingTaskQueueType(kind: MatchingTaskKind): number {

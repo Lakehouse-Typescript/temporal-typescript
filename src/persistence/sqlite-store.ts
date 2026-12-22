@@ -265,6 +265,7 @@ export class SQLiteEventStore implements EventStore {
   private historyShardLeaseTimer: ReturnType<typeof setInterval> | undefined;
   /** Prepared statements reused by {@link statement}; keyed by their SQL text. */
   private readonly preparedStatements = new Map<string, Statement>();
+  private historyReadVersionStatement?: Statement;
   private readonly statements: {
     getNamespaceByName: Statement;
     getNamespaceById: Statement;
@@ -1864,9 +1865,17 @@ export class SQLiteEventStore implements EventStore {
   }
 
   getWorkflowHistoryReadVersion(key: WorkflowKey): string | undefined {
-    const row = this.statement(sqliteHistoryReadVersionSql)
-      .get(key.namespaceId, key.workflowId, key.runId) as Parameters<typeof relationalHistoryReadVersion>[0];
-    return relationalHistoryReadVersion(row);
+    const statement = this.historyReadVersionStatement ??= this.statement(sqliteHistoryReadVersionSql).raw(true);
+    const row = statement.get(key.namespaceId, key.workflowId, key.runId) as
+      [string | number, string | null, string | number | null, string | number | null] | undefined;
+    if (row === undefined) return undefined;
+    if (row[1] === null) {
+      const nextEventId = Number(row[0]);
+      return Number.isSafeInteger(nextEventId) && nextEventId >= 1 ? `0:${nextEventId - 1}` : undefined;
+    }
+    return relationalHistoryReadVersion({
+      next_event_id: row[0], source_cluster_name: row[1], failover_version: row[2], snapshot_sequence: row[3],
+    });
   }
 
   listHistoryPageReverse(key: WorkflowKey, beforeEventId: number, pageSize: number, archived = false): Uint8Array[] {
@@ -2895,7 +2904,7 @@ export class SQLiteEventStore implements EventStore {
     return tasks;
   }
 
-  private insertTask(task: NewTask): string {
+  private insertTask(task: NewTask, scheduledVersion?: number | null): string {
     const id = randomUUID();
     const temporalTaskId = this.nextHistoryTaskId();
     const scheduling = this.taskSchedulingMetadata(task);
@@ -2908,7 +2917,9 @@ export class SQLiteEventStore implements EventStore {
     const pollNamespaceId = task.taskQueueNamespaceId ?? task.namespaceId;
     const createdAt = Date.now();
     const availableAt = task.availableAt ?? createdAt;
-    const taskVersion = task.kind === 'workflow' ? this.workflowTaskVersion(task) : null;
+    const taskVersion = task.kind === 'workflow'
+      ? scheduledVersion === undefined ? this.workflowTaskVersion(task) : scheduledVersion
+      : null;
     this.db.prepare(`
       INSERT INTO tasks(
         id, temporal_task_id, namespace_id, poll_namespace_id, workflow_id, run_id, history_shard_id, task_kind, task_queue,
@@ -3195,11 +3206,13 @@ export class SQLiteEventStore implements EventStore {
       availableAt: input.startTaskAvailableAt ?? input.startedAt,
     });
     for (const task of input.additionalTasks ?? []) this.insertTask(task);
-    this.replication.queueWorkflowReplicationInsideTransaction({
-      namespaceId: input.namespaceId,
-      workflowId: input.workflowId,
-      runId: input.runId,
-    });
+    if (namespace.is_global_namespace === 1) {
+      this.replication.queueWorkflowReplicationInsideTransaction({
+        namespaceId: input.namespaceId,
+        workflowId: input.workflowId,
+        runId: input.runId,
+      });
+    }
     this.visibility.queueWorkflowVisibilityProjectionInsideTransaction({
       namespaceId: input.namespaceId,
       workflowId: input.workflowId,
@@ -3352,7 +3365,8 @@ export class SQLiteEventStore implements EventStore {
     const previousEvent = this.statement(`SELECT event_data FROM workflow_events
       WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? ORDER BY event_id DESC LIMIT 1`)
       .get(key.namespaceId, key.workflowId, key.runId) as { event_data: Buffer } | undefined;
-    const previousVersion = previousEvent ? historyEventVersion(previousEvent.event_data) : undefined;
+    const previousVersion = previousEvent
+      ? historyEventVersion(previousEvent.event_data, decodeEvent(previousEvent.event_data)) : undefined;
     const currentEventVersion = namespace.is_global_namespace ? namespaceEventVersion : previousVersion ?? 0;
     let lastEventTime = 0;
     if (previousEvent) {
@@ -3379,12 +3393,17 @@ export class SQLiteEventStore implements EventStore {
     const normalizeEventVersions = (eventDataList: Uint8Array[]): Uint8Array[] =>
       normalizeEventData(eventDataList).map(eventData => {
         const header = historyEventHeader(eventData);
-        const versionedEvent = historyEventWithVersion(eventData, currentEventVersion, decodeEvent(eventData));
+        const event = decodeEvent(eventData);
+        const versionedEvent = historyEventWithVersion(eventData, currentEventVersion, event);
+        // An unchanged version copies the same bytes into the persisted event.
+        if (eventData.buffer instanceof ArrayBuffer && String(event.version ?? 0) === String(currentEventVersion)) {
+          decodedEvents.set(versionedEvent, event);
+        }
         rememberHistoryEventHeader(versionedEvent, header);
         return versionedEvent;
       });
     let normalizedEvents = normalizeEventVersions(eventsToAppend);
-    assertHistoryEventVersionsNonDecreasing(normalizedEvents, previousVersion);
+    assertHistoryEventVersionsNonDecreasing(normalizedEvents, previousVersion, decodeEvent);
     const hasTerminalEvent = workflowHistoryClosesExecution(normalizedEvents);
     const workflowIsOpen = record.status === 'running' || record.status === 'paused';
     const transactionRemainsOpen = effectiveStatus === undefined ||
@@ -3435,7 +3454,7 @@ export class SQLiteEventStore implements EventStore {
         ];
         if (transientPrefixLength === 0) firstEventId = record.nextEventId;
         normalizedEvents = normalizeEventVersions(eventsToAppend);
-        assertHistoryEventVersionsNonDecreasing(normalizedEvents, previousVersion);
+        assertHistoryEventVersionsNonDecreasing(normalizedEvents, previousVersion, decodeEvent);
         effectiveStatus = 'terminated';
         // The termination replaces the append, so none of its tasks apply; the close adds the tasks every
         // termination carries: the parent's child-close notification and the children's parent close policies
@@ -3462,14 +3481,15 @@ export class SQLiteEventStore implements EventStore {
       ) VALUES (?, ?, ?, ?, ?)`)
         .run(key.namespaceId, key.workflowId, key.runId, firstEventId, firstEventId + normalizedEvents.length - 1);
     }
-    this.updateAdmissions.applyWorkflowUpdateAdmissionChangesInsideTransaction(key, normalizedEvents);
+    // Share the transaction's decoded events across the history indexes.
+    this.updateAdmissions.applyWorkflowUpdateAdmissionChangesInsideTransaction(key, normalizedEvents, decodeEvent);
     this.indexWorkflowTaskStartedEventsInsideTransaction(key, normalizedEvents, decodeEvent);
     const appended = { firstEventId, events: normalizedEvents };
     for (const event of normalizedEvents) {
       this.visibility.indexWorkflowSearchAttributeEventInsideTransaction(key, event, false, appended);
     }
     for (const eventData of normalizedEvents) {
-      this.callbacks.registerCallbackDeliveriesFromEventInsideTransaction(key, eventData, record.workflowType);
+      this.callbacks.registerCallbackDeliveriesFromEventInsideTransaction(key, eventData, record.workflowType, decodeEvent);
     }
     for (const eventData of normalizedEvents) {
       const event = decodeEvent(eventData);
@@ -3529,7 +3549,7 @@ export class SQLiteEventStore implements EventStore {
           AND scheduled_event_id = ? AND state IN ('queued', 'leased')`)
         .run(key.namespaceId, key.workflowId, key.runId, startedEventId);
     }
-    const timeSkippingEnabled = this.schema.workflowTimeSkippingEnabled(normalizedEvents);
+    const timeSkippingEnabled = this.schema.workflowTimeSkippingEnabled(normalizedEvents, decodeEvent);
     const fastForwardCompleted = normalizedEvents.some(eventData => {
       const event = decodeEvent(eventData);
       return event.eventType === temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED &&
@@ -3621,7 +3641,13 @@ export class SQLiteEventStore implements EventStore {
             AND state IN ('queued', 'leased')`)
           .run(key.namespaceId, key.workflowId, key.runId, task.scheduledEventId);
       }
-      this.insertTask(task);
+      // Events in this batch are already available in the transaction's decode cache.
+      const scheduledEvent = task.kind === 'workflow' && task.namespaceId === key.namespaceId &&
+        task.workflowId === key.workflowId && task.runId === key.runId
+        ? normalizedEvents[task.scheduledEventId - firstEventId] : undefined;
+      const scheduledVersion = scheduledEvent === undefined ? undefined
+        : historyEventVersionNumber(scheduledEvent, decodeEvent(scheduledEvent)) ?? null;
+      this.insertTask(task, scheduledVersion);
     }
     if (transient && effectiveStatus && effectiveStatus !== 'running' && effectiveStatus !== 'paused') {
       this.statement(`UPDATE workflow_executions SET transient_workflow_task_json = NULL
@@ -3637,7 +3663,7 @@ export class SQLiteEventStore implements EventStore {
       `).run(key.namespaceId, key.workflowId, key.runId);
       this.activityState.clearActivityExecutionStateInsideTransaction(key);
     }
-    this.replication.queueWorkflowReplicationInsideTransaction(key);
+    if (namespace.is_global_namespace === 1) this.replication.queueWorkflowReplicationInsideTransaction(key);
     this.visibility.queueWorkflowVisibilityProjectionInsideTransaction(key);
     if (normalizedEvents.length > 0) queueMicrotask(() => {
       this.workflowHistoryChanges.notify(key);

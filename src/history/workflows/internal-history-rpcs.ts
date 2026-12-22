@@ -560,16 +560,14 @@ export class InternalHistoryRpcs {
 
       let eligible = true;
       let history: Uint8Array[] | undefined;
-      if (kind === 'workflow' || kind === 'activity') {
+      if (kind === 'workflow') {
         history = await this.host.asyncStore.listHistory(task);
-        if (kind === 'workflow') {
-          if (await this.tryAutoResetBadBinaryWorkflowTask(taskNamespace, task, workflow, history)) {
-            decisions[task.id] = { eligible: false, dropReason: 'auto_reset' };
-            continue;
-          }
-          eligible = workflowTaskHistoryState(history) !== 'started' &&
-            this.host.workerCanStartWorkflowSessionTask(workflow, history, sessionInfo);
+        if (await this.tryAutoResetBadBinaryWorkflowTask(taskNamespace, task, workflow, history)) {
+          decisions[task.id] = { eligible: false, dropReason: 'auto_reset' };
+          continue;
         }
+        eligible = workflowTaskHistoryState(history) !== 'started' &&
+          this.host.workerCanStartWorkflowSessionTask(workflow, history, sessionInfo);
       }
       if (kind === 'workflow-query') {
         const query = task.queryId ? await this.host.asyncStore.getWorkflowQuery(task.queryId) : undefined;
@@ -577,9 +575,9 @@ export class InternalHistoryRpcs {
           if (query?.state === 'pending') await this.host.asyncStore.expireWorkflowQuery(query.queryId);
           eligible = false;
           decisions[task.id] = { eligible: false };
-        } else if (workflow.status === 'running' &&
-          historyState(await this.host.asyncStore.listHistory(task)) !== 'none') {
-          eligible = false;
+        } else if (workflow.status === 'running') {
+          history = await this.host.asyncStore.listHistory(task);
+          if (historyState(history) !== 'none') eligible = false;
         }
       }
       if (kind === 'activity') {
@@ -590,16 +588,24 @@ export class InternalHistoryRpcs {
           continue;
         }
         if (await this.host.workflowRules.applyActivityStartRulesAsync(
-          namespaceId, task, workflow, undefined, undefined, undefined, history,
+          namespaceId, task, workflow,
         ) ||
           (await this.host.asyncStore.getActivityPause(this.host.key(workflow), task.scheduledEventId))?.paused) eligible = false;
+        if (!eligible) {
+          decisions[task.id] = { eligible: false };
+          continue;
+        }
+        history = await this.host.asyncStore.listHistory(task);
         const scheduled = history?.find(data => historyEventId(data) === task.scheduledEventId);
         const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
         if (!this.host.workerCanStartSessionActivity(workflow, history ?? [], attrs ?? {}, sessionInfo)) eligible = false;
       }
       if (eligible && (kind === 'workflow' || kind === 'workflow-query' || kind === 'activity')) {
+        // A bad-binary check can perform storage reads before versioning is evaluated.
+        const candidateHistory = kind === 'workflow' && Object.keys(taskNamespace.badBinaries ?? {}).length > 0
+          ? undefined : history;
         eligible = await this.host.canWorkerLeaseTaskAsync(namespaceId, task, workflow, deploymentOptions,
-          buildIdCapabilities, taskQueue, taskQueueType);
+          buildIdCapabilities, taskQueue, taskQueueType, undefined, candidateHistory);
       }
 
       if (decisions[task.id]?.dropReason) continue;

@@ -18,6 +18,7 @@ import type { NativeAsyncEventStore } from '../persistence/store.js';
 import type { PrometheusRpcMetrics } from '../transport/metrics.js';
 import { WorkerControllerService } from '../worker-controller/index.js';
 import type { ServerConfig } from './config.js';
+import type { RegisterStartupCleanup } from './startup-resources.js';
 import type { DynamicConfig, NexusSettings } from './dynamic-settings.js';
 import type { ServerExtensions } from './extensions.js';
 import type { HistoryData } from './persistence.js';
@@ -104,7 +105,10 @@ export interface HistoryServices {
 }
 
 /** Builds and initializes the workflow service, then the services that depend on it. */
-export async function buildHistoryServices(deps: HistoryServiceDependencies): Promise<HistoryServices> {
+export async function buildHistoryServices(
+  deps: HistoryServiceDependencies,
+  registerCleanup?: RegisterStartupCleanup,
+): Promise<HistoryServices> {
   const { config, asyncStore, extensions } = deps;
   const dynamicConfig = deps.dynamicConfig.provider;
   const { chasmEngine, activityChasmCoordinator } = deps.engine;
@@ -113,6 +117,7 @@ export async function buildHistoryServices(deps: HistoryServiceDependencies): Pr
   const localClusterName = cluster.name;
   const historyShardCount = config.history.shardCount;
   const workflowService = asyncStore ? new TemporalWorkflowService(asyncStore, {
+    nexusCallbackUrl: config.nexus.callbackUrl,
     pollTimeoutMs: 50_000,
     clusterName: localClusterName,
     initialFailoverVersion: cluster.initialFailoverVersion,
@@ -140,6 +145,7 @@ export async function buildHistoryServices(deps: HistoryServiceDependencies): Pr
     chasmTaskTypeIds: () => chasmRegistry.taskTypeIds(),
     businessIdReuseLimiter: deps.dynamicConfig.businessIdReuseLimiter,
   }) : undefined;
+  if (workflowService) registerCleanup?.(() => workflowService.close());
   if (workflowService && chasmEngine) {
     workflowService.setChasmExecutionTaskRefresher(key => chasmEngine.refreshExecutionTasks(key));
   }
@@ -195,6 +201,7 @@ export async function buildHistoryServices(deps: HistoryServiceDependencies): Pr
       historyShardCount,
     )
     : undefined;
+  if (workerControllerService) registerCleanup?.(() => workerControllerService.close());
   if (workerControllerService && workflowService) {
     workflowService.setWorkerComputeConfigValidator((computeConfig, context) =>
       workerControllerService.validateComputeConfig(computeConfig, context));

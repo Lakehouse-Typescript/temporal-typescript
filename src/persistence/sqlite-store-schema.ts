@@ -15,11 +15,13 @@
  */
 import {
   decodeHistoryEvent,
+  type HistoryEventDecoder,
   durationMilliseconds,
   eventAttributes,
   historyEventRetrySuccessorRunId,
 } from '../history/events.js';
 import { temporal } from '../temporal-proto.js';
+import { systemSearchAttributes } from '../search-attributes.js';
 import { scheduleIsPaused } from './schedule-query.js';
 import { type WorkflowRecord, type WorkerHeartbeatGroupRecord, workerHeartbeatGroupExpiryScanTime } from '../domain.js';
 import { HISTORY_SHARD_HASH_ALGORITHM, workflowHistoryShardId } from '../history/history-shards.js';
@@ -1477,6 +1479,8 @@ export class SQLiteStoreSchema {
     ) WHERE history_shard_id = 0`);
     this.host.db.exec(`CREATE INDEX IF NOT EXISTS tasks_history_shard
       ON tasks(history_shard_id, task_kind, state, available_at, created_at)`);
+    this.host.db.exec(`CREATE INDEX IF NOT EXISTS tasks_scheduled_event_lookup
+      ON tasks(namespace_id, workflow_id, run_id, task_kind, scheduled_event_id, state, created_at)`);
     this.host.db.exec(`CREATE INDEX IF NOT EXISTS tasks_timer_due
       ON tasks(available_at) WHERE task_kind = 'timer' AND state = 'queued'`);
     this.host.db.exec(`CREATE INDEX IF NOT EXISTS tasks_timer_expired_lease
@@ -1572,6 +1576,7 @@ export class SQLiteStoreSchema {
     this.backfillWorkflowTimeSkippingIndex();
     this.backfillCallbackDeliveries();
     this.backfillWorkflowSearchAttributeValues();
+    this.backfillRootWorkflowSearchAttributes();
     if (matchingTaskOutboxMode === 'enabled') this.initializeMatchingTaskOutbox();
     else if (matchingTaskOutboxMode === 'disabled') this.disableMatchingTaskOutbox();
     this.host.initializeWorkerVersioningProjectionOutbox();
@@ -1751,6 +1756,26 @@ export class SQLiteStoreSchema {
     }
   }
 
+  private backfillRootWorkflowSearchAttributes(): void {
+    const migrationId = 'root-workflow-search-attributes-v1';
+    if (this.host.db.prepare('SELECT 1 FROM workflow_search_attribute_migrations WHERE migration_id = ?').get(migrationId)) return;
+    this.host.db.transaction(() => {
+      for (const [executions, values] of [
+        ['workflow_executions', 'workflow_search_attribute_values'],
+        ['archived_workflow_executions', 'archived_workflow_search_attribute_values'],
+      ] as const) {
+        for (const [name, column] of [['RootWorkflowId', 'workflow_id'], ['RootRunId', 'run_id']] as const) {
+          this.host.db.exec(`INSERT OR IGNORE INTO ${values}(
+            namespace_id, workflow_id, run_id, attribute_name, attribute_type, value_index, value_text
+          ) SELECT namespace_id, workflow_id, run_id, '${name}', ${systemSearchAttributes[name]}, 0, ${column}
+            FROM ${executions}`);
+        }
+      }
+      this.host.db.prepare('INSERT INTO workflow_search_attribute_migrations(migration_id, completed_at) VALUES (?, ?)')
+        .run(migrationId, Date.now());
+    })();
+  }
+
   private backfillWorkflowSearchAttributeValues(): void {
     const migrationId = 'workflow-search-attribute-values-v2';
     if (this.host.db.prepare('SELECT 1 FROM workflow_search_attribute_migrations WHERE migration_id = ?').get(migrationId)) return;
@@ -1770,24 +1795,25 @@ export class SQLiteStoreSchema {
     })();
   }
 
-  workflowTimeSkippingEnabled(events: Iterable<Uint8Array>): boolean | undefined {
+  workflowTimeSkippingEnabled(
+    events: Iterable<Uint8Array>, decodeEvent: HistoryEventDecoder = decodeHistoryEvent,
+  ): boolean | undefined {
     let enabled: boolean | undefined;
     let fastForwardCompleted = false;
     for (const data of events) {
-      const event = decodeHistoryEvent(data);
+      const event = decodeEvent(data);
       if (event.eventType === temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) {
-        const attributes = eventAttributes(data, 'workflowExecutionStartedEventAttributes');
+        const attributes = event.workflowExecutionStartedEventAttributes;
         if (attributes?.timeSkippingConfig == null) continue;
         enabled = (attributes.timeSkippingConfig as Record<string, unknown>).enabled === true;
         fastForwardCompleted = false;
       } else if (event.eventType === temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED) {
-        const attributes = eventAttributes(data, 'workflowExecutionOptionsUpdatedEventAttributes');
+        const attributes = event.workflowExecutionOptionsUpdatedEventAttributes;
         if (!attributes?.timeSkippingConfigUpdated) continue;
         enabled = (attributes.timeSkippingConfig as Record<string, unknown> | undefined)?.enabled === true;
         fastForwardCompleted = false;
       } else if (event.eventType === temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED) {
-        fastForwardCompleted ||= eventAttributes(data,
-          'workflowExecutionTimeSkippingTransitionedEventAttributes')?.disabledAfterFastForward === true;
+        fastForwardCompleted ||= event.workflowExecutionTimeSkippingTransitionedEventAttributes?.disabledAfterFastForward === true;
       }
     }
     return enabled === true && fastForwardCompleted ? false : enabled;

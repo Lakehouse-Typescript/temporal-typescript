@@ -26,7 +26,7 @@ import {
 } from './visibility-archival.js';
 import { systemSearchAttributes } from '../search-attributes.js';
 import { remapSearchAttributePayloads } from '../search-attribute-aliases.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { parseDateTimeString } from '../datetime.js';
 import { compareVisibilityStrings, visibilitySortOrderVersion } from '../visibility-order.js';
 import {
@@ -187,6 +187,7 @@ export class ArchivalService {
     namespaceId: string,
     history: Uint8Array[],
     reportedProblems?: string[],
+    workflow?: Pick<WorkflowKey, 'workflowId' | 'runId'>,
   ): Promise<Record<string, ArchivedSearchAttribute>> {
     const [customTypes, namespace] = await Promise.all([
       this.deps.store.listCustomSearchAttributes(namespaceId),
@@ -246,8 +247,8 @@ export class ArchivalService {
     for (const [name, value] of [
       ['ParentWorkflowId', started?.parentWorkflowExecution?.workflowId],
       ['ParentRunId', started?.parentWorkflowExecution?.runId],
-      ['RootWorkflowId', started?.rootWorkflowExecution?.workflowId],
-      ['RootRunId', started?.rootWorkflowExecution?.runId],
+      ['RootWorkflowId', started?.rootWorkflowExecution?.workflowId ?? workflow?.workflowId],
+      ['RootRunId', started?.rootWorkflowExecution?.runId ?? workflow?.runId],
     ] as Array<[string, unknown]>) {
       if (typeof value !== 'string' || !value || types[name] === undefined) continue;
       result[name] = { attributeType: types[name]!, values: [value] };
@@ -328,13 +329,16 @@ export class ArchivalService {
       return this.archivedVisibilityExpressionMatches(archived, expression.left) ||
         this.archivedVisibilityExpressionMatches(archived, expression.right);
     }
-    if (expression.kind === 'not') return !this.archivedVisibilityExpressionMatches(archived, expression.expression);
+    if (expression.kind === 'not') {
+      return this.archivedVisibilityExpressionMatches(archived, negateVisibilityQueryExpression(expression.expression));
+    }
     if (expression.kind !== 'predicate') return false;
     const actual = this.archivedVisibilityValues(archived, expression.attributeName);
     const { operator, values, attributeType } = expression;
     if (operator === 'IS NULL') return !actual?.length;
     if (operator === 'IS NOT NULL') return Boolean(actual?.length);
-    if (!actual?.length) return operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH';
+    if (!actual?.length) return isVisibilityMembershipType(attributeType) &&
+      (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH');
     const indexedValueType = temporal.api.enums.v1.IndexedValueType;
     const textAttribute = attributeType === indexedValueType.INDEXED_VALUE_TYPE_TEXT;
     const matchesAny = (predicate: (actualValue: string | number | boolean) => boolean): boolean =>

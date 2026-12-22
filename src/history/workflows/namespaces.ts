@@ -510,7 +510,7 @@ export class Namespaces {
         if (decoded.some((item: unknown) => typeof item !== 'string')) invalidType('a list of strings');
         continue;
       }
-      if (Array.isArray(decoded) && !visibilityAllowList) {
+      if (Array.isArray(decoded) && decoded.length > 1 && !visibilityAllowList) {
         invalidType('one value; use a KeywordList Search Attribute for multiple values');
       }
       const values = Array.isArray(decoded) ? decoded : [decoded];

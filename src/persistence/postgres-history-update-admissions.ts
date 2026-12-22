@@ -22,6 +22,12 @@ export type PostgresWorkflowUpdateAdmissionStoreHost = Pick<PostgresHistoryStore
   'historyShardCount' | 'coordinator' | 'withOwnedWorkflowTransaction' | 'assertStarted'
 >;
 
+function checkPageSize(pageSize: number): void {
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 1_000) {
+    throw new RangeError('Workflow Update admission page size must be between 1 and 1000');
+  }
+}
+
 export class PostgresWorkflowUpdateAdmissionStore {
   constructor(private readonly host: PostgresWorkflowUpdateAdmissionStoreHost) {}
 
@@ -31,48 +37,70 @@ export class PostgresWorkflowUpdateAdmissionStore {
     cursor?: WorkflowUpdateAdmissionCursor,
   ): Promise<WorkflowUpdateAdmissionPage> {
     this.host.assertStarted();
-    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 1_000) {
-      throw new RangeError('Workflow Update admission page size must be between 1 and 1000');
-    }
+    checkPageSize(pageSize);
+    return this.host.coordinator.withOwnedShardTransaction(shardId, client =>
+      this.listWorkflowUpdateAdmissionsInsideTransaction(client, shardId, pageSize, cursor));
+  }
+
+  async prepareWorkflowUpdateRecoveryPage(
+    shardId: number, pageSize: number,
+  ): Promise<{ indexVersion: number; page?: WorkflowUpdateAdmissionPage }> {
+    this.host.assertStarted();
+    checkPageSize(pageSize);
     return this.host.coordinator.withOwnedShardTransaction(shardId, async client => {
-      const values: Array<number | string> = [shardId];
-      let cursorSql = '';
-      if (cursor) {
-        values.push(cursor.namespaceId, cursor.workflowId, cursor.runId, cursor.updateId);
-        cursorSql = `AND (namespace_id, workflow_id, run_id, update_id) > ($2, $3, $4, $5)`;
+      let indexVersion = await this.getIndexVersionInsideTransaction(client, shardId);
+      if (indexVersion < 1) {
+        // Workflow writes use this same shard lock. An empty shard has no open histories to rebuild.
+        const open = await client.query(`SELECT 1 FROM workflow_executions
+          WHERE history_shard_id = $1 AND status IN ('running', 'paused') LIMIT 1`, [shardId]);
+        if (open.rows.length > 0) return { indexVersion };
+        await this.setIndexVersionInsideTransaction(client, shardId, 1);
+        indexVersion = 1;
       }
-      values.push(pageSize + 1);
-      const limit = `$${values.length}`;
-      const result = await client.query<{
-        namespace_id: string;
-        workflow_id: string;
-        run_id: string;
-        update_id: string;
-        admitted_event_id: string | number;
-        admitted_at: string | number;
-      }>(`SELECT namespace_id, workflow_id, run_id, update_id, admitted_event_id, admitted_at
-        FROM workflow_update_admissions WHERE history_shard_id = $1 ${cursorSql}
-        ORDER BY namespace_id, workflow_id, run_id, update_id LIMIT ${limit}`, values);
-      const hasMore = result.rows.length > pageSize;
-      const rows = result.rows.slice(0, pageSize);
-      const last = rows.at(-1);
-      return {
-        records: rows.map(row => ({
-          namespaceId: row.namespace_id,
-          workflowId: row.workflow_id,
-          runId: row.run_id,
-          updateId: row.update_id,
-          admittedEventId: Number(row.admitted_event_id),
-          admittedAt: Number(row.admitted_at),
-        })),
-        ...(hasMore && last ? { nextCursor: {
-          namespaceId: last.namespace_id,
-          workflowId: last.workflow_id,
-          runId: last.run_id,
-          updateId: last.update_id,
-        } } : {}),
-      };
+      return { indexVersion, page: await this.listWorkflowUpdateAdmissionsInsideTransaction(client, shardId, pageSize) };
     });
+  }
+
+  private async listWorkflowUpdateAdmissionsInsideTransaction(
+    client: PoolClient, shardId: number, pageSize: number, cursor?: WorkflowUpdateAdmissionCursor,
+  ): Promise<WorkflowUpdateAdmissionPage> {
+    const values: Array<number | string> = [shardId];
+    let cursorSql = '';
+    if (cursor) {
+      values.push(cursor.namespaceId, cursor.workflowId, cursor.runId, cursor.updateId);
+      cursorSql = `AND (namespace_id, workflow_id, run_id, update_id) > ($2, $3, $4, $5)`;
+    }
+    values.push(pageSize + 1);
+    const limit = `$${values.length}`;
+    const result = await client.query<{
+      namespace_id: string;
+      workflow_id: string;
+      run_id: string;
+      update_id: string;
+      admitted_event_id: string | number;
+      admitted_at: string | number;
+    }>(`SELECT namespace_id, workflow_id, run_id, update_id, admitted_event_id, admitted_at
+      FROM workflow_update_admissions WHERE history_shard_id = $1 ${cursorSql}
+      ORDER BY namespace_id, workflow_id, run_id, update_id LIMIT ${limit}`, values);
+    const hasMore = result.rows.length > pageSize;
+    const rows = result.rows.slice(0, pageSize);
+    const last = rows.at(-1);
+    return {
+      records: rows.map(row => ({
+        namespaceId: row.namespace_id,
+        workflowId: row.workflow_id,
+        runId: row.run_id,
+        updateId: row.update_id,
+        admittedEventId: Number(row.admitted_event_id),
+        admittedAt: Number(row.admitted_at),
+      })),
+      ...(hasMore && last ? { nextCursor: {
+        namespaceId: last.namespace_id,
+        workflowId: last.workflow_id,
+        runId: last.run_id,
+        updateId: last.update_id,
+      } } : {}),
+    };
   }
 
   async reconcileWorkflowUpdateAdmissions(
@@ -110,21 +138,27 @@ export class PostgresWorkflowUpdateAdmissionStore {
 
   async getWorkflowUpdateAdmissionIndexVersion(shardId: number): Promise<number> {
     this.host.assertStarted();
-    return this.host.coordinator.withOwnedShardTransaction(shardId, async client => {
-      const result = await client.query<{ version: number }>(
-        'SELECT version FROM workflow_update_admission_index_versions WHERE shard_id = $1', [shardId]);
-      return Number(result.rows[0]?.version ?? 0);
-    });
+    return this.host.coordinator.withOwnedShardTransaction(shardId, client =>
+      this.getIndexVersionInsideTransaction(client, shardId));
+  }
+
+  private async getIndexVersionInsideTransaction(client: PoolClient, shardId: number): Promise<number> {
+    const result = await client.query<{ version: number }>(
+      'SELECT version FROM workflow_update_admission_index_versions WHERE shard_id = $1', [shardId]);
+    return Number(result.rows[0]?.version ?? 0);
   }
 
   async setWorkflowUpdateAdmissionIndexVersion(shardId: number, version: number): Promise<void> {
     this.host.assertStarted();
     if (!Number.isSafeInteger(version) || version < 1) throw new RangeError('Workflow Update index version must be positive');
-    await this.host.coordinator.withOwnedShardTransaction(shardId, async client => {
-      await client.query(`INSERT INTO workflow_update_admission_index_versions(shard_id, version)
-        VALUES ($1, $2) ON CONFLICT(shard_id) DO UPDATE SET version = GREATEST(
-          workflow_update_admission_index_versions.version, EXCLUDED.version)`, [shardId, version]);
-    });
+    await this.host.coordinator.withOwnedShardTransaction(shardId, client =>
+      this.setIndexVersionInsideTransaction(client, shardId, version));
+  }
+
+  private async setIndexVersionInsideTransaction(client: PoolClient, shardId: number, version: number): Promise<void> {
+    await client.query(`INSERT INTO workflow_update_admission_index_versions(shard_id, version)
+      VALUES ($1, $2) ON CONFLICT(shard_id) DO UPDATE SET version = GREATEST(
+        workflow_update_admission_index_versions.version, EXCLUDED.version)`, [shardId, version]);
   }
 
   async applyWorkflowUpdateAdmissionChangesInsideTransaction(

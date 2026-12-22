@@ -190,9 +190,12 @@ export class PostgresArchivedWorkflowStore {
     await client.query(`INSERT INTO archived_workflow_search_attribute_values(
         namespace_id, workflow_id, run_id, attribute_name, attribute_type, value_index,
         value_text, text_token, number_value, bool_value
-      ) SELECT namespace_id, workflow_id, run_id, attribute_name, attribute_type, value_index,
-        value_text, text_token, number_value, bool_value
-      FROM workflow_search_attribute_values WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3
+      ) SELECT values_to_copy.namespace_id, values_to_copy.workflow_id, values_to_copy.run_id,
+        values_to_copy.attribute_name, values_to_copy.attribute_type, values_to_copy.value_index,
+        values_to_copy.value_text, values_to_copy.text_token, values_to_copy.number_value, values_to_copy.bool_value
+      FROM workflow_search_attribute_values AS values_to_copy JOIN archived_workflow_executions AS archived
+        USING (namespace_id, workflow_id, run_id)
+      WHERE values_to_copy.namespace_id = $1 AND values_to_copy.workflow_id = $2 AND values_to_copy.run_id = $3
       ON CONFLICT DO NOTHING`, [key.namespaceId, key.workflowId, key.runId]);
   }
 }

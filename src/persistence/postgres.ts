@@ -75,7 +75,17 @@ export function createPostgresPool(options: PostgresPoolOptions): Pool {
     application_name: options.applicationName,
     statement_timeout: statementTimeoutMs,
   });
-  if (options.onIdleClientError) pool.on('error', options.onIdleClientError);
+  const checkedOut = new WeakSet<PoolClient>();
+  const reportError = options.onIdleClientError ?? (error => console.error('PostgreSQL client error', error));
+  pool.on('connect', client => {
+    // The pool removes its idle error listener while a client is checked out.
+    client.on('error', error => {
+      if (checkedOut.has(client)) reportError(error);
+    });
+  });
+  pool.on('acquire', client => checkedOut.add(client));
+  pool.on('release', (_error, client) => checkedOut.delete(client));
+  pool.on('error', reportError);
   return pool;
 }
 

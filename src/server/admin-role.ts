@@ -12,6 +12,7 @@ import type { ChasmEngine } from '../chasm/engine.js';
 import type { ClusterMembershipCoordinator } from '../transport/cluster-membership.js';
 import type { HistoryShardRequestRouter } from '../transport/history-shard-router.js';
 import type { ServerConfig } from './config.js';
+import type { RegisterStartupCleanup } from './startup-resources.js';
 
 export interface AdminServiceDependencies {
   config: ServerConfig;
@@ -30,7 +31,10 @@ export interface AdminServices {
 }
 
 /** Builds the operator and admin services and starts the server version checker. */
-export async function startOperatorAndAdminServices(deps: AdminServiceDependencies): Promise<AdminServices> {
+export async function startOperatorAndAdminServices(
+  deps: AdminServiceDependencies,
+  registerCleanup?: RegisterStartupCleanup,
+): Promise<AdminServices> {
   const { config, asyncStore, workflowService, historyShardRouter } = deps;
   const { cluster, roles } = config;
   const historyShardCount = config.history.shardCount;
@@ -72,6 +76,7 @@ export async function startOperatorAndAdminServices(deps: AdminServiceDependenci
       onVersionInfo: info => { adminClusterInfo.versionInfo = info; },
     })
     : undefined;
+  if (serverVersionChecker) registerCleanup?.(() => serverVersionChecker.close());
   const adminService = (roles.runsAdminService || roles.runsInternalHistoryApi) && asyncStore && operatorService && workflowService
     ? new TemporalAdminService(asyncStore, adminClusterInfo, operatorService, workflowService, deps.matchingClient, historyShardRouter)
     : undefined;

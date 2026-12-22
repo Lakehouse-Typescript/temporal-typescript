@@ -35,7 +35,7 @@ import {
 } from '../domain.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { temporal } from '../temporal-proto.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { normalizeChasmVisibilityValues } from '../chasm/visibility.js';
 import {
   type ChasmExecutionRow,
@@ -782,7 +782,7 @@ export class PostgresChasmStore {
       if (expression.kind === 'and' || expression.kind === 'or') {
         return `(${compileExpression(expression.left)} ${expression.kind.toUpperCase()} ${compileExpression(expression.right)})`;
       }
-      if (expression.kind === 'not') return `NOT COALESCE((${compileExpression(expression.expression)}), FALSE)`;
+      if (expression.kind === 'not') return compileExpression(negateVisibilityQueryExpression(expression.expression));
       if (expression.kind !== 'predicate') throw new Error('Visibility query expression is invalid');
       const { attributeName, attributeType, operator, values: queryValues } = expression;
       const column = directColumns[attributeName];
@@ -832,8 +832,8 @@ export class PostgresChasmStore {
           : 'attribute_values.value_text';
       if (operator === 'STARTS_WITH' || operator === 'NOT STARTS_WITH') {
         const prefix = String(queryValues[0] ?? '');
-        const matching = exists(`left((attribute_values.value_text)::text, char_length(${parameter(prefix)})) = ${parameter(prefix)}`);
-        return operator === 'STARTS_WITH' ? matching : `NOT ${matching}`;
+        const condition = `left((attribute_values.value_text)::text, char_length(${parameter(prefix)})) = ${parameter(prefix)}`;
+        return exists(operator === 'STARTS_WITH' ? condition : `NOT (${condition})`);
       }
       let condition: string;
       const isKeyword = attributeType === indexedValueType.INDEXED_VALUE_TYPE_KEYWORD ||
@@ -843,9 +843,11 @@ export class PostgresChasmStore {
         ? postgresOrdinalText(valueColumn) : valueColumn;
       if (operator === 'BETWEEN') condition = `${comparisonColumn} BETWEEN ${parameter(queryValues[0])} AND ${parameter(queryValues[1])}`;
       else if (operator === 'IN' || operator === 'NOT IN') condition = `${valueColumn} IN (${queryValues.map(parameter).join(', ')})`;
-      else condition = `${comparisonColumn} ${operator} ${parameter(queryValues[0])}`;
+      else condition = `${comparisonColumn} ${operator === '!=' ? '=' : operator} ${parameter(queryValues[0])}`;
       const matching = exists(condition);
-      return operator === '!=' || operator === 'NOT IN' ? `NOT ${matching}` : matching;
+      return operator === '!=' || operator === 'NOT IN'
+        ? isVisibilityMembershipType(attributeType) ? `NOT ${matching}` : exists(`NOT (${condition})`)
+        : matching;
     };
     if (filter.visibilityQuery) predicates.push(compileExpression(filter.visibilityQuery));
     return { sql: predicates.join(' AND '), values };

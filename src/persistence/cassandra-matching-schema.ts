@@ -177,6 +177,17 @@ const matchingSchemaStatements = [
     revision bigint,
     PRIMARY KEY ((namespace_id, task_queue, task_queue_type, partition_id), priority_key, fairness_key, created_at, task_id, revision)
   ) WITH CLUSTERING ORDER BY (priority_key ASC, fairness_key ASC, created_at ASC, task_id ASC, revision ASC)`,
+  `CREATE TABLE IF NOT EXISTS ts_matching_tasks_by_queue_fifo (
+    namespace_id text,
+    task_queue text,
+    task_queue_type int,
+    partition_id int,
+    priority_key int,
+    created_at bigint,
+    task_id text,
+    revision bigint,
+    PRIMARY KEY ((namespace_id, task_queue, task_queue_type, partition_id), priority_key, created_at, task_id, revision)
+  ) WITH CLUSTERING ORDER BY (priority_key ASC, created_at ASC, task_id ASC, revision ASC)`,
   `CREATE TABLE IF NOT EXISTS ts_matching_tasks_by_queue_backlog (
     namespace_id text,
     task_queue text,
@@ -378,6 +389,9 @@ const requiredColumns: Record<string, readonly string[]> = {
   ts_matching_tasks_by_queue: [
     'namespace_id', 'task_queue', 'task_queue_type', 'partition_id', 'priority_key', 'fairness_key', 'created_at', 'task_id', 'revision',
   ],
+  ts_matching_tasks_by_queue_fifo: [
+    'namespace_id', 'task_queue', 'task_queue_type', 'partition_id', 'priority_key', 'created_at', 'task_id', 'revision',
+  ],
   ts_matching_tasks_by_queue_backlog: [
     'namespace_id', 'task_queue', 'task_queue_type', 'partition_id', 'priority_key', 'available_at', 'task_id',
     'revision', 'created_at',
@@ -452,6 +466,10 @@ const requiredPrimaryKeys: Record<string, CassandraPrimaryKey> = {
   ts_matching_tasks_by_queue: {
     partition: { namespace_id: 'text', task_queue: 'text', task_queue_type: 'int', partition_id: 'int' },
     clustering: { priority_key: 'int', fairness_key: 'text', created_at: 'bigint', task_id: 'text', revision: 'bigint' },
+  },
+  ts_matching_tasks_by_queue_fifo: {
+    partition: { namespace_id: 'text', task_queue: 'text', task_queue_type: 'int', partition_id: 'int' },
+    clustering: { priority_key: 'int', created_at: 'bigint', task_id: 'text', revision: 'bigint' },
   },
   ts_matching_tasks_by_queue_backlog: {
     partition: { namespace_id: 'text', task_queue: 'text', task_queue_type: 'int', partition_id: 'int' },

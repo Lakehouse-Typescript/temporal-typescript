@@ -7,6 +7,7 @@
  * concerned first.
  */
 import { workflowUpdateAdmissionChanges, workflowUpdateAdmissionsFromHistory } from './workflow-update-admissions.js';
+import type { HistoryEventDecoder } from '../history/events.js';
 import type {
   WorkflowKey,
   WorkflowUpdateAdmissionCursor,
@@ -117,9 +118,11 @@ export class SQLiteWorkflowUpdateAdmissionStore {
     }).immediate();
   }
 
-  applyWorkflowUpdateAdmissionChangesInsideTransaction(key: WorkflowKey, events: Uint8Array[]): void {
+  applyWorkflowUpdateAdmissionChangesInsideTransaction(
+    key: WorkflowKey, events: Uint8Array[], decodeEvent?: HistoryEventDecoder,
+  ): void {
     const shardId = workflowHistoryShardId(key.namespaceId, key.workflowId, this.host.historyShardCount);
-    const changes = workflowUpdateAdmissionChanges(key, events);
+    const changes = workflowUpdateAdmissionChanges(key, events, decodeEvent);
     if (changes.clearWorkflow) {
       this.host.statement(`DELETE FROM workflow_update_admissions
         WHERE history_shard_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?`)

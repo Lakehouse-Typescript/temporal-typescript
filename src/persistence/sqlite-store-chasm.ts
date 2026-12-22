@@ -28,7 +28,7 @@ import {
   type ChasmUpdateWithStartCommitResult,
 } from '../domain.js';
 import { temporal } from '../temporal-proto.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import { normalizeChasmVisibilityValues } from '../chasm/visibility.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { type ChasmExecutionRow, chasmExecutionRecord } from './sqlite-store-rows.js';
@@ -930,8 +930,7 @@ export class SQLiteChasmStore {
       return { sql: `(${left.sql} ${expression.kind.toUpperCase()} ${right.sql})`, values: [...left.values, ...right.values] };
     }
     if (expression.kind === 'not') {
-      const nested = this.compileChasmVisibilityQuerySql(expression.expression, outerAlias);
-      return { sql: `NOT COALESCE((${nested.sql}), FALSE)`, values: nested.values };
+      return this.compileChasmVisibilityQuerySql(negateVisibilityQueryExpression(expression.expression), outerAlias);
     }
     if (expression.kind !== 'predicate') throw new Error('Visibility query expression is invalid');
     const { attributeName, attributeType, operator, values } = expression;
@@ -982,17 +981,17 @@ export class SQLiteChasmStore {
       const matchingValues = [...baseValues, prefix, prefix];
       return operator === 'STARTS_WITH'
         ? { sql: matching, values: matchingValues }
-        : { sql: `NOT ${matching}`, values: matchingValues };
+        : { sql: exists('NOT (substr(attribute_values.value_text, 1, length(?)) = ?)'), values: matchingValues };
     }
     let condition: string;
     if (operator === 'BETWEEN') condition = `${valueColumn} BETWEEN ? AND ?`;
     else if (operator === 'IN' || operator === 'NOT IN') {
       condition = `${valueColumn} IN (${queryValues.map(() => '?').join(', ')})`;
-    } else condition = `${valueColumn} ${operator} ?`;
+    } else condition = `${valueColumn} ${operator === '!=' ? '=' : operator} ?`;
     const matching = exists(condition);
     const matchingValues = [...baseValues, ...queryValues];
     return operator === '!=' || operator === 'NOT IN'
-      ? { sql: `NOT ${matching}`, values: matchingValues }
+      ? { sql: isVisibilityMembershipType(attributeType) ? `NOT ${matching}` : exists(`NOT (${condition})`), values: matchingValues }
       : { sql: matching, values: matchingValues };
   }
 }

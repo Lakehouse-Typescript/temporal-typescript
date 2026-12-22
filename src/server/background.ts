@@ -16,11 +16,21 @@ import type { PrometheusRpcMetrics } from '../transport/metrics.js';
 import { coalescedRun } from './coalesced-run.js';
 import type { ServerLifecycle } from './lifecycle.js';
 import { createOutboxDrains, type BackgroundBatchResult, type OutboxDeliveryDependencies } from './outbox-delivery.js';
+import { nextPollDelayMs } from './polling.js';
 
 const MATCHING_TASK_OUTBOX_POLL_INTERVAL_MS = 25;
 const MATCHING_TASK_OUTBOX_IDLE_DELAY_MS = 100;
 const CHASM_TASK_POLL_INTERVAL_MS = 50;
 const CHASM_TASK_IDLE_DELAY_MS = 100;
+const MAX_IDLE_POLL_DELAY_MS = 1_000;
+const timerPollDelays = { activeMs: 100, idleMs: 100, maxIdleMs: MAX_IDLE_POLL_DELAY_MS };
+const batchPollDelays = { activeMs: 10, idleMs: 100, maxIdleMs: MAX_IDLE_POLL_DELAY_MS };
+const matchingOutboxPollDelays = {
+  activeMs: MATCHING_TASK_OUTBOX_POLL_INTERVAL_MS,
+  idleMs: MATCHING_TASK_OUTBOX_IDLE_DELAY_MS,
+  maxIdleMs: MAX_IDLE_POLL_DELAY_MS,
+};
+const versioningPollDelays = { activeMs: 50, idleMs: 100, maxIdleMs: MAX_IDLE_POLL_DELAY_MS };
 
 export interface BackgroundProcessorDependencies extends OutboxDeliveryDependencies {
   lifecycle: ServerLifecycle;
@@ -143,6 +153,14 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
   // History tasks must run wherever their shards are owned, including split History hosts.
   if ((config.roles.runsHistoryService || config.roles.runsBackgroundProcessors) && asyncStore && workflowService) {
     let timerProcessorRunning = false;
+    let timerNextPollAt = 0;
+    let timerDelayMs = timerPollDelays.activeMs;
+    let timerWakeRequested = false;
+    storeWrites?.subscribe(() => {
+      timerWakeRequested = true;
+      timerDelayMs = timerPollDelays.activeMs;
+      timerNextPollAt = 0;
+    });
     if (cassandraPrimaryStore) {
       let cassandraInternalTransferProcessorRunning = false;
       const runCassandraInternalTransferProcessor = (): void => {
@@ -168,17 +186,24 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       processors.push(setInterval(runCassandraTimerProcessor, 250));
     }
     processors.push(setInterval(() => {
-      if (lifecycle.shuttingDown || timerProcessorRunning) return;
+      if (lifecycle.shuttingDown || timerProcessorRunning || Date.now() < timerNextPollAt) return;
       timerProcessorRunning = true;
+      timerWakeRequested = false;
       trackBackgroundProcessor('Timer processor', async () => {
-        if (await asyncStore.hasOwnedHistoryShards()) {
-          return workflowService.processDueTimers({
-            skipInternalTransferTasks: Boolean(cassandraPrimaryStore),
-            skipTimerAndTimeoutTasks: Boolean(cassandraPrimaryStore),
-            shouldStop: () => lifecycle.shuttingDown,
-          });
+        let processed = 0;
+        try {
+          if (await asyncStore.hasOwnedHistoryShards()) {
+            processed = await workflowService.processDueTimers({
+              skipInternalTransferTasks: Boolean(cassandraPrimaryStore),
+              skipTimerAndTimeoutTasks: Boolean(cassandraPrimaryStore),
+              shouldStop: () => lifecycle.shuttingDown,
+            });
+          }
+          return processed;
+        } finally {
+          timerDelayMs = nextPollDelayMs(timerDelayMs, processed > 0 || timerWakeRequested, timerPollDelays);
+          timerNextPollAt = timerWakeRequested ? 0 : Date.now() + Math.max(0, timerDelayMs - timerPollDelays.activeMs);
         }
-        return 0;
       },
         () => { timerProcessorRunning = false; });
     }, 100));
@@ -334,10 +359,10 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       trackBackgroundProcessor('Batch operation processor', async () => {
         try {
           const processed = await historyService.processDueBatchOperations();
-          batchOperationNextDelayMs = processed > 0 ? 10 : 100;
+          batchOperationNextDelayMs = nextPollDelayMs(batchOperationNextDelayMs, processed > 0, batchPollDelays);
           return processed;
         } catch (error) {
-          batchOperationNextDelayMs = 100;
+          batchOperationNextDelayMs = MAX_IDLE_POLL_DELAY_MS;
           throw error;
         }
       },
@@ -442,6 +467,7 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
     let workerVersioningProjectionTimer: ReturnType<typeof setTimeout> | undefined;
     let workerVersioningProjectionNextDelayMs = 50;
     let matchingTaskOutboxNextPollAt = 0;
+    let matchingTaskOutboxDelayMs = MATCHING_TASK_OUTBOX_IDLE_DELAY_MS;
     // Drains on the interval and after every store write that may have queued Matching tasks, so a waiting poller
     // receives a new task without waiting for the next tick. A write during a drain may have come after its claim,
     // so a drain runs once more when it finishes.
@@ -449,14 +475,14 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       finished => trackBackgroundProcessor('Matching task outbox processor', async () => {
         try {
           const result = await drainMatchingTaskOutbox();
-          const nextDelayMs = result.processed > 0
-            ? MATCHING_TASK_OUTBOX_POLL_INTERVAL_MS
-            : MATCHING_TASK_OUTBOX_IDLE_DELAY_MS;
+          const nextDelayMs = nextPollDelayMs(matchingTaskOutboxDelayMs, result.processed > 0, matchingOutboxPollDelays);
+          matchingTaskOutboxDelayMs = nextDelayMs;
           matchingTaskOutboxNextPollAt = Date.now() + Math.max(0,
             nextDelayMs - MATCHING_TASK_OUTBOX_POLL_INTERVAL_MS);
           return result;
         } catch (error) {
-          matchingTaskOutboxNextPollAt = Date.now() + MATCHING_TASK_OUTBOX_IDLE_DELAY_MS -
+          matchingTaskOutboxDelayMs = MAX_IDLE_POLL_DELAY_MS;
+          matchingTaskOutboxNextPollAt = Date.now() + MAX_IDLE_POLL_DELAY_MS -
             MATCHING_TASK_OUTBOX_POLL_INTERVAL_MS;
           throw error;
         }
@@ -487,10 +513,12 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       trackBackgroundProcessor('Worker versioning projection processor', async () => {
         try {
           const result = await drainWorkerVersioningProjectionOutbox();
-          workerVersioningProjectionNextDelayMs = result.processed > 0 ? 50 : 100;
+          workerVersioningProjectionNextDelayMs = nextPollDelayMs(
+            workerVersioningProjectionNextDelayMs, result.processed > 0, versioningPollDelays,
+          );
           return result;
         } catch (error) {
-          workerVersioningProjectionNextDelayMs = 100;
+          workerVersioningProjectionNextDelayMs = MAX_IDLE_POLL_DELAY_MS;
           throw error;
         }
       },
