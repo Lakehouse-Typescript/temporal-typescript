@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import type { MatchingTaskSnapshot } from '../src/domain.js';
 import type { CassandraMatchingTaskStore } from '../src/matching/cassandra-matching-task-store.js';
-import type { MatchingTaskLeaseOptions } from '../src/matching/matching-task-store.js';
+import { matchingFairCandidates, matchingFairnessCandidatePageSize, type MatchingTaskLeaseOptions } from '../src/matching/matching-task-store.js';
 import { matchingTaskQueuePartitionCount } from '../src/matching/task-queue-partitions.js';
 import { temporal } from '../src/temporal-proto.js';
 import {
@@ -72,6 +72,26 @@ function crashOn(fake: AggregatingFakeCassandra, pattern: RegExp, times = 1): ()
   };
   return () => crashes;
 }
+
+test('fairness probes use Cassandra continuation pages when a partition fills the scan budget', async t => {
+  const { store } = await openStore(t);
+  const namespaceId = randomUUID();
+  const taskQueue = 'fair-pages';
+  const now = Date.now();
+  for (let index = 0; index < 300; index += 1) {
+    const id = matchingTaskIdInPartition(`alpha-${index}`, 0);
+    await store.applySnapshot(matchingTaskSnapshot(namespaceId, taskQueue, { id, fairnessKey: 'alpha', createdAt: now - 1_000 + index }));
+  }
+  const other = matchingTaskIdInPartition('zeta', 1);
+  await store.applySnapshot(matchingTaskSnapshot(namespaceId, taskQueue, { id: other, fairnessKey: 'zeta', createdAt: now - 500 }));
+  const query = { namespaceId, taskQueue, kind: 'activity' as const, limit: matchingFairnessCandidatePageSize,
+    partitionIds: Array.from({ length: matchingTaskQueuePartitionCount }, (_, index) => index) };
+  const first = await store.listCandidatePage(query);
+  assert.equal(first.hasMore, true);
+  assert.ok(!first.candidates.some(task => task.id === other));
+  const collected = await matchingFairCandidates(query, first, page => store.listCandidatePage(page));
+  assert.ok(collected.page.candidates.some(task => task.id === other));
+});
 
 test('task snapshots bind scheduled_event_id as the bigint the driver requires', async t => {
   const { store, fake } = await openCassandraMatchingStore(t, { hostId: 'strict-host' });
@@ -391,6 +411,56 @@ test('a crash between the task row and its queue indexes is repaired when Histor
   assert.deepEqual((await store.listCandidates(namespaceId, 'repair', 'activity', 10, 0)).map(task => task.id), [snapshot.id]);
   assert.equal(rowsFor(fake, 'ts_matching_tasks_by_queue', snapshot.id).length, 1);
   assert.equal(fake.dump('ts_matching_task_subqueues')[0]?.pending_pass_writes ?? null, null, 'the reservation is released');
+});
+
+test('FIFO index backfills existing tasks when a store starts with the new schema', async t => {
+  const { store, fake } = await openStore(t, 'fifo-old-host');
+  const namespaceId = randomUUID();
+  const first = matchingTaskSnapshot(namespaceId, 'fifo-migration', {
+    id: matchingTaskIdInPartition('fifo-migration-first', 0), fairnessKey: 'z',
+  });
+  const second = matchingTaskSnapshot(namespaceId, 'fifo-migration', {
+    id: matchingTaskIdInPartition('fifo-migration-second', 0), fairnessKey: 'a',
+  });
+  await store.applySnapshot(first);
+  await store.applySnapshot(second);
+  for (const row of fake.dump('ts_matching_tasks_by_queue_fifo')) {
+    await fake.execute(`DELETE FROM ts_matching_tasks_by_queue_fifo WHERE namespace_id = ? AND task_queue = ?
+      AND task_queue_type = ? AND partition_id = ? AND priority_key = ? AND created_at = ? AND task_id = ?
+      AND revision = ?`, [row.namespace_id, row.task_queue, row.task_queue_type, row.partition_id,
+      row.priority_key, row.created_at, row.task_id, row.revision]);
+  }
+  await fake.execute('DELETE FROM ts_matching_schema_migrations WHERE migration_id = ?', ['matching-queue-fifo-index-v1']);
+  assert.deepEqual(fake.dump('ts_matching_tasks_by_queue_fifo'), []);
+
+  const restarted = await openCassandraMatchingStore(t, { fake, hostId: 'fifo-new-host' });
+  assert.deepEqual(fake.dump('ts_matching_tasks_by_queue_fifo').map(row => row.task_id).sort(),
+    [first.id, second.id].sort());
+  const page = await restarted.store.listCandidatePage({
+    namespaceId, taskQueue: 'fifo-migration', kind: 'activity', partitionId: 0, orderByFifo: true,
+  });
+  assert.equal(page.candidates.length, 2);
+});
+
+test('FIFO index writes and deletes recover after a partial failure', async t => {
+  const { store, fake } = await openStore(t);
+  const namespaceId = randomUUID();
+  const snapshot = matchingTaskSnapshot(namespaceId, 'fifo-repair', { id: matchingTaskIdInPartition('fifo-repair', 0) });
+  const query = { namespaceId, taskQueue: 'fifo-repair', kind: 'activity' as const, partitionId: 0, orderByFifo: true };
+  crashOn(fake, /^INSERT INTO ts_matching_tasks_by_queue_fifo\(/);
+  await assert.rejects(store.applySnapshot(snapshot), /simulated crash/);
+  fake.beforeExecute = undefined;
+  assert.deepEqual((await store.listCandidatePage(query)).candidates, []);
+  await store.applySnapshot(snapshot);
+  assert.deepEqual((await store.listCandidatePage(query)).candidates.map(task => task.id), [snapshot.id]);
+
+  crashOn(fake, /^DELETE FROM ts_matching_tasks_by_queue_fifo /);
+  await assert.rejects(store.completeTask(snapshot.id), /simulated crash/);
+  fake.beforeExecute = undefined;
+  assert.equal(rowsFor(fake, 'ts_matching_tasks_by_queue_fifo', snapshot.id).length, 1);
+  assert.deepEqual((await store.listCandidatePage(query)).candidates, [], 'the tombstone hides the stale index entry');
+  await store.completeTask(snapshot.id);
+  assert.deepEqual(rowsFor(fake, 'ts_matching_tasks_by_queue_fifo', snapshot.id), []);
 });
 
 test('a crash after a completion tombstone leaves index rows that readers ignore and a later completion keeps', async t => {

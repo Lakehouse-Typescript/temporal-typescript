@@ -69,10 +69,11 @@ A malformed or out-of-range value is a startup error naming the variable; the se
 | `TEMPORAL_HTTP_TLS_ENABLED` | enabled when an HTTP or gRPC TLS certificate pair is configured | Enables HTTPS for the HTTP ingress |
 | `TEMPORAL_HTTP_TLS_CERT_FILE` | `TEMPORAL_GRPC_TLS_CERT_FILE` | PEM certificate chain for HTTPS on the HTTP ingress |
 | `TEMPORAL_HTTP_TLS_KEY_FILE` | `TEMPORAL_GRPC_TLS_KEY_FILE` | Private key for the HTTP ingress certificate |
-| `TEMPORAL_HEALTH_HOST` | `0.0.0.0` | Service readiness HTTP bind host |
+| `TEMPORAL_HEALTH_HOST` | `127.0.0.1` | Service readiness HTTP bind host. Set to `0.0.0.0` for container probes |
 | `TEMPORAL_HEALTH_PORT` | `7260` | Service readiness HTTP port, with `GET /healthz` |
 | `TEMPORAL_MATCHING_HEALTH_HOST` | `TEMPORAL_HEALTH_HOST` | Matching readiness HTTP bind host |
 | `TEMPORAL_MATCHING_HEALTH_PORT` | `7261` | Matching readiness HTTP port, with `GET /healthz` |
+| `TEMPORAL_METRICS_ENABLED` | `true` | Starts the Prometheus metrics HTTP listener |
 | `TEMPORAL_METRICS_HOST` | `127.0.0.1` | Prometheus metrics HTTP bind host |
 | `TEMPORAL_METRICS_PORT` | `9090` | Prometheus metrics HTTP port, with `GET /metrics` |
 | `TEMPORAL_METRICS_BEARER_TOKEN` | — | Bearer token required for metrics scrapes; required for a non-loopback metrics bind and must contain at least 32 bytes |
@@ -196,6 +197,8 @@ By default, the server checks for release recommendations at startup and every 2
 The gRPC TLS profile applies to the public API, internal Matching and History services, and remote cluster discovery. Configure a server certificate and key to enable TLS listeners; configure a CA file when using a private certificate authority. A client certificate and key enable mutual TLS for service-to-service connections. The History and `all` roles report readiness when the process owns its configured History shards. Matching reports readiness when its queue database is reachable and its initial History snapshot has finished loading. Each gRPC listener exposes `grpc.health.v1.Health` with `Check`, `List`, and `Watch`; service entries track that listener's Temporal RPCs, while API and Matching readiness also reflect their History dependencies.
 
 The HTTP ingress serves REST/JSON routes from Temporal's protobuf HTTP annotations alongside Nexus endpoints and callbacks. The listener uses loopback by default; set `TEMPORAL_HTTP_HOST` to the address used by your deployment when you expose it to other hosts. Remote REST and Nexus endpoint requests use the configured authorization provider and HTTPS. Worker-target Nexus ingress uses the endpoint's configured namespace for `worker` authorization; external-target ingress uses system-scoped `worker` authorization. Set `TEMPORAL_HTTP_TLS_CERT_FILE` and `TEMPORAL_HTTP_TLS_KEY_FILE` for a dedicated HTTP certificate, or use the gRPC certificate pair. For TLS termination at a reverse proxy, enable `TEMPORAL_HTTP_API_TRUST_PROXY`, set `TEMPORAL_HTTP_API_TRUSTED_PROXIES` to the proxy IP addresses or CIDR ranges, and configure the proxy to set `X-Forwarded-For` and `X-Forwarded-Proto`.
+
+REST payloads accept plain JSON values and return JSON shorthand when the payload encoding supports it. Use `application/json+no-payload-shorthand` as the request content type for protobuf payload objects. Add `noPayloadShorthand` to the query string to return protobuf payload objects, and `pretty` for indented responses.
 
 Expected Temporal RPC errors retain their status and message. Unexpected internal failures return a generic message with a `temporal-error-id`; structured server logs record the same ID with the RPC or HTTP operation and exception details. HTTP Nexus responses return the ID in the `temporal-error-id` header and error body, and gRPC responses return it in trailing metadata.
 

@@ -723,6 +723,35 @@ for (const backend of backends) {
       await assert.rejects(h.store.listChasmExecutions(filter, 10, -1), /page size or offset is invalid/);
     });
 
+  test(`${backend} CHASM scalar comparisons exclude missing attributes under negation`,
+    backendOptions(backend), async t => {
+      const h = await harness(t, backend);
+      for (const [index, name, attributes] of [
+        [0, 'red', { CustomKeywordField: 'red', CustomIntField: 1 }],
+        [1, 'blue', { CustomKeywordField: 'blue', CustomIntField: 5 }],
+        [2, 'missing', {}],
+      ] as const) {
+        await create(h, execution(h, name, { startTime: BASE + index * 100 }), {
+          visibility: {
+            searchAttributes: attributes,
+            searchAttributeTypes: { CustomKeywordField: KEYWORD, CustomIntField: INT },
+          },
+        });
+      }
+      const keyword: VisibilityQueryExpression = {
+        kind: 'predicate', attributeName: 'CustomKeywordField', attributeType: KEYWORD, operator: '=', values: ['red'],
+      };
+      const greater: VisibilityQueryExpression = {
+        kind: 'predicate', attributeName: 'CustomIntField', attributeType: INT, operator: '>', values: [3],
+      };
+      const filter = filterFor(h);
+      assert.deepEqual(await businessIds(h, { ...filter, visibilityQuery: { kind: 'not', expression: keyword } }, 10, 0), ['blue']);
+      assert.deepEqual(await businessIds(h, { ...filter, visibilityQuery: { kind: 'not', expression: greater } }, 10, 0), ['red']);
+      assert.deepEqual(await businessIds(h, {
+        ...filter, visibilityQuery: { kind: 'not', expression: { kind: 'and', left: greater, right: keyword } },
+      }, 10, 0), ['blue', 'red']);
+    });
+
   test(`${backend} CHASM executions ordered by CloseTime place open runs where PostgreSQL does`,
     backendOptions(backend), async t => {
       const h = await harness(t, backend);

@@ -30,6 +30,10 @@ jobs:
       - run: npm run typecheck
       - run: npm run typecheck:tests
       - run: npm run build
+      - run: npm ci --prefix test/sdk
+        if: matrix.node == 24
+      - run: npm run test:sdk
+        if: matrix.node == 24
       # Unit tests plus the end-to-end suite against SQLite (the real server process).
       - run: npm test
         if: matrix.node != 24

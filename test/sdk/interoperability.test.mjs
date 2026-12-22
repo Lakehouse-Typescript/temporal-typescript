@@ -15,6 +15,29 @@ const { greetings } = require('./nexus-service');
 
 Runtime.install({ logger: new DefaultLogger('ERROR') });
 
+test('the TypeScript SDK updates schedules without a conflict token', { timeout: 120_000 }, async () => {
+  const data = temporaryDataDirectory();
+  let server;
+  let connection;
+  try {
+    server = await launchServer({ environment: {}, dataDirectory: data.path });
+    connection = await Connection.connect({ address: server.frontendAddress });
+    const client = new Client({ connection, namespace: 'default' });
+    const handle = await client.schedule.create({
+      scheduleId: 'hourly',
+      spec: { intervals: [{ every: '1h' }] },
+      action: { type: 'startWorkflow', workflowType: 'example', taskQueue: 'schedule-queue' },
+      state: { paused: true },
+    });
+    await handle.update(previous => ({ ...previous, spec: { intervals: [{ every: '2h' }] } }));
+    assert.equal((await handle.describe()).spec.intervals[0].every, 7_200_000);
+  } finally {
+    await connection?.close();
+    try { await server?.stop(); }
+    finally { data.remove(); }
+  }
+});
+
 async function withinDeadline(operation, milliseconds) {
   let timer;
   try {

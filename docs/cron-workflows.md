@@ -9,7 +9,7 @@ The standard expression has five fields for minute, hour, day of month, month, a
 | Expression | Meaning |
 | --- | --- |
 | `0 9 * * MON-FRI` | Weekdays at 09:00 UTC |
-| `TZ=Europe/Berlin 0 9 * * MON-FRI` | Weekdays at 09:00 in Berlin |
+| `TZ=Etc/GMT-1 0 9 * * MON-FRI` | Weekdays at 09:00 at UTC+01:00 |
 | `@daily` | Every day at midnight |
 | `@every 15m` | Every 15 minutes |
 

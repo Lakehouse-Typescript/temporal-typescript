@@ -99,7 +99,7 @@ test('start records the request in WORKFLOW_EXECUTION_STARTED and schedules the 
       identity: 'starter-identity',
       input: jsonPayloads('hello', 42),
       header: { fields: { traceId: jsonPayload('trace-1') } },
-      memo: { fields: { owner: jsonPayload('alice') } },
+      memo: { fields: { owner: jsonPayload('user03') } },
       searchAttributes: { indexedFields: { CustomKeywordField: jsonPayload('blue') } },
     });
     assert.equal(response.started, true);
@@ -115,7 +115,7 @@ test('start records the request in WORKFLOW_EXECUTION_STARTED and schedules the 
     assert.equal(started.identity, 'starter-identity');
     assert.deepEqual(decodePayloads(started.input), ['hello', 42]);
     assert.deepEqual(plainFields(started.header.fields), { traceId: 'trace-1' });
-    assert.deepEqual(plainFields(started.memo.fields), { owner: 'alice' });
+    assert.deepEqual(plainFields(started.memo.fields), { owner: 'user03' });
     assert.deepEqual(plainFields(started.searchAttributes.indexedFields), { CustomKeywordField: 'blue' });
     assert.equal(started.originalExecutionRunId, runId);
     assert.equal(started.firstExecutionRunId, runId);
@@ -136,7 +136,7 @@ test('start records the request in WORKFLOW_EXECUTION_STARTED and schedules the 
     assert.equal(info.type.name, 'order-workflow');
     assert.equal(info.status, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING);
     assert.equal(info.taskQueue, 'orders');
-    assert.deepEqual(plainFields(info.memo.fields), { owner: 'alice' });
+    assert.deepEqual(plainFields(info.memo.fields), { owner: 'user03' });
     assert.equal(decodePayload(info.searchAttributes.indexedFields.CustomKeywordField), 'blue');
     assert.equal(timestampMs(info.executionTime), timestampMs(info.startTime));
     assert.equal(described.executionConfig.taskQueue.name, 'orders');

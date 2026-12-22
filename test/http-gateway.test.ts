@@ -6,6 +6,66 @@ import { temporalProtoRoot } from '../src/temporal-proto.js';
 import { TemporalHttpGateway, type HttpGatewayService } from '../src/transport/http-gateway.js';
 import { PrometheusRpcMetrics } from '../src/transport/metrics.js';
 
+test('accepts plain JSON and explicit protobuf payloads in HTTP requests', async () => {
+  const root = temporalProtoRoot as unknown as { lookupType(name: string): Record<string, unknown> };
+  type CapturedRequest = { input: { payloads: Array<{ metadata: Record<string, Buffer>; data?: Buffer }> } };
+  const requests: CapturedRequest[] = [];
+  const gateway = new TemporalHttpGateway([{
+    reflection: {
+      fullName: 'test.Service',
+      methods: {
+        Start: {
+          name: 'Start', parsedOptions: [{ '(google.api.http)': { post: '/start', body: '*' } }],
+          resolvedRequestType: root.lookupType('temporal.api.workflowservice.v1.StartWorkflowExecutionRequest'),
+          resolvedResponseType: root.lookupType('temporal.api.workflowservice.v1.StartWorkflowExecutionRequest'),
+        },
+      },
+    } as unknown as HttpGatewayService['reflection'],
+    serviceDefinition: { start: { path: '/test.Service/Start' } },
+    handlers: {
+      start: (call: { request: Record<string, unknown> }, callback: (error: unknown, response?: unknown) => void) => {
+        requests.push(call.request as unknown as CapturedRequest);
+        callback(null, call.request);
+      },
+    } as unknown as HttpGatewayService['handlers'],
+  }], { maxRequestBytes: 64 * 1024, requestTimeoutMs: 1000 });
+  const server = createServer((request, response) => { void gateway.handleSafely(request, response); });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/start`;
+    const explicit = { metadata: { encoding: Buffer.from('json/plain').toString('base64') }, data: 'e30=' };
+    const post = (body: unknown, contentType = 'application/json') => fetch(url, {
+      method: 'POST', headers: { 'content-type': contentType }, body: JSON.stringify(body),
+    });
+    const response = await post({ input: [{ value: 42 }, 'hello', null, { _protoMessageType: 'example.Message', id: 1 }, explicit] });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json() as { input: unknown }).input, [
+      { value: 42 }, 'hello', null, { _protoMessageType: 'example.Message', id: 1 }, {},
+    ]);
+    const payloads = requests[0]!.input.payloads;
+    assert.deepEqual(payloads.map(payload => payload.metadata.encoding!.toString()), ['json/plain', 'json/plain', 'binary/null', 'json/protobuf', 'json/plain']);
+    assert.equal(payloads[0]!.data!.toString(), '{"value":42}');
+    assert.equal(payloads[3]!.metadata.messageType!.toString(), 'example.Message');
+    assert.equal(payloads[4]!.data!.toString(), '{}');
+    assert.equal((await post({ input: { payloads: [explicit] } }, 'application/json+no-payload-shorthand')).status, 200);
+    assert.equal(requests[1]!.input.payloads[0]!.data!.toString(), '{}');
+    const explicitResponse = await fetch(`${url}?pretty&noPayloadShorthand`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: ['hello'] }),
+    });
+    assert.equal(explicitResponse.status, 200);
+    assert.match(explicitResponse.headers.get('content-type')!, /no-payload-shorthand/);
+    assert.deepEqual((await explicitResponse.json() as { input: unknown }).input, {
+      payloads: [{ metadata: { encoding: Buffer.from('json/plain').toString('base64') }, data: Buffer.from('"hello"').toString('base64') }],
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test('renders protobuf Any responses that use the wire type_url field', async () => {
   const metrics = new PrometheusRpcMetrics();
   const protoRoot = temporalProtoRoot as unknown as {

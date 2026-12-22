@@ -187,16 +187,16 @@ test('a workflow started with a newly added search attribute is found by a visib
     });
     const driver = new WorkflowDriver(harness, 'orders');
     await driver.start('order-a', { searchAttributes: { indexedFields: {
-      CustomerId: searchAttributePayload('alice', 'Keyword'), OrderTotal: searchAttributePayload(5, 'Int'),
+      CustomerId: searchAttributePayload('user03', 'Keyword'), OrderTotal: searchAttributePayload(5, 'Int'),
     } } });
     await driver.start('order-b', { searchAttributes: { indexedFields: {
-      CustomerId: searchAttributePayload('bob', 'Keyword'), OrderTotal: searchAttributePayload(50, 'Int'),
+      CustomerId: searchAttributePayload('user06', 'Keyword'), OrderTotal: searchAttributePayload(50, 'Int'),
     } } });
     await driver.start('order-c');
 
-    assert.deepEqual(await listWorkflowIds(harness, 'orders', 'CustomerId = "alice"'), ['order-a']);
+    assert.deepEqual(await listWorkflowIds(harness, 'orders', 'CustomerId = "user03"'), ['order-a']);
     assert.deepEqual(await listWorkflowIds(harness, 'orders', 'OrderTotal > 10'), ['order-b']);
-    assert.deepEqual(await listWorkflowIds(harness, 'orders', 'CustomerId IN ("alice", "bob")'), ['order-a', 'order-b']);
+    assert.deepEqual(await listWorkflowIds(harness, 'orders', 'CustomerId IN ("user03", "user06")'), ['order-a', 'order-b']);
     await expectRpcError(harness.rpc('listWorkflowExecutions', { namespace: 'orders', query: 'NotAdded = "x"' }),
       status.INVALID_ARGUMENT);
   });

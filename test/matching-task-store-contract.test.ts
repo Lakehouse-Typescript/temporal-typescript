@@ -10,6 +10,7 @@ import { describe, test } from 'node:test';
 import type { LeasedTask, MatchingTaskKind, MatchingTaskSnapshot } from '../src/domain.js';
 import type {
   AsyncMatchingTaskStore,
+  MatchingTaskCandidateCursor,
   MatchingTaskLeaseOptions,
   MatchingTaskPollerOptions,
   MatchingTaskQueueQuery,
@@ -487,6 +488,71 @@ for (const backend of matchingStoreBackends) {
       assert.deepEqual(await drainLeases(store, leaseOptions(namespaceId, 'fifo', partitionId)), [oldestZ, newerA]);
     });
 
+    test('FIFO candidate pages follow priority, creation time and ID across fairness keys', async t => {
+      const { store } = await open(t, backend);
+      const namespaceId = randomUUID();
+      const now = Date.now();
+      const entries = [
+        { name: 'first', priorityKey: 1, createdAt: now - 2_000, fairnessKey: 'z' },
+        { name: 'second', priorityKey: 2, createdAt: now - 9_000, fairnessKey: 'z' },
+        { name: 'third-a', priorityKey: 2, createdAt: now - 8_000, fairnessKey: 'b' },
+        { name: 'third-b', priorityKey: 2, createdAt: now - 8_000, fairnessKey: 'a' },
+        { name: 'last', priorityKey: 3, createdAt: now - 10_000, fairnessKey: 'a' },
+      ];
+      const ids: string[] = [];
+      for (const entry of entries) {
+        const id = taskIdInPartition(`fifo-page-${entry.name}`, 0);
+        ids.push(id);
+        await store.applySnapshot(taskSnapshot(namespaceId, 'fifo-pages', { ...entry, id }));
+      }
+      const query = { namespaceId, taskQueue: 'fifo-pages', kind: 'activity' as const, partitionId: 0, limit: 2 };
+      assert.ok(store.listCandidatePage);
+      for (const preferOrderedScan of [false, true]) {
+        const actual: string[] = [];
+        let after: MatchingTaskCandidateCursor | undefined;
+        for (let pageNumber = 0; pageNumber < 10; pageNumber++) {
+          const page = await store.listCandidatePage({ ...query, orderByFifo: true, preferOrderedScan,
+            ...(after ? { after } : {}) });
+          actual.push(...page.candidates.map(candidate => candidate.id));
+          if (!page.nextCursor) break;
+          after = page.nextCursor;
+        }
+        assert.deepEqual(actual, ids);
+      }
+      const fairPage = await store.listCandidatePage(query);
+      assert.deepEqual(fairPage.candidates.map(candidate => candidate.id), [ids[0], ids[3]],
+        'the default index still orders by fairness key within priority');
+      await store.getTaskQueuePartitionOwners(namespaceId, 'fifo-pages', ACTIVITY);
+      assert.equal((await store.leaseTask(leaseOptions(namespaceId, 'fifo-pages', 0)))?.id, ids[0]);
+    });
+
+    test('fairness-key cursors skip the rest of a key and return aligned cursors', async t => {
+      const { store } = await open(t, backend);
+      const namespaceId = randomUUID();
+      const now = Date.now();
+      const ids: string[] = [];
+      for (const [index, key] of ['a', 'a', 'a', 'b', 'b', 'c'].entries()) {
+        const id = taskIdInPartition(`fair-key-${index}`, 0);
+        ids.push(id);
+        await store.applySnapshot(taskSnapshot(namespaceId, 'fair-key-pages', {
+          id, fairnessKey: key, createdAt: now - 10_000 + index,
+        }));
+      }
+      assert.ok(store.listCandidatePage);
+      const query = { namespaceId, taskQueue: 'fair-key-pages', kind: 'activity' as const, partitionId: 0,
+        limit: 2, includeCursors: true };
+      const first = await store.listCandidatePage(query);
+      assert.deepEqual(first.candidates.map(task => task.id), ids.slice(0, 2));
+      assert.deepEqual(first.cursors?.map(cursor => cursor.taskId), ids.slice(0, 2));
+      assert.ok(first.nextCursor);
+      for (const preferOrderedScan of [false, true]) {
+        const next = await store.listCandidatePage({ ...query, preferOrderedScan,
+          after: { ...first.nextCursor, afterFairnessKey: true } });
+        assert.deepEqual(next.candidates.map(task => task.id), ids.slice(3, 5));
+        assert.deepEqual(next.cursors?.map(cursor => cursor.taskId), ids.slice(3, 5));
+      }
+    });
+
     test('with fairness enabled, equal-weight keys are interleaved', async t => {
       const { store } = await open(t, backend);
       const namespaceId = randomUUID();
@@ -520,6 +586,27 @@ for (const backend of matchingStoreBackends) {
       await store.getTaskQueuePartitionOwners(namespaceId, 'weights', ACTIVITY);
       const leased = await drainLeases(store, leaseOptions(namespaceId, 'weights', partitionId, { queueConfig: { fairnessEnabled: true } }));
       assert.deepEqual(leased, [heavy[0], heavy[1], light], 'weight 4 finishes two tasks (0.25, 0.5) before weight 1 (1.0)');
+    });
+
+    test('continuously backlogged keys receive their weighted share', async t => {
+      const { store } = await open(t, backend);
+      const namespaceId = randomUUID();
+      const now = Date.now();
+      const heavy = new Set<string>();
+      for (const key of ['alpha', 'zeta']) {
+        for (let index = 0; index < 12; index += 1) {
+          const id = taskIdInPartition(`weighted-${key}-${index}-${backend}`, 0);
+          if (key === 'zeta') heavy.add(id);
+          await store.applySnapshot(taskSnapshot(namespaceId, 'weighted', {
+            id, fairnessKey: key, fairnessWeight: key === 'zeta' ? 4 : 1, createdAt: now - 10_000 + index,
+          }));
+        }
+      }
+      await store.getTaskQueuePartitionOwners(namespaceId, 'weighted', ACTIVITY);
+      const leased = await drainLeases(store, leaseOptions(namespaceId, 'weighted', 0,
+        { queueConfig: { fairnessEnabled: true }, leaseMs: 600_000 }), 10);
+      assert.equal(leased.length, 10);
+      assert.equal(leased.filter(id => heavy.has(id)).length, 8);
     });
 
     test('task queue listing pages by (task pass, Temporal task ID) and filters by pass, ID range and subqueue', async t => {

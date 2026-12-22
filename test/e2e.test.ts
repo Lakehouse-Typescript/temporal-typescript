@@ -359,13 +359,15 @@ for (const backend of availableBackends()) {
       };
       const cases: Array<[string, string[]]> = [
         ["CustomerId = 'c1'", ['search-a']],
-        ["CustomerId != 'c1'", ['search-b', 'search-none']],
-        ["CustomerId NOT IN ('c1')", ['search-b', 'search-none']],
-        ["CustomerId NOT STARTS_WITH 'c1'", ['search-b', 'search-none']],
+        ["CustomerId != 'c1'", ['search-b']],
+        ["CustomerId NOT IN ('c1')", ['search-b']],
+        ["CustomerId NOT STARTS_WITH 'c1'", ['search-b']],
         ['Priority BETWEEN 0 AND 4', ['search-a']],
         ['Vip = true', ['search-a']],
         ["Tags != 'y'", ['search-none']],
-        ["CustomerId != 'c1' AND Priority != 1", ['search-b', 'search-none']],
+        ["CustomerId != 'c1' AND Priority != 1", ['search-b']],
+        ['NOT (Priority > 3)', ['search-a']],
+        ["NOT (Priority > 3 AND CustomerId = 'c1')", ['search-a', 'search-b']],
       ];
       for (const [expression, expected] of cases) assert.deepEqual(await matching(expression), expected, expression);
       await new Promise(resolve => setTimeout(resolve, 120));

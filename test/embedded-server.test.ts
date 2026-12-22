@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:net';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { nexusCallbackUrl } from '../src/history/nexus/nexus-http.js';
+import { parseServerConfig } from '../src/server/config.js';
+import {
+  reserveServerAddresses,
+  temporaryDataDirectory,
+  workflowClient,
+  type ServerAddresses,
+} from './support/server-process.js';
+import type { TemporalServer, TemporalServerConfig } from '../src/index.js';
+
+function port(address: string): string {
+  return address.slice(address.lastIndexOf(':') + 1);
+}
+
+function configuration(addresses: ServerAddresses, directory: string): TemporalServerConfig {
+  return {
+    TEMPORAL_SERVICE_ROLE: 'all',
+    TEMPORAL_ADDRESS: addresses.frontendAddress,
+    TEMPORAL_HISTORY_ADDRESS: addresses.historyAddress,
+    TEMPORAL_HISTORY_TARGET: addresses.historyAddress,
+    TEMPORAL_MATCHING_ADDRESS: addresses.matchingAddress,
+    TEMPORAL_MATCHING_TARGET: addresses.matchingAddress,
+    TEMPORAL_HISTORY_SERVICE_ADDRESS: addresses.historyServiceAddress,
+    TEMPORAL_HISTORY_SERVICE_TARGET: addresses.historyServiceAddress,
+    TEMPORAL_ADMIN_ADDRESS: addresses.adminAddress,
+    TEMPORAL_HTTP_HOST: '127.0.0.1',
+    TEMPORAL_HTTP_PORT: port(addresses.httpAddress),
+    TEMPORAL_HEALTH_HOST: '127.0.0.1',
+    TEMPORAL_HEALTH_PORT: port(addresses.healthAddress),
+    TEMPORAL_METRICS_HOST: '127.0.0.1',
+    TEMPORAL_METRICS_PORT: port(addresses.metricsAddress),
+    TEMPORAL_PERSISTENCE_DRIVER: 'sqlite',
+    TEMPORAL_DATABASE: join(directory, 'history.sqlite'),
+    TEMPORAL_MATCHING_DATABASE: join(directory, 'matching.sqlite'),
+    TEMPORAL_VERSION_CHECK_DISABLED: 'true',
+    TEMPORAL_CLUSTER_HTTP_ADDRESS: undefined,
+    TEMPORAL_NEXUS_CALLBACK_URL: undefined,
+  };
+}
+
+function listen(server: Server, address: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(Number(port(address)), '127.0.0.1', resolve);
+  });
+}
+
+function stop(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+
+test('imports and runs independent servers without changing process state', { timeout: 90_000 }, async () => {
+  const environment = { ...process.env };
+  const consoleMethods = { ...console };
+  const emitter: NodeJS.EventEmitter = process;
+  const events = ['SIGINT', 'SIGTERM', 'uncaughtException'];
+  const listeners = events.map(event => emitter.listeners(event));
+  const { startTemporalServer } = await import('../src/index.js');
+  const firstDirectory = temporaryDataDirectory();
+  const secondDirectory = temporaryDataDirectory();
+  let first: TemporalServer | undefined;
+  let second: TemporalServer | undefined;
+  let firstClient: ReturnType<typeof workflowClient> | undefined;
+  let secondClient: ReturnType<typeof workflowClient> | undefined;
+  try {
+    const firstAddresses = await reserveServerAddresses();
+    const secondAddresses = await reserveServerAddresses();
+    const firstConfig = configuration(firstAddresses, firstDirectory.path);
+    const secondConfig = configuration(secondAddresses, secondDirectory.path);
+    first = await startTemporalServer({ config: firstConfig });
+    second = await startTemporalServer({ config: secondConfig });
+    firstClient = workflowClient(firstAddresses.frontendAddress);
+    secondClient = workflowClient(secondAddresses.frontendAddress);
+
+    await firstClient.call('registerNamespace', {
+      namespace: 'only-first', workflowExecutionRetentionPeriod: { seconds: 86_400 },
+    });
+    await firstClient.call('describeNamespace', { namespace: 'only-first' });
+    await assert.rejects(secondClient.call('describeNamespace', { namespace: 'only-first' }));
+
+    const firstNexus = parseServerConfig(firstConfig).nexus.callbackUrl;
+    const secondNexus = parseServerConfig(secondConfig).nexus.callbackUrl;
+    assert.equal(nexusCallbackUrl('default', firstNexus),
+      `http://${firstAddresses.httpAddress}/namespaces/default/nexus/callback`);
+    assert.equal(nexusCallbackUrl('default', secondNexus),
+      `http://${secondAddresses.httpAddress}/namespaces/default/nexus/callback`);
+
+    const closing = first.close();
+    assert.strictEqual(first.close(), closing);
+    await closing;
+    const health = await fetch(`http://${secondAddresses.healthAddress}/healthz`);
+    assert.equal(health.status, 200);
+    await secondClient.call('describeNamespace', { namespace: 'default' });
+    assert.deepEqual({ ...process.env }, environment);
+    for (const method of ['error', 'warn', 'info', 'log', 'debug'] as const) {
+      assert.strictEqual(console[method], consoleMethods[method]);
+    }
+    for (const [index, event] of events.entries()) {
+      assert.deepEqual(emitter.listeners(event), listeners[index]);
+    }
+  } finally {
+    firstClient?.close();
+    secondClient?.close();
+    await Promise.allSettled([first?.close(), second?.close()]);
+    firstDirectory.remove();
+    secondDirectory.remove();
+  }
+});
+
+test('a failed bind releases listeners and stores for a subsequent start', { timeout: 90_000 }, async () => {
+  const { startTemporalServer } = await import('../src/index.js');
+  const directory = temporaryDataDirectory();
+  const addresses = await reserveServerAddresses();
+  const config = configuration(addresses, directory.path);
+  const blocker = createServer();
+  let server: TemporalServer | undefined;
+  try {
+    await listen(blocker, addresses.frontendAddress);
+    await assert.rejects(startTemporalServer({ config }), AggregateError);
+    await stop(blocker);
+    server = await startTemporalServer({ config });
+    const health = await fetch(`http://${addresses.healthAddress}/healthz`);
+    assert.equal(health.status, 200);
+  } finally {
+    if (blocker.listening) await stop(blocker);
+    await server?.close();
+    directory.remove();
+  }
+});
+
+test('a failure before listeners are created releases startup resources', { timeout: 90_000 }, async () => {
+  const { startTemporalServer } = await import('../src/index.js');
+  const directory = temporaryDataDirectory();
+  const addresses = await reserveServerAddresses();
+  const config = configuration(addresses, directory.path);
+  let server: TemporalServer | undefined;
+  try {
+    await assert.rejects(startTemporalServer({
+      config: { ...config, TEMPORAL_CHASM_MODULES: join(directory.path, 'missing.js') },
+    }), /Cannot find module/);
+    server = await startTemporalServer({ config });
+  } finally {
+    await server?.close();
+    directory.remove();
+  }
+});
+
+test('rejects unsupported per-instance settings before startup', async () => {
+  const { startTemporalServer } = await import('../src/index.js');
+  await assert.rejects(startTemporalServer({
+    config: { TEMPORAL_GRPC_TLS_CERT_FILE: 'certificate.pem' } as TemporalServerConfig,
+  }), /Unsupported per-instance setting: TEMPORAL_GRPC_TLS_CERT_FILE/);
+});

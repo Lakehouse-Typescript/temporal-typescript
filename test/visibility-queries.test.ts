@@ -227,6 +227,7 @@ test('custom Keyword, Int, Bool and Datetime search attributes are queryable and
     assert.deepEqual(await matching(driver, 'Priority >= 5'), ['sa-2', 'sa-3']);
     assert.deepEqual(await matching(driver, 'Priority < 5'), ['sa-1']);
     assert.deepEqual(await matching(driver, 'Priority BETWEEN 2 AND 7'), ['sa-2']);
+    assert.deepEqual(await matching(driver, 'Priority NOT BETWEEN 2 AND 7'), ['sa-1', 'sa-3']);
     assert.deepEqual(await matching(driver, 'Vip = true'), ['sa-1']);
     assert.deepEqual(await matching(driver, 'Vip = false'), ['sa-2', 'sa-3']);
     assert.deepEqual(await matching(driver, "DueAt > '2030-06-01T00:00:00Z'"), ['sa-2', 'sa-3']);
@@ -252,6 +253,28 @@ test('custom Keyword, Int, Bool and Datetime search attributes are queryable and
     await expectRpcError(driver.startRaw('sa-bad', {
       searchAttributes: { indexedFields: { Priority: jsonPayload('high') } },
     }), status.INVALID_ARGUMENT);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('legacy single-value attributes and root IDs are available in visibility', async () => {
+  const harness = await startControlPlaneHarness();
+  try {
+    await registerNamespace(harness, 'visibility-legacy');
+    await harness.operator('addSearchAttributes', {
+      namespace: 'visibility-legacy', searchAttributes: { Priority: IndexedValueType.INDEXED_VALUE_TYPE_INT },
+    });
+    const driver = new WorkflowDriver(harness, 'visibility-legacy');
+    const runId = await driver.start('legacy', { searchAttributes: { indexedFields: { Priority: jsonPayload([42]) } } });
+    assert.deepEqual(await matching(driver, 'Priority = 42'), ['legacy']);
+    assert.deepEqual(await matching(driver, "RootWorkflowId = 'legacy'"), ['legacy']);
+    assert.deepEqual(await matching(driver, `RootRunId = '${runId}'`), ['legacy']);
+    await expectRpcError(driver.startRaw('invalid-list', {
+      searchAttributes: { indexedFields: { Priority: jsonPayload([1, 2]) } },
+    }), status.INVALID_ARGUMENT);
+    await complete(driver, 'legacy', [command.upsertSearchAttributes({ Priority: jsonPayload([43]) })]);
+    assert.deepEqual(await matching(driver, 'Priority = 43'), ['legacy']);
   } finally {
     await harness.close();
   }

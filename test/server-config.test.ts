@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { EnvironmentConfigError } from '../src/config/env.js';
 import { DEFAULT_HISTORY_SHARD_COUNT } from '../src/history/history-shards.js';
 import {
-  applyNexusCallbackUrlDefault,
   parseServerConfig,
   type HostIdentity,
   type ServerConfig,
@@ -41,6 +40,7 @@ test('an empty environment yields the single-process SQLite defaults', () => {
   });
   assert.equal(config.frontendAddress, '127.0.0.1:7233');
   assert.equal(config.adminAddress, '127.0.0.1:7237');
+  assert.deepEqual(config.health, { host: '127.0.0.1', port: 7260 });
   assert.deepEqual(config.persistence, {
     driver: 'sqlite',
     databasePath: './temporal.sqlite',
@@ -104,6 +104,7 @@ test('an empty environment yields the single-process SQLite defaults', () => {
     trustLoopback: undefined,
   });
   assert.deepEqual(config.nexus, {
+    callbackUrl: 'http://127.0.0.1:7243',
     callbackMaxRequestBytes: 1024 * 1024,
     callbackMaxConcurrentRequests: 64,
     callbackRatePerNamespace: 100,
@@ -112,7 +113,7 @@ test('an empty environment yields the single-process SQLite defaults', () => {
     circuitBreakerSettingsFile: undefined,
   });
   assert.equal(config.replicationAuth, undefined);
-  assert.deepEqual(config.health, { host: '0.0.0.0', port: 7260 });
+  assert.deepEqual(config.health, { host: '127.0.0.1', port: 7260 });
   assert.equal(config.versionCheckDisabled, false);
   assert.equal(config.shutdownTimeoutMs, 30_000);
   assert.equal(config.dynamicConfigFilePath, undefined);
@@ -305,12 +306,10 @@ test('the first invalid setting in startup order is the one reported', () => {
 
 test('the Nexus callback URL defaults to the cluster HTTP address only when unset', () => {
   const config = parse({ TEMPORAL_HTTP_PORT: '9443' });
-  const unset: NodeJS.ProcessEnv = {};
-  applyNexusCallbackUrlDefault(unset, config);
-  assert.equal(unset.TEMPORAL_NEXUS_CALLBACK_URL, 'http://127.0.0.1:9443');
-  const explicit: NodeJS.ProcessEnv = { TEMPORAL_NEXUS_CALLBACK_URL: '' };
-  applyNexusCallbackUrlDefault(explicit, config);
-  assert.equal(explicit.TEMPORAL_NEXUS_CALLBACK_URL, '');
+  assert.equal(config.nexus.callbackUrl, 'http://127.0.0.1:9443');
+  assert.equal(parse({ TEMPORAL_NEXUS_CALLBACK_URL: '' }).nexus.callbackUrl, '');
+  assert.equal(parse({ TEMPORAL_NEXUS_CALLBACK_URL: 'https://example.test' }).nexus.callbackUrl,
+    'https://example.test');
 });
 
 test('a malformed setting read at request time stops the config at startup', () => {

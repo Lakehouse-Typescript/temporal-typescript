@@ -138,6 +138,21 @@ exports.asyncUpdates = async () => {
   return value;
 };
 
+exports.durableUpdate = async () => {
+  let released = false;
+  let value = 0;
+  setHandler(stop, () => { released = true; });
+  setHandler(state, () => value);
+  setHandler(change, async amount => {
+    await condition(() => released);
+    value += amount;
+    return value;
+  });
+  await condition(() => released);
+  await condition(allHandlersFinished);
+  return value;
+};
+
 exports.externalReceiver = async () => {
   let received = '';
   setHandler(go, value => { received = value; });

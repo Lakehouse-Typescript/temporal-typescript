@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer, type Server as HttpServer } from 'node:http';
+import { createServer, request as httpRequest, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { temporalProtoRoot } from '../src/temporal-proto.js';
@@ -111,6 +111,29 @@ test('path parameters win over query parameters and body fields', async () => {
     });
     assert.equal(posted.status, 200);
     assert.deepEqual(captured.map(call => call.request.namespace), ['orders', 'orders']);
+  });
+});
+
+test('slow request bodies leave processing capacity for complete requests', async () => {
+  await withGateway({ maxConcurrentRequests: 2 }, async (baseUrl, captured) => {
+    const requests = Array.from({ length: 40 }, () => {
+      const request = httpRequest(`${baseUrl}/namespaces/orders/update`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '20' },
+      });
+      request.on('error', () => {});
+      request.write('{');
+      return request;
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const response = await fetch(`${baseUrl}/namespaces/orders/update`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      assert.equal(response.status, 200);
+      assert.equal(captured.length, 1);
+    } finally {
+      for (const request of requests) request.destroy();
+    }
   });
 });
 

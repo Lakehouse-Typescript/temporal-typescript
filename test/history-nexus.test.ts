@@ -417,13 +417,17 @@ test('an external endpoint start request carries the request ID and callback, an
       }).finish(),
     } : undefined;
     // The test endpoint listens on loopback, which external endpoints may reach only when named exactly.
-    const { service, circuit } = nexusService(store, { nexusExternalAllowedAddresses: ['127.0.0.1:*'] });
+    const { service, circuit } = nexusService(store, {
+      nexusExternalAllowedAddresses: ['127.0.0.1:*'],
+      callbackUrl: 'https://callback.example:9443',
+    });
     await service.processExternalNexusTask(task);
 
     assert.equal(requests.length, 1);
     const sent = new URL(requests[0]!.url, 'http://placeholder');
     assert.equal(sent.pathname, '/prefix/svc/op');
-    assert.match(sent.searchParams.get('callback') ?? '', /\/namespaces\/default\/nexus\/callback\?callback=true$/);
+    assert.equal(sent.searchParams.get('callback'),
+      'https://callback.example:9443/namespaces/default/nexus/callback?callback=true');
     assert.equal(requests[0]!.headers['nexus-request-id'], 'request-1');
     assert.equal(requests[0]!.headers['nexus-callback-token'], nexusCompletionToken(task.taskToken, 'request-1'));
     assert.equal(requests[0]!.headers['content-type'], 'application/json');

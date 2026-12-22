@@ -48,7 +48,7 @@ npm ci --prefix test/sdk
 npm run test:sdk
 ```
 
-The SDK fixture pins its own dependencies in `test/sdk/package-lock.json`.
+The SDK fixture pins its own dependencies in `test/sdk/package-lock.json`. The suite runs serially and uses the test runner’s force-exit option after the checks and their cleanup finish, releasing native SDK handles left by crash recovery tests.
 
 ## In-process service tests
 
@@ -83,7 +83,30 @@ The [Optional integrations workflow](../.github/workflows/integrations.yml) runs
 - **Throughput**: workflows per second for a workflow that schedules one activity and completes, driven by concurrent pollers over gRPC, with p50 and p99 workflow-task completion latency.
 - **History scaling**: workflow-task completion latency as one workflow's history grows to 2,000 events, which shows how per-operation cost depends on history length.
 
-With `BENCH_BACKEND=sqlite`, `postgres` or `mysql` it starts `src/server.ts` in its own process on that store instead, as the end-to-end tests do (PostgreSQL and MySQL need `TEMPORAL_TEST_POSTGRES_URL` or `TEMPORAL_TEST_MYSQL_URL`; the benchmark creates a fresh database and drops it afterwards). `BENCH_SERVER_NODE_OPTIONS` is passed to that process as `NODE_OPTIONS`, for example `--cpu-prof --cpu-prof-dir=<dir>` to profile the server.
+With `BENCH_BACKEND=sqlite`, `postgres` or `mysql` it starts `src/server.ts` in its own process on that store instead, as the end-to-end tests do (PostgreSQL and MySQL need `TEMPORAL_TEST_POSTGRES_URL` or `TEMPORAL_TEST_MYSQL_URL`; the benchmark creates a fresh database and drops it afterwards). `BENCH_SERVER_NODE_OPTIONS` is passed to that process as `NODE_OPTIONS`. Set `BENCH_SERVER_CPU_PROFILE_DIR` to an existing directory to write a server CPU profile on shutdown.
+
+To compare the same workflow workload with the official Temporal CLI dev
+server, install the [Temporal CLI](https://github.com/temporalio/cli/releases)
+and run both commands on the same machine. Set `TEMPORAL_CLI` if the binary is
+outside `PATH`. Both targets run as separate processes with file-backed SQLite.
+
+```sh
+BENCH_BACKEND=sqlite BENCH_THROUGHPUT_ONLY=1 npm run bench -- 200 16
+BENCH_BACKEND=temporal-cli BENCH_THROUGHPUT_ONLY=1 npm run bench -- 200 16
+```
+
+One 300-workflow run on a busy 20-CPU host with Node 24.16 and Temporal CLI
+1.11.0 produced these results at concurrency 16.
+
+| Server | Workflows/s | Task completion p50 | Task completion p99 |
+| --- | ---: | ---: | ---: |
+| TypeScript, SQLite | 12.6 | 37.4 ms | 149.6 ms |
+| Temporal CLI, SQLite | 23.6 | 56.2 ms | 226.1 ms |
+
+Repeat the runs in alternating order and record machine load when comparing
+results. The benchmark drives identical gRPC requests and uses a separate task
+queue for each workflow. `BENCH_THROUGHPUT_ONLY=1` skips the history-scaling
+portion.
 
 Reference numbers from one development machine (Node.js 24, 200 workflows, concurrency 16, in-process on in-memory SQLite). "Before" is the code before three changes, switched off together in the same tree; the ranges are three runs of each, alternated:
 

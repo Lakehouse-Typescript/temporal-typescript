@@ -30,9 +30,18 @@ test('namespace roles do not authorize requests in another namespace', () => {
   assert.equal(defaultAuthorize(claims, workflowTarget('PollWorkflowTaskQueue', 'billing')), false);
 });
 
-test('namespace-less system information requires a system read role', () => {
+test('namespace access permits SDK discovery and system roles remain cluster scoped', () => {
   const target = workflowTarget('GetSystemInfo', '');
 
-  assert.equal(defaultAuthorize({ namespaceRoles: { orders: 'admin' } }, target), false);
+  assert.equal(defaultAuthorize({ namespaceRoles: {} }, target), false);
+  assert.equal(defaultAuthorize({ namespaceRoles: { orders: 'worker' } }, target), true);
   assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'read' }, target), true);
+  for (const systemRole of ['read', 'admin'] as const) {
+    assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole }, workflowTarget('GetWorkflowExecutionHistory')), false);
+    assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole }, workflowTarget('StartWorkflowExecution')), false);
+  }
+  const claims: AuthorizationClaims = { namespaceRoles: { orders: 'read' } };
+  assert.equal(defaultAuthorize(claims, workflowTarget('GetSearchAttributes', 'orders')), true);
+  assert.equal(defaultAuthorize(claims, workflowTarget('GetSearchAttributes', 'billing')), false);
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'admin' }, workflowTarget('RegisterNamespace', '')), true);
 });

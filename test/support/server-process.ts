@@ -253,6 +253,10 @@ export interface LaunchOptions {
   environment: Record<string, string>;
   dataDirectory: string;
   startupTimeoutMs?: number;
+  /** Run a built server entry point instead of the TypeScript source. */
+  serverEntry?: string;
+  /** Write a CPU profile when the server exits. */
+  cpuProfileDirectory?: string;
   /** Modules to preload with `node --import`, after tsx. */
   preloadModules?: string[];
   /** Bind addresses reserved in advance for a deployment with multiple service roles. */
@@ -288,7 +292,7 @@ export async function reserveServerAddresses(): Promise<ServerAddresses> {
   };
 }
 
-/** Starts `src/server.ts` in its own process with every listener on a free loopback port. */
+/** Starts the server in its own process with every listener on a free loopback port. */
 export async function launchServer(options: LaunchOptions): Promise<ServerProcess> {
   return launchServerAttempt(options, 0);
 }
@@ -326,9 +330,12 @@ async function launchServerAttempt(
   };
   let output = '';
   const child: ChildProcess = spawn(process.execPath, [
-    '--import', 'tsx',
+    ...(options.cpuProfileDirectory
+      ? ['--cpu-prof', `--cpu-prof-dir=${options.cpuProfileDirectory}`]
+      : []),
+    ...(options.serverEntry ? [] : ['--import', 'tsx']),
     ...(options.preloadModules ?? []).flatMap(module => ['--import', module]),
-    'src/server.ts',
+    options.serverEntry ?? 'src/server.ts',
   ], {
     cwd: repositoryRoot,
     env: environment,

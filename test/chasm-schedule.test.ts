@@ -87,7 +87,7 @@ test('CHASM schedules page, fire, and recreate through their authoritative state
   const h = harness(t);
   await h.create('alpha');
   await h.create('bravo', true);
-  await h.create('charlie');
+  await h.create('user08');
   const original = (await h.coordinator.get(h.namespace.id, 'alpha'))!;
   assert.ok(original);
   assert.equal(await h.coordinator.count({ namespaceId: h.namespace.id, paused: true }), 1);
@@ -99,7 +99,7 @@ test('CHASM schedules page, fire, and recreate through their authoritative state
   const second = await h.service.listSchedules({
     namespace: 'default', maximumPageSize: 2, nextPageToken: first.nextPageToken,
   }) as { schedules: Array<{ scheduleId: string }> };
-  assert.deepEqual(second.schedules.map(item => item.scheduleId), ['charlie']);
+  assert.deepEqual(second.schedules.map(item => item.scheduleId), ['user08']);
 
   await h.service.patchSchedule({ namespace: 'default', scheduleId: 'alpha', requestId: 'trigger-1', patch: { triggerImmediately: {} } });
   const due = (await h.coordinator.get(h.namespace.id, 'alpha'))!;

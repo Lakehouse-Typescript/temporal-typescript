@@ -13,9 +13,13 @@ Use `/healthz` as the readiness probe. For liveness, prefer a long timeout or a 
 
 Each process serves Prometheus text metrics at `GET /metrics` on `TEMPORAL_METRICS_HOST:TEMPORAL_METRICS_PORT` (default `127.0.0.1:9090`). A non-loopback bind requires `TEMPORAL_METRICS_BEARER_TOKEN`. RPC counters and duration histograms are labelled by gRPC service, method, and status code; HTTP API metrics by route and status. Feature metrics (task queue dispatch, Workflow heartbeat notifications, worker deployment overrides) are described with their features in [dynamic-config.md](dynamic-config.md).
 
+An all-in-one deployment can deliver locally owned task snapshots through the Matching handler in process when its Matching listener and advertised address share a loopback endpoint. The Matching RPC counters and durations include these calls. Local delivery uses the same 10-second deadline as a unary gRPC call. Distributed owners and TLS-enabled deployments use the gRPC transport.
+
 Calls to the History, Matching, and external Visibility stores are timed per store method. History uses `temporal_persistence_latency_seconds{operation}` and `temporal_persistence_errors_total{operation}`; Matching uses `temporal_matching_persistence_latency_seconds{operation}` and `temporal_matching_persistence_errors_total{operation}`; external Visibility uses `temporal_visibility_persistence_latency_seconds{operation}` and `temporal_visibility_persistence_errors_total{operation}`. Each latency metric is a histogram from 0.5 ms to 10 s, and each error metric counts calls that threw or rejected. `operation` is the store method name, such as `appendSignalHistory` or `leaseTaskAndAppendHistory`. Async calls are timed until their promise settles; on SQLite, History call times include waiting behind other store calls, which run one at a time. Long-poll waits for History or Matching store changes are not timed. External Visibility metrics include the store's startup initialization call.
 
 Background work is reported in two families. `temporal_background_processor_*{processor}` covers each processor's runs: their count by outcome, duration, items attempted, how many are in flight, and when the last run succeeded or failed. `temporal_background_processor_success_age_seconds{processor}` shows the age of the last successful run. `temporal_background_queue_depth{queue}` counts the items ready to process now in each queue. It is refreshed every 15 seconds, and `temporal_background_queue_snapshot_timestamp_seconds` records when the last refresh succeeded. The `queue` label is one of `history_timers`, `schedules`, `batch_operations`, `namespace_deletions`, `replication_outbox`, `matching_task_outbox`, `worker_versioning_projection_outbox`, `visibility_projection_outbox`, `chasm_tasks`, `matching_tasks`, `task_queue_user_data_replication_outbox`, `inbound_task_queue_user_data_replication_outbox`, `cassandra_history_outbox` and `cassandra_history_deletion_outbox`. Each process reports only the queues its backend and roles have. `matching_task_outbox` depth shows how many task changes are waiting for delivery to Matching. `temporal_history_shards_owned` reports the number of shard leases held by the local History process. Lease refresh errors are logged as they start, repeated errors are rate-limited to one per minute, and recovery is logged. On SQLite, PostgreSQL and MySQL, each failed delivery is logged with the task ID, and the row's `last_error` column keeps the latest error.
+
+Idle timer, batch, Matching outbox, and worker versioning polls gradually back off to one second. Local task writes wake the timer and Matching outbox processors, and active processing returns to its usual cadence. Work written by another host is picked up on the next poll.
 
 ## Logs
 
@@ -47,11 +51,17 @@ If a step fails, the process exits with code `1`. When `TEMPORAL_SHUTDOWN_TIMEOU
 
 The server creates and migrates its schema at startup. Applied migrations are recorded in the database, so a restart on an up-to-date schema does no DDL. For PostgreSQL and MySQL, roll out one host first and let it migrate before restarting the rest. Running old and new versions side by side is not tested; keep the mixed-version window short.
 
+The scheduled-event lookup index speeds activity and workflow task lookups as histories grow. The first startup also fills missing root workflow and run IDs in SQL visibility records, including archived records. Plan for the index build and visibility backfill when upgrading a large database.
+
+PostgreSQL and MySQL connection pools reconnect as the database returns. History resumes dispatch as shard leases refresh. The default shard lease is 15 seconds, so task delivery can resume after workflow reads become available.
+
 MySQL startup aligns existing History and Matching text columns to `utf8mb4_0900_bin`, matching PostgreSQL's exact string equality and C ordering. New tables use the same collation automatically.
 
 Releases that change a wire format between hosts (for example the replication signature) say so in their notes and need every affected host upgraded together.
 
 For Cassandra, run every History host on the same release when upgrading the Workflow Visibility sort index. The first active or archived Visibility listing for a namespace rebuilds its sort keys with UTF-8 byte ordering and replaces legacy keyword keys so pages use one consistent order.
+
+Matching also adds a FIFO index. For Cassandra, stop the older Matching hosts before starting the first updated host. That host backfills the index from existing tasks, then the remaining hosts can start. Backfill time depends on the number of stored task rows. SQL backends build the corresponding index at startup, so the first start can take longer on a large Matching database.
 
 Removing a custom Search Attribute also clears its active and archived sort-index partitions. Cluster-scoped removals apply across the listed namespaces.
 

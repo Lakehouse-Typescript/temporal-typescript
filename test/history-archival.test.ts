@@ -10,6 +10,7 @@ import {
 } from '../src/history/archival-service.js';
 import { ArchiveObjectStoreProviderRegistry, type ArchiveObjectStore } from '../src/history/archive-storage.js';
 import type { RpcError } from '../src/transport/grpc.js';
+import { parseVisibilityQueryExpression } from '../src/visibility-query.js';
 
 const { ArchivalState } = temporal.api.enums.v1;
 const unsetDirectoryVariable = 'TEMPORAL_TEST_UNSET_ARCHIVAL_DIRECTORY';
@@ -154,6 +155,39 @@ test('without visibility archival, archived executions come from the store and a
 
   assert.deepEqual(page.executions, [{ execution: { workflowId: 'stored', runId: 'stored-run' } }]);
   assert.equal(page.nextPageToken.length, 0);
+});
+
+test('archived visibility applies scalar and list negation to missing attributes', async () => {
+  const namespace = namespaceWith({
+    visibilityArchivalState: ArchivalState.ARCHIVAL_STATE_ENABLED,
+    visibilityArchivalUri: 'mem://visibility',
+  });
+  const types = temporal.api.enums.v1.IndexedValueType;
+  const attributes = { Priority: types.INDEXED_VALUE_TYPE_INT, Tags: types.INDEXED_VALUE_TYPE_KEYWORD_LIST };
+  const { service, providers } = archivalService(namespace, {
+    async parseVisibilityQueryAsync(query) {
+      const visibilityQuery = parseVisibilityQueryExpression(query, attributes, {});
+      return visibilityQuery ? { visibilityQuery } : {};
+    },
+  });
+  const objects = memoryObjectStore();
+  providers.register('mem', () => objects);
+  const archiver = service.visibilityArchiverForNamespace(namespace);
+  for (const [id, priority, tags] of [['a', 1, ['red']], ['b', 5, ['blue']], ['missing', undefined, undefined]] as const) {
+    const workflow = closedWorkflow(id, 1_000);
+    const key = { namespaceId: workflow.namespaceId, workflowId: workflow.workflowId, runId: workflow.runId };
+    await archiver.archive(key, workflow, { execution: { workflowId: id, runId: workflow.runId } }, priority === undefined ? {} : {
+      Priority: { attributeType: attributes.Priority, values: [priority] },
+      Tags: { attributeType: attributes.Tags, values: [...tags!] },
+    });
+  }
+  const matching = async (query: string): Promise<string[]> => {
+    const page = await service.listArchivedWorkflowExecutions({ namespace: 'default', query }) as Record<string, any>;
+    return page.executions.map((info: any) => String(info.execution.workflowId)).sort();
+  };
+  assert.deepEqual(await matching('Priority != 1'), ['b']);
+  assert.deepEqual(await matching('NOT (Priority > 3)'), ['a']);
+  assert.deepEqual(await matching("Tags != 'red'"), ['b', 'missing']);
 });
 
 test('archived History is read in bounded pages and a truncated History is rejected', async () => {

@@ -124,8 +124,8 @@ test('update records bad binaries and deleteBadBinary removes one; deleting an u
       config: {
         badBinaries: {
           binaries: {
-            'checksum-a': { reason: 'crashes', operator: 'alice' },
-            'checksum-b': { reason: 'leaks', operator: 'bob' },
+            'checksum-a': { reason: 'crashes', operator: 'user03' },
+            'checksum-b': { reason: 'leaks', operator: 'user06' },
           },
         },
       },
@@ -133,7 +133,7 @@ test('update records bad binaries and deleteBadBinary removes one; deleting an u
     const binaries = updated.config.badBinaries.binaries;
     assert.deepEqual(Object.keys(binaries).sort(), ['checksum-a', 'checksum-b']);
     assert.equal(binaries['checksum-a'].reason, 'crashes');
-    assert.equal(binaries['checksum-a'].operator, 'alice');
+    assert.equal(binaries['checksum-a'].operator, 'user03');
     assert.ok(Number(binaries['checksum-a'].createTime.seconds) > 0, 'the bad binary records its creation time');
 
     const afterDelete = await harness.rpc('updateNamespace', { namespace: 'binaries', deleteBadBinary: 'checksum-a' });

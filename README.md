@@ -2,6 +2,9 @@
 
 A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
 
+[Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
+
+
 > **v0.2.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
@@ -13,7 +16,11 @@ npm install --global temporal-typescript
 temporal-typescript
 ```
 
+Run `temporal-typescript --help` for command usage and configuration guidance.
+
 The service listens for gRPC on `127.0.0.1:7233` and for Temporal REST/JSON and Nexus HTTP traffic on `127.0.0.1:7243`, creates a `default` namespace, and stores workflow state in `./temporal.sqlite`. Point any Temporal SDK at `127.0.0.1:7233`.
+
+For Node.js tests and applications, the [programmatic API](docs/embedding.md) starts and closes the service in the current process.
 
 To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
 
@@ -42,14 +49,14 @@ Batch activity operations preserve their per-target idempotency keys across Hist
 
 | Area | State | How it is verified |
 | --- | --- | --- |
-| SQLite persistence (single process) | Production-ready | Unit tests and live end-to-end tests on every change |
-| PostgreSQL persistence | Production-ready | On-demand end-to-end and database contract tests against PostgreSQL 16 |
-| MySQL 8.0 persistence | Production-ready; first start on an empty database takes one to three minutes while the schema is created | On-demand end-to-end and database contract tests against MySQL 8.0 |
-| Cassandra persistence | Production-ready | Store contracts plus live end-to-end tests against Cassandra 5.0.9 |
-| Elasticsearch Visibility | Production-ready | Live end-to-end tests against Elasticsearch 9.6.0 |
-| OpenSearch Visibility | Production-ready | Live end-to-end tests against OpenSearch 3.10.1 |
-| Multi-host deployment (separate API, History, Matching, Worker roles) | Production-ready | Live split-role test against PostgreSQL 16 |
-| Cross-cluster replication | Production-ready | Live two-cluster test covering namespace and workflow replication, failover, and replication in the new direction |
+| SQLite persistence (single process) | Supported | Unit tests and live end-to-end tests on every change |
+| PostgreSQL persistence | Supported | On-demand end-to-end and database contract tests against PostgreSQL 16 |
+| MySQL 8.0 persistence | Supported; first start on an empty database takes one to three minutes while the schema is created | On-demand end-to-end and database contract tests against MySQL 8.0 |
+| Cassandra persistence | Supported | Store contracts plus live end-to-end tests against Cassandra 5.0.9 |
+| Elasticsearch Visibility | Supported | Live end-to-end tests against Elasticsearch 9.6.0 |
+| OpenSearch Visibility | Supported | Live end-to-end tests against OpenSearch 3.10.1 |
+| Multi-host deployment (separate API, History, Matching, Worker roles) | Supported | Live split-role test against PostgreSQL 16 |
+| Cross-cluster replication | Supported | Live two-cluster test covering namespace and workflow replication, failover, and replication in the new direction |
 
 The end-to-end suite (`test/e2e.test.ts`) starts the real server process and drives it over gRPC. For each backend it covers activities and event references, list pagination, durable timers, signals, parent-close policy, and restart with graceful shutdown.
 

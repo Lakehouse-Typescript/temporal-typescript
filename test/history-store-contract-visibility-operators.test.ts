@@ -1,8 +1,7 @@
 /**
  * Every History store compiles a visibility query on custom search attributes to its own SQL. These cases pin the
- * meaning of each operator, and in particular of the negated ones, which match a workflow when none of its values
- * matches the positive form: a workflow without the attribute matches `!=`, `NOT IN` and `NOT STARTS_WITH`, as in the
- * in-memory evaluators (archival, schedules).
+ * meaning of each operator. Missing scalar attributes do not match comparisons. Text and KeywordList use
+ * membership comparisons, which also match missing attributes when negated.
  */
 import assert from 'node:assert/strict';
 import type { WorkflowFilter } from '../src/domain.js';
@@ -40,24 +39,29 @@ historyContract('custom search attribute operators, negations included, select t
   };
   const cases: Array<[string, string[]]> = [
     ["CustomerId = 'c1'", ['a']],
-    ["CustomerId != 'c1'", ['b', 'none']],
+    ["CustomerId != 'c1'", ['b']],
     ["CustomerId IN ('c1', 'c2')", ['a', 'b']],
-    ["CustomerId NOT IN ('c1')", ['b', 'none']],
+    ["CustomerId NOT IN ('c1')", ['b']],
     ["CustomerId STARTS_WITH 'c'", ['a', 'b']],
-    ["CustomerId NOT STARTS_WITH 'c1'", ['b', 'none']],
+    ["CustomerId NOT STARTS_WITH 'c1'", ['b']],
     ['Priority = 5', ['b']],
-    ['Priority != 1', ['b', 'none']],
+    ['Priority != 1', ['b']],
     ['Priority > 1', ['b']],
     ['Priority <= 1', ['a']],
     ['Priority BETWEEN 0 AND 4', ['a']],
+    ['Priority NOT BETWEEN 0 AND 4', ['b']],
     ['Vip = true', ['a']],
-    ['Vip != true', ['b', 'none']],
+    ['Vip != true', ['b']],
     ["Tags = 'x'", ['a']],
     ["Tags != 'x'", ['b', 'none']],
     ["Tags != 'y'", ['none']],
     ["Tags IN ('x', 'z')", ['a']],
     ["Tags NOT IN ('x', 'z')", ['b', 'none']],
-    ["CustomerId != 'c1' AND Priority != 1", ['b', 'none']],
+    ["CustomerId != 'c1' AND Priority != 1", ['b']],
+    ['NOT (Priority > 3)', ['a']],
+    ["NOT (Priority > 3 AND CustomerId = 'c1')", ['a', 'b']],
+    ["NOT (Priority > 3 OR CustomerId = 'c1')", []],
+    ['NOT (Priority IS NULL)', ['a', 'b']],
   ];
   for (const [query, expected] of cases) assert.deepEqual(await matching(query), expected, query);
 });

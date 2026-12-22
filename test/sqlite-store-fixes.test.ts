@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { Database } from 'better-sqlite3';
 import { temporal } from '../src/temporal-proto.js';
-import { EventType, historyEvent } from '../src/history/events.js';
-import type { VisibilityOrder, WorkflowFilter, WorkflowKey } from '../src/domain.js';
+import { EventType, historyEvent, historyEventWithVersion } from '../src/history/events.js';
+import type { NewTask, VisibilityOrder, WorkflowFilter, WorkflowKey } from '../src/domain.js';
 import { SQLiteEventStore } from '../src/persistence/sqlite-store.js';
 import { workflowUpdateAdmissionChanges } from '../src/persistence/workflow-update-admissions.js';
 
@@ -71,6 +72,29 @@ function seededStore(): SQLiteEventStore {
 function workflowKey(workflowId: string): WorkflowKey {
   return { namespaceId: NAMESPACE_ID, workflowId, runId: `run-${workflowId}` };
 }
+
+test('SQLite skips replication lookups for local workflow starts and appends', () => {
+  const store = new SQLiteEventStore(':memory:', 'sqlite-order-cluster');
+  const replication = Reflect.get(store, 'replication') as {
+    queueWorkflowReplicationInsideTransaction(key: WorkflowKey): void;
+  };
+  let calls = 0;
+  const queue = replication.queueWorkflowReplicationInsideTransaction.bind(replication);
+  replication.queueWorkflowReplicationInsideTransaction = key => { calls++; queue(key); };
+  try {
+    store.ensureNamespace({ id: NAMESPACE_ID, name: 'sqlite-order', description: '', ownerEmail: '',
+      retentionSeconds: 86_400, createdAt: 1_700_000_000_000 });
+    const key = workflowKey('local');
+    const started = historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+      'workflowExecutionStartedEventAttributes', { workflowType: { name: 'Example' }, taskQueue: { name: 'queue' } });
+    assert.equal(store.startWorkflow({ ...key, requestId: 'start', workflowType: 'Example', taskQueue: 'queue',
+      startedAt: 1_700_000_000_000, events: [started], taskScheduledEventId: 1, scheduleWorkflowTask: false }), true);
+    store.appendHistory(key, [historyEvent(2, EventType.EVENT_TYPE_MARKER_RECORDED,
+      'markerRecordedEventAttributes', { markerName: 'marker' })]);
+    assert.equal(store.listHistory(key).length, 2);
+    assert.equal(calls, 0);
+  } finally { store.close(); }
+});
 
 function orderBy(attributeName: string, attributeType: number, direction: 'ASC' | 'DESC'): WorkflowFilter {
   const order: VisibilityOrder = { attributeName, attributeType, direction };
@@ -187,4 +211,80 @@ test('workflow update admissions keep sub-millisecond admission times, floored t
     kind: 'upsert',
     record: { ...workflowKey('w1'), updateId: 'update-1', admittedEventId: 5, admittedAt: 1_700_000_000_123 },
   }]);
+});
+
+test('SQLite task scheduling preserves sticky queues and workflow and activity priorities', () => {
+  const store = seededStore();
+  const key = workflowKey('w4');
+  try {
+    const db = (store as unknown as { db: Database }).db;
+    db.prepare(`UPDATE workflow_executions SET sticky_task_queue = ?, sticky_schedule_to_start_timeout_ms = ?,
+      priority_key = ?, fairness_key = ?, fairness_weight = ?
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ?`)
+      .run('sticky-worker', 5_000, 2, 'workflow-key', 1.5, key.namespaceId, key.workflowId, key.runId);
+    store.appendHistory(key, [
+      historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 'workflowTaskScheduledEventAttributes', {}),
+      historyEvent(3, EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 'activityTaskScheduledEventAttributes', {
+        activityId: 'activity', priority: { priorityKey: 4, fairnessKey: 'activity-key', fairnessWeight: 2 },
+      }),
+    ], []);
+    const before = Date.now();
+    store.enqueueTask({ ...key, kind: 'workflow', taskQueue: 'normal', scheduledEventId: 2 });
+    store.enqueueTask({ ...key, kind: 'activity', taskQueue: 'activities', scheduledEventId: 3 });
+    const tasks = db.prepare(`SELECT task_kind, task_queue, timeout_type, available_at, priority_key, fairness_key, fairness_weight
+      FROM tasks WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? ORDER BY temporal_task_id`)
+      .all(key.namespaceId, key.workflowId, key.runId) as Array<{
+        task_kind: string; task_queue: string; timeout_type: string | null; available_at: number;
+        priority_key: number; fairness_key: string; fairness_weight: number;
+      }>;
+    assert.deepEqual(tasks.map(task => [task.task_kind, task.task_queue, task.priority_key, task.fairness_key, task.fairness_weight]), [
+      ['workflow', 'sticky-worker', 2, 'workflow-key', 1.5],
+      ['timeout', '', 2, 'workflow-key', 1.5],
+      ['activity', 'activities', 4, 'activity-key', 2],
+    ]);
+    assert.equal(tasks[1]!.timeout_type, 'workflow-sticky-schedule-to-start');
+    assert.ok(tasks[1]!.available_at >= before + 5_000);
+  } finally {
+    store.close();
+  }
+});
+
+test('SQLite workflow tasks use appended event versions and look up older or unrelated events', () => {
+  const store = seededStore();
+  try {
+    const internals = store as unknown as { db: Database; workflowTaskVersion(task: NewTask): number | null };
+    const { db } = internals;
+    const lookup = internals.workflowTaskVersion.bind(store);
+    let lookups = 0;
+    internals.workflowTaskVersion = task => {
+      lookups++;
+      return lookup(task);
+    };
+    const updateVersion = db.prepare(`UPDATE workflow_events SET event_data = ?
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND event_id = 1`);
+    const w4 = workflowKey('w4');
+    const w2 = workflowKey('w2');
+    for (const [key, version] of [[w4, 42n], [w2, 9007199254740993n]] as const) {
+      const event = store.listHistory(key)[0]!;
+      updateVersion.run(Buffer.from(historyEventWithVersion(event, version)), key.namespaceId, key.workflowId, key.runId);
+    }
+    const scheduled = historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 'workflowTaskScheduledEventAttributes', {});
+    const task = (key: WorkflowKey, scheduledEventId: number): NewTask => ({
+      ...key, kind: 'workflow', taskQueue: 'queue', scheduledEventId,
+    });
+    store.appendHistory(w4, [scheduled], [task(w4, 2)]);
+    store.appendHistory(w2, [scheduled], [task(w2, 2)]);
+    assert.equal(lookups, 0);
+    store.enqueueTask(task(w4, 1));
+    store.appendHistory(w4, [historyEvent(3, EventType.EVENT_TYPE_MARKER_RECORDED, 'markerRecordedEventAttributes', {})],
+      [task(w2, 1)]);
+    assert.equal(lookups, 2);
+    const versions = db.prepare(`SELECT workflow_id, scheduled_event_id, task_version FROM tasks ORDER BY temporal_task_id`)
+      .all() as Array<{ workflow_id: string; scheduled_event_id: number; task_version: number | null }>;
+    assert.deepEqual(versions.map(row => [row.workflow_id, row.scheduled_event_id, row.task_version]), [
+      ['w4', 2, 42], ['w2', 2, null], ['w4', 1, 42], ['w2', 1, null],
+    ]);
+  } finally {
+    store.close();
+  }
 });
