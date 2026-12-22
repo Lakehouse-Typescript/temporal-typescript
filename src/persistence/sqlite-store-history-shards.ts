@@ -99,7 +99,11 @@ export class SQLiteHistoryShardLeases {
         SET range_id = CASE WHEN owner_id = ? THEN range_id ELSE range_id + 1 END, owner_id = ?, lease_until = ?
         WHERE shard_id BETWEEN 1 AND ? AND (owner_id = ? OR lease_until <= ?)`)
         .run(owner, owner, leaseUntil, this.host.historyShardCount, owner, now).changes;
-      if (updated < this.host.historyShardCount) {
+      const existing = updated < this.host.historyShardCount
+        ? this.host.statement(`SELECT COUNT(*) AS count FROM history_shards WHERE shard_id BETWEEN 1 AND ?`)
+          .get(this.host.historyShardCount) as { count: number }
+        : undefined;
+      if (existing && existing.count < this.host.historyShardCount) {
         this.host.statement(`WITH RECURSIVE shards(shard_id) AS (
           SELECT 1 UNION ALL SELECT shard_id + 1 FROM shards WHERE shard_id < ?
         ) INSERT OR IGNORE INTO history_shards(shard_id, range_id, owner_id, lease_until)

@@ -44,6 +44,11 @@ test('sqlite: shared shard leases renew, fence and transfer across connections',
     first.shardLeases.refreshHistoryShardLeases();
     assert.deepEqual(leases(first), [[1, 1], [4, 1]]);
 
+    first.db.prepare('DELETE FROM history_shards WHERE shard_id = ?').run(4);
+    first.shardLeases.refreshHistoryShardLeases();
+    assert.deepEqual(leases(first), [[1, 1], [4, 1]]);
+    assert.deepEqual(leases(second), [[2, 2], [3, 2]]);
+
     expire.run(2);
     expire.run(3);
     first.shardLeases.refreshHistoryShardLeases();
