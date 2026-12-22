@@ -93,37 +93,27 @@ export class SQLiteHistoryShardLeases {
     const previouslyOwned = new Set(this.historyShardLeases.keys());
     this.historyShardOwnerVerifiedUntil = 0;
     const refresh = this.host.db.transaction(() => {
-      const select = this.host.statement(`SELECT range_id, owner_id, lease_until FROM history_shards
-        WHERE shard_id = ?`);
-      const insert = this.host.statement(`INSERT OR IGNORE INTO history_shards(shard_id, range_id, owner_id, lease_until)
-        VALUES (?, 1, ?, ?)`);
-      const renew = this.host.statement(`UPDATE history_shards SET lease_until = ?
-        WHERE shard_id = ? AND owner_id = ? AND range_id = ?`);
-      const claim = this.host.statement(`UPDATE history_shards SET range_id = range_id + 1, owner_id = ?, lease_until = ?
-        WHERE shard_id = ? AND owner_id = ? AND range_id = ? AND lease_until <= ?`);
-      for (let shardId = 1; shardId <= this.host.historyShardCount; shardId++) {
-        let row = select.get(shardId) as { range_id: number; owner_id: string; lease_until: number } | undefined;
-        if (!row) {
-          insert.run(shardId, this.host.historyShardOwnerId, leaseUntil);
-          row = select.get(shardId) as { range_id: number; owner_id: string; lease_until: number } | undefined;
-        } else if (row.owner_id === this.host.historyShardOwnerId) {
-          const result = renew.run(leaseUntil, shardId, this.host.historyShardOwnerId, row.range_id);
-          if (result.changes === 1) row = { ...row, lease_until: leaseUntil };
-          else row = undefined;
-        } else if (row.lease_until <= now) {
-          const result = claim.run(this.host.historyShardOwnerId, leaseUntil, shardId, row.owner_id, row.range_id, now);
-          if (result.changes === 1) row = { range_id: row.range_id + 1, owner_id: this.host.historyShardOwnerId, lease_until: leaseUntil };
-          else row = select.get(shardId) as { range_id: number; owner_id: string; lease_until: number } | undefined;
-        }
-        if (row?.owner_id === this.host.historyShardOwnerId && row.lease_until > now) {
-          this.historyShardLeases.set(shardId, row.range_id);
-        } else {
-          this.historyShardLeases.delete(shardId);
-        }
+      const owner = this.host.historyShardOwnerId;
+      // The write transaction keeps renewal and takeover decisions atomic.
+      const updated = this.host.statement(`UPDATE history_shards
+        SET range_id = CASE WHEN owner_id = ? THEN range_id ELSE range_id + 1 END, owner_id = ?, lease_until = ?
+        WHERE shard_id BETWEEN 1 AND ? AND (owner_id = ? OR lease_until <= ?)`)
+        .run(owner, owner, leaseUntil, this.host.historyShardCount, owner, now).changes;
+      if (updated < this.host.historyShardCount) {
+        this.host.statement(`WITH RECURSIVE shards(shard_id) AS (
+          SELECT 1 UNION ALL SELECT shard_id + 1 FROM shards WHERE shard_id < ?
+        ) INSERT OR IGNORE INTO history_shards(shard_id, range_id, owner_id, lease_until)
+          SELECT shard_id, 1, ?, ? FROM shards`)
+          .run(this.host.historyShardCount, owner, leaseUntil);
       }
+      return this.host.statement(`SELECT shard_id, range_id FROM history_shards
+        WHERE shard_id BETWEEN 1 AND ? AND owner_id = ? AND lease_until > ? ORDER BY shard_id`)
+        .all(this.host.historyShardCount, owner, now) as Array<{ shard_id: number; range_id: number }>;
     });
     try {
-      refresh.immediate();
+      const leases = refresh.immediate();
+      this.historyShardLeases.clear();
+      for (const lease of leases) this.historyShardLeases.set(lease.shard_id, lease.range_id);
       // A nested backfill can be rolled back with its outer async transaction.
       if (!this.host.db.inTransaction && !this.host.archivedWorkflowBackfillComplete &&
         this.historyShardLeases.size === this.host.historyShardCount) {
