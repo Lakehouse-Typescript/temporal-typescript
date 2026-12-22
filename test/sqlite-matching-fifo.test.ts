@@ -5,6 +5,7 @@ import type { TemporalHistoryClient } from '../src/history/history-client.js';
 import { TemporalMatchingRpcService } from '../src/matching/matching-rpc-service.js';
 import { asyncifyMatchingTaskStore, type MatchingTaskCandidatePageQuery } from '../src/matching/matching-task-store.js';
 import { SQLiteMatchingTaskStore } from '../src/matching/sqlite-matching-task-store.js';
+import { matchingTaskPartitionIndex } from '../src/matching/task-queue-partitions.js';
 import { temporal } from '../src/temporal-proto.js';
 import { matchingTaskIdInPartition, matchingTaskSnapshot } from './support/matching-store-backends.js';
 

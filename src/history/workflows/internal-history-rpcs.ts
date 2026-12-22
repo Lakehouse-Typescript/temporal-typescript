@@ -629,6 +629,7 @@ export class InternalHistoryRpcs {
           .fairnessEnabledForTaskQueue(namespace.name, taskQueue, taskQueueType),
         fairnessPassDither: this.host.workflowTaskCompletionPaginationConfigProvider
           .fairnessPassDitherForTaskQueue(namespace.name, taskQueue, taskQueueType),
+        requiresEagerCandidateEvaluation: kind === 'workflow' && Object.keys(namespace.badBinaries ?? {}).length > 0,
       }),
     };
   }

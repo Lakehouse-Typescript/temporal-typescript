@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Pool } from 'pg';
+import { HistoryShardOwnershipLostError } from '../src/domain.js';
 import { createMySqlPool } from '../src/persistence/mysql.js';
 import { MySqlPgCompatiblePool } from '../src/persistence/mysql-pg-compat.js';
 import { createPostgresPool } from '../src/persistence/postgres.js';
@@ -51,6 +52,40 @@ for (const backend of ['postgres', 'mysql'] as const satisfies readonly SqlBacke
       } finally {
         await pool.end();
       }
+    }
+  });
+
+  test(`${backend}: local shard batches fence every lease and renew near expiry`, sqlTestOptions(backend), async t => {
+    const database = await freshDatabase(t, backend);
+    const pool = backend === 'postgres'
+      ? createPostgresPool({ connectionString: database.url, maxConnections: 4, applicationName: 'batch-lease-test' })
+      : new MySqlPgCompatiblePool(await createMySqlPool({ connectionString: database.url, maxConnections: 4 }),
+        { applicationName: 'batch-lease-test' }) as unknown as Pool;
+    const coordinator = new PostgresHistoryShardCoordinator(pool, {
+      historyShardCount: 4, ownerId: 'batch-owner', serviceAddress: '127.0.0.1:7001', leaseMs: 60_000,
+    });
+    try {
+      await coordinator.start();
+      await pool.query('UPDATE history_shards SET lease_until = $1 WHERE shard_id = 2', [Date.now() + 1_000]);
+      await coordinator.withLocallyOwnedShardsTransaction([3, 2, 2, 1], async client => {
+        const result = await client.query<{ lease_until: number | string }>(
+          'SELECT lease_until FROM history_shards WHERE shard_id = 2');
+        assert.ok(Number(result.rows[0]!.lease_until) > Date.now() + 30_000);
+      });
+      await pool.query('UPDATE history_shards SET range_id = range_id + 1 WHERE shard_id = 3');
+      let called = false;
+      await assert.rejects(coordinator.withLocallyOwnedShardsTransaction([1, 3], async () => { called = true; }),
+        HistoryShardOwnershipLostError);
+      assert.equal(called, false);
+      await coordinator.withLocallyOwnedShardsTransaction([1, 2], async () => undefined);
+      await pool.query('UPDATE history_hosts SET instance_id = $1 WHERE owner_id = $2', ['replacement', 'batch-owner']);
+      await assert.rejects(coordinator.withLocallyOwnedShardsTransaction([1, 2], async () => { called = true; }),
+        HistoryShardOwnershipLostError);
+      assert.equal(called, false);
+      await assert.rejects(coordinator.withLocallyOwnedShardsTransaction([], async () => undefined));
+    } finally {
+      try { await coordinator.close(); }
+      finally { await pool.end(); }
     }
   });
 }

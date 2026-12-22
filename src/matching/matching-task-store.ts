@@ -18,6 +18,8 @@ export interface MatchingQueueConfig {
   fairnessWeightOverrides?: Record<string, number> | null;
   fairnessEnabled?: unknown;
   fairnessPassDither?: unknown;
+  /** History needs to inspect every candidate for side effects such as bad-binary resets. */
+  requiresEagerCandidateEvaluation?: boolean;
   [field: string]: unknown;
 }
 
@@ -389,6 +391,8 @@ export function allocateMatchingTaskPass(ackPass: bigint, nextPass: bigint, fair
 }
 
 export interface MatchingTaskStore {
+  /** The store can serve short FIFO pages efficiently. */
+  readonly supportsSmallFifoCandidateReads?: boolean;
   close(): void | Promise<void>;
   healthCheck(): void | Promise<void>;
   getQueueDepth(now: number): number | Promise<number>;

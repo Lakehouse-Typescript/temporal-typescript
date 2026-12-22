@@ -302,6 +302,50 @@ export class PostgresHistoryShardCoordinator {
     });
   }
 
+  /** Locks a set of locally owned shards in order and verifies every lease. */
+  async withLocallyOwnedShardsTransaction<T>(
+    shardIds: readonly number[],
+    operation: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    const ids = [...new Set(shardIds)].sort((left, right) => left - right);
+    if (ids.length === 0) throw new Error('At least one History shard is required for an owned transaction');
+    for (const id of ids) this.assertValidShardId(id);
+    return withPostgresTransaction(this.pool, async client => {
+      if (this.closed) throw new HistoryShardOwnershipLostError(ids[0]!);
+      const parameters = ids.map((_, index) => `$${index + 1}`).join(', ');
+      const result = await client.query<HistoryShardRow>(`SELECT shard_id, range_id, owner_id, lease_until
+        FROM history_shards WHERE shard_id IN (${parameters}) ORDER BY shard_id FOR UPDATE`, ids);
+      const rows = new Map(result.rows.map(row => [Number(row.shard_id), row]));
+      const now = Date.now();
+      const renew: number[] = [];
+      for (const id of ids) {
+        const row = rows.get(id);
+        const range = this.leases.get(id);
+        if (!row || Number(row.lease_until) <= now || range === undefined ||
+          row.owner_id !== this.ownerId || Number(row.range_id) !== range) {
+          this.leases.delete(id);
+          throw new HistoryShardOwnershipLostError(id, row?.owner_id);
+        }
+        if (Number(row.lease_until) <= now + this.leaseMs / 2) renew.push(id);
+      }
+      if (this.serviceAddress) {
+        const host = await client.query<HistoryHostRow>(`SELECT instance_id, lease_until FROM history_hosts
+          WHERE owner_id = $1`, [this.ownerId]);
+        const current = host.rows[0];
+        if (current?.instance_id !== this.ownerInstanceId || Number(current.lease_until) <= now) {
+          for (const id of ids) this.leases.delete(id);
+          throw new HistoryShardOwnershipLostError(ids[0]!, this.ownerId);
+        }
+      }
+      if (renew.length > 0) {
+        const renewedIds = renew.map((_, index) => `$${index + 3}`).join(', ');
+        await client.query(`UPDATE history_shards SET lease_until = $1
+          WHERE owner_id = $2 AND shard_id IN (${renewedIds})`, [now + this.leaseMs, this.ownerId, ...renew]);
+      }
+      return operation(client);
+    });
+  }
+
   async withActiveShardLeasesTransaction<T>(
     shardIds: number[],
     operation: (client: PoolClient) => Promise<T>,

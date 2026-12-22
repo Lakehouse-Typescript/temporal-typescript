@@ -40,6 +40,7 @@ import {
   type MatchingTaskQueueQuery,
 } from './matching-task-store.js';
 import type { TemporalMatchingClient } from './matching-client.js';
+import { evaluateFifoCandidatePage, evaluateFifoMatchingCandidates, fifoInitialCandidatePageSize } from './matching-candidate-evaluation.js';
 import { workerCommandTaskToken } from './worker-command-token.js';
 import { nexusDispatchTaskToken } from './nexus-dispatch-token.js';
 import {
@@ -1421,12 +1422,27 @@ export class TemporalMatchingRpcService {
                 taskQueue: candidateTaskQueue,
                 kind,
                 limit: fifo ? matchingCandidatePageSize : matchingFairnessCandidatePageSize,
-                ...(fifo ? { orderByFifo: true } : {}),
+                ...(fifo ? { orderByFifo: true, ...(kind === 'workflow' ? { includeCursors: true } : {}) } : {}),
                 ...(partitionId === undefined ? {} : { partitionId }),
                 ...(partitionId === undefined ? { partitionIds: normalizedPartitionIds } : {}),
               };
+              let smallPageRead = false;
               const fetchCandidatePage = async (after?: MatchingTaskCandidateCursor) => {
                 const query = { ...pageQuery, ...(after === undefined ? {} : { after }) };
+                smallPageRead = false;
+                if (this.taskStore.supportsSmallFifoCandidateReads && fifo && kind === 'workflow' && partitionId !== undefined) {
+                  const page = await this.listMatchingCandidatePage({ ...query, limit: fifoInitialCandidatePageSize });
+                  const cursors = page.cursors;
+                  // Partial pages and stores without cursor metadata keep the full query.
+                  if (!page.hasMore && cursors?.length === page.candidates.length &&
+                    page.candidates.every((candidate, index) => candidate.namespaceId === namespaceId &&
+                      candidate.partitionId === partitionId &&
+                      cursors[index]?.taskId === candidate.id) &&
+                    (!cursors.length || page.nextCursor?.taskId === cursors.at(-1)?.taskId)) {
+                    smallPageRead = true;
+                    return page;
+                  }
+                }
                 const page = await (enableAdaptiveOrderedScan
                   ? this.listMatchingCandidatePageWithAdaptiveScan(scanKey, scanState, scanRevision, query)
                   : this.listMatchingCandidatePage(query));
@@ -1465,17 +1481,29 @@ export class TemporalMatchingRpcService {
                   continue;
                 }
               }
-              const candidates = candidatePage.candidates;
+              let candidates = candidatePage.candidates;
               if (!candidates.length) continue;
 
-              const evaluated = await this.history.evaluateMatchingTaskCandidates({
-                namespaceId,
-                taskQueue: candidateTaskQueue,
-                taskQueueType,
-                kind,
-                pollRequest,
-                candidates,
+              const evaluate = (batch: LeasedTask[]) => this.history.evaluateMatchingTaskCandidates({
+                namespaceId, taskQueue: candidateTaskQueue, taskQueueType, kind, pollRequest, candidates: batch,
               });
+              let evaluated: Awaited<ReturnType<typeof evaluate>>;
+              if (fifo && kind === 'workflow' && candidates.every(candidate => candidate.namespaceId === namespaceId)) {
+                const result: Awaited<ReturnType<typeof evaluateFifoCandidatePage>> = smallPageRead
+                  ? await evaluateFifoCandidatePage(candidatePage,
+                    (after, limit) => this.listMatchingCandidatePage({ ...pageQuery, after, limit }),
+                    evaluate, matchingCandidatePageSize)
+                  : await evaluateFifoMatchingCandidates(candidatePage, evaluate);
+                if (smallPageRead) {
+                  candidatePage = { ...candidatePage };
+                  if (result.nextCursor) candidatePage.nextCursor = result.nextCursor;
+                  else delete candidatePage.nextCursor;
+                }
+                candidates = result.candidates;
+                evaluated = result;
+              } else {
+                evaluated = await evaluate(candidates);
+              }
               const evaluatedFifo = evaluated.queueConfig?.fairnessEnabled !== true;
               if (fifo !== evaluatedFifo) {
                 fifoByQueue.set(candidateTaskQueue, evaluatedFifo);

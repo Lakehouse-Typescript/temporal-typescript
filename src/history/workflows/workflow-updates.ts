@@ -546,10 +546,28 @@ export class WorkflowUpdates {
       const pending = ranges.filter(range => this.host.workflowUpdateRecoveredRanges.get(range.shardId) !== range.rangeId);
       const completed: HistoryShardRange[] = [];
       try {
-        for (let offset = 0; offset < pending.length; offset += 4) {
-          const batch = pending.slice(offset, offset + 4);
-          const results = await Promise.all(batch.map(range => this.recoverWorkflowUpdateShard(range.shardId, range.rangeId)));
-          batch.forEach((range, index) => { if (results[index]) completed.push(range); });
+        const prepareEmpty = this.host.asyncStore.prepareEmptyWorkflowUpdateRecoveryShards;
+        const batchSize = prepareEmpty ? 16 : 4;
+        for (let offset = 0; offset < pending.length; offset += batchSize) {
+          const batch = pending.slice(offset, offset + batchSize);
+          let empty = new Map<number, number>();
+          if (prepareEmpty) {
+            try {
+              empty = await prepareEmpty.call(this.host.asyncStore, batch.map(range => range.shardId));
+            } catch (error) {
+              // A changed lease can affect one shard. Recover each shard separately in that case.
+              if (!(error instanceof HistoryShardOwnershipLostError)) throw error;
+            }
+          }
+          for (let start = 0; start < batch.length; start += 4) {
+            const group = batch.slice(start, start + 4);
+            const results = await Promise.all(group.map(range => {
+              const indexVersion = empty.get(range.shardId);
+              const recovery = indexVersion === undefined ? undefined : { indexVersion, page: { records: [] } };
+              return this.recoverWorkflowUpdateShard(range.shardId, range.rangeId, recovery);
+            }));
+            group.forEach((range, index) => { if (results[index]) completed.push(range); });
+          }
         }
       } finally {
         if (completed.length > 0) {
@@ -570,7 +588,11 @@ export class WorkflowUpdates {
     }
   }
 
-  private async recoverWorkflowUpdateShard(shardId: number, verifiedRangeId?: number): Promise<boolean> {
+  private async recoverWorkflowUpdateShard(
+    shardId: number,
+    verifiedRangeId?: number,
+    prepared?: { indexVersion: number; page?: WorkflowUpdateAdmissionPage },
+  ): Promise<boolean> {
     let rangeId = verifiedRangeId;
     if (rangeId === undefined) {
       const info = await this.host.asyncStore.getHistoryShardInfo(shardId);
@@ -582,7 +604,7 @@ export class WorkflowUpdates {
     if (recoveredRange !== undefined) this.clearWorkflowUpdateRecoveryState(shardId);
 
     try {
-      const recovery = await this.host.asyncStore.prepareWorkflowUpdateRecoveryPage?.(shardId, 500);
+      const recovery = prepared ?? await this.host.asyncStore.prepareWorkflowUpdateRecoveryPage?.(shardId, 500);
       await this.rebuildWorkflowUpdateAdmissionIndex(shardId, recovery?.indexVersion);
       await this.recoverWorkflowUpdateAdmissions(shardId, recovery?.page);
     } catch (error) {
@@ -1076,6 +1098,7 @@ export class WorkflowUpdates {
   }
 
   async rejectUnprocessedWorkflowUpdates(key: WorkflowKey, taskToken: string): Promise<void> {
+    if (!this.hasUnprocessedWorkflowUpdateForTask(key, taskToken)) return;
     const record = await this.host.asyncStore.getWorkflow(key);
     const history = record ? await this.host.asyncStore.listHistory(key) : undefined;
     const rejectedUpdateIds = rejectUnprocessedWorkflowUpdates(this.host.workflowUpdates, key, taskToken, history);

@@ -560,6 +560,10 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     return this.updateAdmissions.prepareWorkflowUpdateRecoveryPage(shardId, pageSize);
   }
 
+  prepareEmptyWorkflowUpdateRecoveryShards(shardIds: readonly number[]) {
+    return this.updateAdmissions.prepareEmptyWorkflowUpdateRecoveryShards(shardIds);
+  }
+
   setWorkflowUpdateAdmissionIndexVersion(shardId: number, version: number): Promise<void> {
     return this.updateAdmissions.setWorkflowUpdateAdmissionIndexVersion(shardId, version);
   }

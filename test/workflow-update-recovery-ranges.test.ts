@@ -66,6 +66,41 @@ test('a shard lost during recovery leaves other verified ranges recoverable', as
   assert.deepEqual([...recovered], [[2, 20]]);
 });
 
+test('batched recovery uses empty results and falls back when a lease changes', async () => {
+  const ranges = [{ shardId: 1, rangeId: 10 }, { shardId: 2, rangeId: 20 }, { shardId: 3, rangeId: 30 }];
+  const recovered = new Map<number, number>();
+  const individual: number[] = [];
+  let snapshots = 0;
+  let loseLease = false;
+  const store = {
+    listOwnedHistoryShardRanges: async () => ++snapshots % 2 === 0 && loseLease ? ranges.slice(1) : ranges,
+    prepareEmptyWorkflowUpdateRecoveryShards: async (ids: number[]) => {
+      assert.deepEqual(ids, [1, 2, 3]);
+      if (loseLease) throw new HistoryShardOwnershipLostError(1);
+      return new Map([[1, 1], [3, 2]]);
+    },
+    prepareWorkflowUpdateRecoveryPage: async (id: number) => {
+      individual.push(id);
+      if (loseLease && id === 1) throw new HistoryShardOwnershipLostError(id);
+      return { indexVersion: 1, page: { records: [] } };
+    },
+  };
+  const updates = new WorkflowUpdates({
+    asyncStore: store, workflowUpdateRecoveredRanges: recovered,
+    workflowUpdates: new Map(), speculativeWorkflowTasks: new Map(),
+  } as unknown as WorkflowUpdatesHost);
+  await updates.recoverAdmittedWorkflowUpdates();
+  assert.deepEqual(individual, [2]);
+  assert.deepEqual([...recovered], [[1, 10], [2, 20], [3, 30]]);
+  recovered.clear();
+  individual.length = 0;
+  snapshots = 0;
+  loseLease = true;
+  await updates.recoverAdmittedWorkflowUpdates();
+  assert.deepEqual(individual, [1, 2, 3]);
+  assert.deepEqual([...recovered], [[2, 20], [3, 30]]);
+});
+
 test('recovery retains completed ranges when a later batch fails', async () => {
   const recovered = new Map<number, number>();
   const ranges = Array.from({ length: 5 }, (_, index) => ({ shardId: index + 1, rangeId: index + 10 }));

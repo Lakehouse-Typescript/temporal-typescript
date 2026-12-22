@@ -55,6 +55,7 @@ test('matching uses the same History for candidate checks and worker versioning'
     pollRequestJson: '{}', candidatesJson: JSON.stringify([task]),
   });
   assert.equal(JSON.parse(String(response.decisionsJson)).task.eligible, true);
+  assert.equal(JSON.parse(String(response.queueConfigJson)).requiresEagerCandidateEvaluation, false);
   assert.equal(historyReads, 1);
 });
 
@@ -145,6 +146,7 @@ test('matching refreshes History after a bad-binary check that can read storage'
     pollRequestJson: '{}', candidatesJson: JSON.stringify([task]),
   });
   assert.equal(JSON.parse(String(response.decisionsJson)).task.eligible, false);
+  assert.equal(JSON.parse(String(response.queueConfigJson)).requiresEagerCandidateEvaluation, true);
   assert.equal(historyReads, 2);
 });
 

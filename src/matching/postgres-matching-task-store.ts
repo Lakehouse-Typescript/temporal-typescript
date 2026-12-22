@@ -155,6 +155,7 @@ function positiveInt64(value: unknown): boolean {
 const taskKinds = ['workflow', 'workflow-query', 'activity', 'nexus', 'nexus-cancel', 'nexus-handler-callback'] as const;
 
 export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
+  readonly supportsSmallFifoCandidateReads = true;
   private readonly pool: Pool;
   private readonly ownsPool: boolean;
   private readonly historyShardCount: number;

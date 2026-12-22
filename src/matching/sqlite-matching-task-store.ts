@@ -138,6 +138,7 @@ export interface SQLiteMatchingHostOptions {
 }
 
 export class SQLiteMatchingTaskStore implements MatchingTaskStore {
+  readonly supportsSmallFifoCandidateReads = true;
   private readonly db: Database.Database;
   private readonly historyShardCount: number;
   private readonly matchingHostName: string;

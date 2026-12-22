@@ -1213,6 +1213,8 @@ export type NativeAsyncEventStore = Omit<AsyncEventStore,
   /** Initializes an empty shard's index and reads the first page under one shard lease. */
   prepareWorkflowUpdateRecoveryPage?(shardId: number, pageSize: number):
     Promise<{ indexVersion: number; page?: WorkflowUpdateAdmissionPage }>;
+  /** Initializes and returns shards with no admission state, under their local ownership locks. */
+  prepareEmptyWorkflowUpdateRecoveryShards?(shardIds: readonly number[]): Promise<Map<number, number>>;
   listBufferedWorkflowEventsPage?(key: WorkflowKey, afterSequenceId: number, limit: number):
     Promise<Array<{ sequenceId: number; eventData: Uint8Array }>>;
   getBufferedWorkflowEventsReadVersion?(key: WorkflowKey): Promise<string | undefined>;

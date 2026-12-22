@@ -61,6 +61,47 @@ export class PostgresWorkflowUpdateAdmissionStore {
     });
   }
 
+  /** Returns the initialized versions of shards with no admission state to recover. */
+  async prepareEmptyWorkflowUpdateRecoveryShards(shardIds: readonly number[]): Promise<Map<number, number>> {
+    this.host.assertStarted();
+    if (shardIds.length === 0) return new Map();
+    if (shardIds.length > 32) throw new RangeError('At most 32 Workflow Update recovery shards may be prepared');
+    const ids = [...new Set(shardIds)];
+    return this.host.coordinator.withLocallyOwnedShardsTransaction(ids, async client => {
+      const parameters = ids.map((_, index) => `$${index + 1}`).join(', ');
+      const result = await client.query<{
+        shard_id: number | string;
+        version: number | string;
+        has_open: number | string;
+        has_admissions: number | string;
+      }>(`SELECT shards.shard_id, COALESCE(versions.version, 0) AS version,
+        CASE WHEN COALESCE(versions.version, 0) < 1 AND EXISTS (
+          SELECT 1 FROM workflow_executions AS executions WHERE executions.history_shard_id = shards.shard_id
+            AND executions.status IN ('running', 'paused')
+        ) THEN 1 ELSE 0 END AS has_open,
+        CASE WHEN EXISTS (SELECT 1 FROM workflow_update_admissions AS admissions
+          WHERE admissions.history_shard_id = shards.shard_id) THEN 1 ELSE 0 END AS has_admissions
+        FROM history_shards AS shards LEFT JOIN workflow_update_admission_index_versions AS versions
+          ON versions.shard_id = shards.shard_id WHERE shards.shard_id IN (${parameters})`, ids);
+      const ready = new Map<number, number>();
+      const initialize: number[] = [];
+      for (const row of result.rows) {
+        if (Number(row.has_open) || Number(row.has_admissions)) continue;
+        const id = Number(row.shard_id);
+        const version = Number(row.version);
+        ready.set(id, Math.max(1, version));
+        if (version < 1) initialize.push(id);
+      }
+      if (initialize.length > 0) {
+        const values = initialize.map((_, index) => `($${index + 1}, 1)`).join(', ');
+        await client.query(`INSERT INTO workflow_update_admission_index_versions(shard_id, version) VALUES ${values}
+          ON CONFLICT(shard_id) DO UPDATE SET version = GREATEST(
+            workflow_update_admission_index_versions.version, EXCLUDED.version)`, initialize);
+      }
+      return ready;
+    });
+  }
+
   private async listWorkflowUpdateAdmissionsInsideTransaction(
     client: PoolClient, shardId: number, pageSize: number, cursor?: WorkflowUpdateAdmissionCursor,
   ): Promise<WorkflowUpdateAdmissionPage> {
