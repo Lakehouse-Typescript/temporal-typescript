@@ -150,6 +150,7 @@ test('completes a workflow and activity over the gRPC service', async () => {
   } finally {
     client?.close();
     if (serverBound) await new Promise<void>(resolve => server.tryShutdown(() => resolve()));
+    await service.close();
     store.close();
   }
 });
@@ -304,6 +305,7 @@ test('request cancel validates the execution chain, keeps its reason and links, 
   } finally {
     client?.close();
     if (serverBound) await new Promise<void>(resolve => server.tryShutdown(() => resolve()));
+    await service.close();
     store.close();
   }
 });

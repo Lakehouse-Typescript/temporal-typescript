@@ -225,6 +225,7 @@ test('Update and Poll wait for Workflow Update acceptance to commit', async () =
     await Promise.allSettled(pendingCalls);
     client?.close();
     if (serverBound) await new Promise<void>(resolve => server.tryShutdown(() => resolve()));
+    await service.close();
     store.close();
   }
 });

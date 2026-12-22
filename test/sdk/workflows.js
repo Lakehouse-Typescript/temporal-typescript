@@ -10,6 +10,13 @@ const { attemptActivity } = proxyActivities({
   startToCloseTimeout: '5s', retry: { initialInterval: '100ms', maximumAttempts: 3 },
 });
 const { localEcho } = proxyLocalActivities({ startToCloseTimeout: '5s' });
+const { failActivity } = proxyActivities({
+  startToCloseTimeout: '5s', retry: { maximumAttempts: 3, initialInterval: '100ms' },
+});
+const { unpolledActivity } = proxyActivities({
+  taskQueue: 'unpolled-reference', scheduleToStartTimeout: '1s', startToCloseTimeout: '5s',
+  retry: { maximumAttempts: 1 },
+});
 const { longActivity } = proxyActivities({
   startToCloseTimeout: '10s', heartbeatTimeout: '2s',
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
@@ -48,6 +55,47 @@ exports.localAndTimer = async () => {
 exports.retryWorkflow = async () => {
   if (workflowInfo().attempt === 1) throw ApplicationFailure.create({ message: 'Retry workflow' });
   return workflowInfo().attempt;
+};
+
+exports.failedWorkflow = async () => {
+  throw ApplicationFailure.nonRetryable('Payment declined', 'Declined', { code: 42 });
+};
+
+exports.failedActivityFlow = async () => {
+  try {
+    await failActivity();
+    throw new Error('Activity unexpectedly succeeded');
+  } catch (error) {
+    if (error.name !== 'ActivityFailure') throw error;
+    return { name: error.name, cause: error.cause?.name, type: error.cause?.type,
+      details: error.cause?.details, retryState: error.retryState };
+  }
+};
+
+exports.unpolledActivityFlow = async () => {
+  try {
+    await unpolledActivity();
+    throw new Error('Activity unexpectedly succeeded');
+  } catch (error) {
+    if (error.name !== 'ActivityFailure') throw error;
+    return { name: error.name, cause: error.cause?.name,
+      timeoutType: error.cause?.timeoutType, retryState: error.retryState };
+  }
+};
+
+exports.failedChild = async () => {
+  throw ApplicationFailure.nonRetryable('Child declined', 'ChildDeclined', { code: 17 });
+};
+
+exports.failedChildFlow = async () => {
+  try {
+    await executeChild('failedChild', { workflowId: `${workflowInfo().workflowId}-child` });
+    throw new Error('Child unexpectedly succeeded');
+  } catch (error) {
+    if (error.name !== 'ChildWorkflowFailure') throw error;
+    return { name: error.name, cause: error.cause?.name, type: error.cause?.type,
+      details: error.cause?.details, retryState: error.retryState };
+  }
 };
 
 exports.cancelFlow = async () => {

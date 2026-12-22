@@ -520,6 +520,21 @@ test('continue-as-new preserves the requested initiator and defaults the success
   });
 });
 
+test('continue-as-new records the requested queue and starts the successor on a normal queue', async () => {
+  await withDriver('continue', async driver => {
+    const { runId, task } = await startAndPoll(driver, 'sticky-chain');
+    await driver.completeWorkflowTask(task, [command.continueAsNew({
+      taskQueue: { name: 'worker-sticky', kind: enums.TaskQueueKind.TASK_QUEUE_KIND_STICKY, normalName: 'normal' },
+    })]);
+    const continued = (await driver.history('sticky-chain', runId)).at(-1)!.workflowExecutionContinuedAsNewEventAttributes;
+    const started = (await driver.history('sticky-chain'))[0]!.workflowExecutionStartedEventAttributes;
+    assert.equal(continued.taskQueue.kind, enums.TaskQueueKind.TASK_QUEUE_KIND_STICKY);
+    assert.equal(continued.taskQueue.normalName, 'normal');
+    assert.equal(started.taskQueue.name, 'worker-sticky');
+    assert.equal(started.taskQueue.kind, enums.TaskQueueKind.TASK_QUEUE_KIND_NORMAL);
+  });
+});
+
 test('CONTINUE_AS_NEW with a task queue starts the successor on that queue', async () => {
   await withDriver('continue', async driver => {
     const { runId, task } = await startAndPoll(driver, 'move');

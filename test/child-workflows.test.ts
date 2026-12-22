@@ -141,6 +141,19 @@ test('child initiation records a normal queue and resolves the unspecified close
   });
 });
 
+test('child initiation preserves an explicitly named sticky queue', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const { runId } = await driver.startAndComplete('sticky-parent', [command.startChild('sticky-child', {
+      taskQueue: { name: 'worker-sticky', kind: enums.TaskQueueKind.TASK_QUEUE_KIND_STICKY, normalName: 'children' },
+    })]);
+    const event = eventAt(await driver.history('sticky-parent', runId), 5, 'START_CHILD_WORKFLOW_EXECUTION_INITIATED');
+    const queue = event.startChildWorkflowExecutionInitiatedEventAttributes.taskQueue;
+    assert.equal(queue.name, 'worker-sticky');
+    assert.equal(queue.kind, enums.TaskQueueKind.TASK_QUEUE_KIND_STICKY);
+    assert.equal(queue.normalName, 'children');
+  });
+});
+
 test('the child run starts with its parent links, its own task queue, type, input and timeouts', async () => {
   await withDriver(NAMESPACE, async driver => {
     const { parentRunId, childRunId } = await startParentWithChild(driver, 'parent', 'child', {

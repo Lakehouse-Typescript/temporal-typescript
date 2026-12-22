@@ -490,7 +490,10 @@ export class WorkflowCommands {
             namespaceId: childNamespace?.id ?? '',
             workflowId,
             workflowType: { name: workflowType },
-            taskQueue: { name: taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
+            taskQueue: {
+              ...attrs.taskQueue, name: taskQueue,
+              kind: attrs.taskQueue?.kind || temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL,
+            },
             input: attrs.input,
             workflowExecutionTimeout,
             workflowRunTimeout,

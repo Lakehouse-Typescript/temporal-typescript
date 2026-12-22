@@ -1278,7 +1278,10 @@ export class WorkflowStarts {
     const event = historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW, 'workflowExecutionContinuedAsNewEventAttributes', {
       newExecutionRunId: runId,
       workflowType: { name: workflowType },
-      taskQueue: { name: taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
+      taskQueue: {
+        ...attrs.taskQueue, name: taskQueue,
+        kind: attrs.taskQueue?.kind || temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL,
+      },
       input,
       workflowRunTimeout,
       workflowTaskTimeout,
