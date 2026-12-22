@@ -49,7 +49,7 @@ jobs:
       TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
       TEMPORAL_TEST_MYSQL_URL: mysql://root:temporal@127.0.0.1:3306/mysql
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -72,7 +72,7 @@ jobs:
       TEMPORAL_TEST_CASSANDRA_CONTACT_POINTS: 127.0.0.1
       TEMPORAL_TEST_CASSANDRA_LOCAL_DATACENTER: datacenter1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -109,7 +109,7 @@ jobs:
       TEMPORAL_TEST_VISIBILITY_DRIVER: elasticsearch
       TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -151,7 +151,7 @@ jobs:
       TEMPORAL_TEST_VISIBILITY_DRIVER: opensearch
       TEMPORAL_TEST_VISIBILITY_URL: http://127.0.0.1:9200
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -180,7 +180,7 @@ jobs:
     env:
       TEMPORAL_TEST_POSTGRES_URL: postgres://temporal:temporal@127.0.0.1:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
