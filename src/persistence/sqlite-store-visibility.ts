@@ -218,11 +218,20 @@ export class SQLiteWorkflowVisibilityStore {
         [eventData], maximumSearchAttributeValueSizeBytes, maximumAutoResetPoints,
       );
     }
+    // Clear absent values together, preserving values for the remaining attributes.
+    const absent = workflowVersioningSearchAttributeNames.filter(name =>
+      systemSearchAttributes[name] !== undefined && (attributes[name] ?? null) === null);
+    if (absent.length) {
+      this.host.statement(`DELETE FROM ${table} WHERE namespace_id = ? AND workflow_id = ? AND run_id = ?
+        AND attribute_name IN (${absent.map(() => '?').join(', ')})`)
+        .run(key.namespaceId, key.workflowId, key.runId, ...absent);
+    }
     for (const name of workflowVersioningSearchAttributeNames) {
       const type = systemSearchAttributes[name];
-      if (type === undefined) continue;
+      const value = attributes[name];
+      if (type === undefined || value === undefined || value === null) continue;
       this.replaceWorkflowSearchAttributeInsideTransaction(
-        key, table, name, type, attributes[name] ?? null,
+        key, table, name, type, value,
       );
     }
   }

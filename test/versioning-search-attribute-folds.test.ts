@@ -160,7 +160,9 @@ const LIST_ATTRIBUTES = new Set(['BuildIds', 'BinaryChecksums', 'TemporalUsedWor
  * The run's indexed versioning search attributes as its visibility snapshot reports them, in the shape
  * workflowVersioningSearchAttributesFromHistory returns. The snapshot lists each keyword-list value once.
  */
-async function indexedVersioningAttributes(store: NativeAsyncEventStore, key: WorkflowKey): Promise<Record<string, unknown>> {
+async function indexedVersioningAttributes(
+  store: NativeAsyncEventStore | SQLiteEventStore, key: WorkflowKey,
+): Promise<Record<string, unknown>> {
   const snapshot = await store.getWorkflowVisibilitySnapshot(key);
   assert.ok(snapshot);
   const indexed: Record<string, unknown> = {};
@@ -253,6 +255,40 @@ test('sqlite: appends continue the cached fold, and a rewritten History is folde
     }
     assert.deepEqual(indexed, { ...expected });
     assert.deepEqual(expected.BinaryChecksums, ['c1', 'c2', 'c0', 'c1', 'c0', 'c0']);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('sqlite: clearing versioning attributes preserves other visibility values', async () => {
+  const sqlite = new SQLiteEventStore(':memory:', 'fold-cluster');
+  try {
+    const namespace = sqlite.ensureNamespace({
+      id: 'fold-namespace', name: 'fold', description: '', ownerEmail: '', retentionSeconds: 86_400, createdAt: BASE_TIME,
+    });
+    const key = workflowKey(namespace.id, 'clear-versioning');
+    sqlite.startWorkflow({ ...workflowStart(key), events: [started()] });
+    sqlite.appendHistory(key, taskEvents(2, 1));
+    assert.ok((await indexedVersioningAttributes(sqlite, key)).BuildIds);
+    const db = (sqlite as unknown as {
+      db: { prepare(sql: string): { run(...values: unknown[]): unknown } };
+    }).db;
+    const rewrite = db.prepare(`UPDATE workflow_events SET event_data = ?
+      WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND event_id = ?`);
+    for (let eventId = 2; eventId <= 4; eventId++) {
+      const event = historyEvent(eventId, EventType.EVENT_TYPE_MARKER_RECORDED,
+        'markerRecordedEventAttributes', { markerName: 'replacement' }, BASE_TIME + eventId * 1_000);
+      rewrite.run(Buffer.from(event), key.namespaceId, key.workflowId, key.runId, eventId);
+    }
+    sqlite.appendHistory(key, [historyEvent(5, EventType.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+      'upsertWorkflowSearchAttributesEventAttributes', { searchAttributes: { indexedFields: {} } }, BASE_TIME + 5_000)]);
+    assert.deepEqual(await indexedVersioningAttributes(sqlite, key), {});
+    const snapshot = sqlite.getWorkflowVisibilitySnapshot(key);
+    assert.equal(snapshot?.visibilitySearchAttributes.find(attribute => attribute.name === 'RootWorkflowId')?.textValues[0],
+      key.workflowId);
+    sqlite.appendHistory(key, taskEvents(6, 2));
+    const expected = workflowVersioningSearchAttributesFromHistory(sqlite.listHistory(key));
+    assert.deepEqual(await indexedVersioningAttributes(sqlite, key), asSnapshotReportsThem({ ...expected }));
   } finally {
     sqlite.close();
   }
