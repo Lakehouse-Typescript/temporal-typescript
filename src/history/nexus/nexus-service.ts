@@ -58,9 +58,13 @@ import {
 } from '../workflow-task-completion-pagination.js';
 import {
   internalNexusHttpCallbackHeadersField,
+  internalNexusHttpFieldPrefix,
+  internalNexusHttpLinksField,
   internalNexusHttpCallbackUrlField,
   internalNexusHttpWorkflowPrefix,
   internalNexusHttpWorkflowType,
+  standaloneNexusOperationId,
+  standaloneNexusWorkflowType,
   nexusCancelRequested,
   nexusCanceledFailure,
   nexusCircuitDestination,
@@ -78,6 +82,7 @@ import {
 import {
   type NexusFailureJson,
   type NexusHttpResponse,
+  isNexusHttpHeaderValue,
   nexusCallbackUrl,
   nexusExternalAllowedAddressesFromEnvironment,
   nexusExternalExactHosts,
@@ -88,20 +93,70 @@ import {
   nexusHttpDuration,
   nexusHttpError,
   nexusHttpRequestTimeoutMs,
+  nexusHttpLinkHeader,
   nexusHttpLinksFromHeader,
   nexusHttpOperationToken,
+  nexusHttpContentHeaders,
   nexusHttpPayload,
   nexusHttpResponseFromDirectDispatch,
   nexusHttpResponseFromHistory,
   nexusHttpRetryableOverride,
   nexusHttpStoredValue,
+  nexusOperationStartedLinks,
   nexusPayloadHttpContent,
   nexusWorkerHeader,
   readNexusHttpResponseBody,
 } from './nexus-http.js';
+import { linksFromNexusLinks, nexusLinksFromLinks } from './nexus-links.js';
 
 type EndpointTarget = temporalProtoTypes.api.nexus.v1.IEndpointTarget;
 const nexusTaskCircuitPermitCleanupIntervalMs = 60_000;
+const { TimeoutType } = temporal.api.enums.v1;
+
+function nexusTimeoutType(task: Pick<LeasedTask, 'timeoutType'>): Temporal.api.enums.v1.TimeoutType {
+  if (task.timeoutType === 'nexus-schedule-to-close') return TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE;
+  if (task.timeoutType === 'nexus-schedule-to-start') return TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_START;
+  return TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE;
+}
+
+/**
+ * The links sent to a handler with the request that starts an operation: for an operation scheduled by a workflow, one to
+ * its NEXUS_OPERATION_SCHEDULED event; for a standalone operation, one to the operation; and for one started over HTTP,
+ * the HTTP caller's own.
+ */
+function nexusCallerLinks(
+  record: WorkflowRecord,
+  namespace: string,
+  scheduledEventId: number,
+  scheduled: NexusOperationScheduledAttributes,
+): Temporal.api.nexus.v1.ILink[] {
+  const { workflowId, runId } = record;
+  if (record.workflowType === internalNexusHttpWorkflowType) {
+    return nexusHandlerLinks(nexusHttpStoredValue(scheduled, internalNexusHttpLinksField));
+  }
+  if (record.workflowType === standaloneNexusWorkflowType) {
+    return nexusLinksFromLinks([{ nexusOperation: { namespace, operationId: standaloneNexusOperationId(record), runId } }]);
+  }
+  return nexusLinksFromLinks([{ workflowEvent: {
+    namespace, workflowId, runId,
+    eventRef: { eventId: scheduledEventId, eventType: EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED },
+  } }]);
+}
+
+/** The links of a `Nexus-Link` header. They are no part of an operation's outcome, so a malformed header has none. */
+function nexusHandlerLinks(header: string | null): Temporal.api.nexus.v1.ILink[] {
+  try {
+    return nexusHttpLinksFromHeader(header ?? undefined);
+  } catch (error) {
+    console.debug(`Ignored a malformed Nexus-Link header: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+}
+
+/** Headers, besides those describing the body, that a proxied Nexus response passes to the caller. */
+const proxiedNexusResponseHeaders = new Set([
+  'nexus-operation-state', 'nexus-request-retryable', 'nexus-link', 'retry-after',
+]);
 
 function nexusAbortError(): Error {
   const error = new Error('The operation was aborted');
@@ -476,8 +531,14 @@ export class NexusService {
         headers.set('Nexus-Callback-Token', nexusCompletionToken(task.taskToken, String(scheduled.requestId ?? '')));
         const operationTimeoutMs = durationMilliseconds(scheduled.scheduleToCloseTimeout);
         if (operationTimeoutMs > 0) headers.set('Operation-Timeout', `${operationTimeoutMs}ms`);
+        const linkHeader = nexusHttpLinkHeader(nexusCallerLinks(record, callerNamespace.name, task.scheduledEventId, scheduled));
+        if (linkHeader) headers.set('Nexus-Link', linkHeader);
       } else {
         headers.set('Nexus-Operation-Token', String(started?.operationToken ?? started?.operationId ?? ''));
+      }
+      // Headers accepts control characters that no request can carry.
+      for (const [name, value] of headers) {
+        if (!isNexusHttpHeaderValue(value)) throw new Error(`Nexus header ${name} contains an invalid character`);
       }
     } catch (error) {
       const failure = nexusExternalHandlerFailure(400, {
@@ -500,7 +561,10 @@ export class NexusService {
 
     const input = cancel ? { body: new Uint8Array(), contentType: '' } : nexusPayloadHttpContent(scheduled.input);
     const inputBytes = Buffer.from(input.body);
-    if (!cancel && input.contentType) headers.set('Content-Type', input.contentType);
+    if (!cancel) {
+      if (input.contentType) headers.set('Content-Type', input.contentType);
+      for (const [name, value] of Object.entries(input.headers ?? {})) headers.set(name, value);
+    }
 
     const circuitDestination = nexusCircuitDestination(scheduled) || endpointUrl.origin;
     const circuitAdmission = this.deps.nexusCircuitBreaker.acquire(record.namespaceId, circuitDestination, requestTimeoutMs + 1_000);
@@ -566,6 +630,7 @@ export class NexusService {
       return;
     }
     const currentScheduled = nexusOperationScheduled(history, task.scheduledEventId) ?? scheduled;
+    const responseLinks = linksFromNexusLinks(nexusHandlerLinks(response.headers.get('Nexus-Link')));
     const responseText = Buffer.from(responseBody).toString('utf8');
     const responseJson = (): NexusEndpointResponseJson | undefined => {
       if (!responseText) return undefined;
@@ -614,7 +679,10 @@ export class NexusService {
       let result: temporalProtoTypes.api.common.v1.IPayload | undefined;
       try {
         const contentType = response.headers.get('content-type') ?? '';
-        if (responseBody.length || contentType) result = nexusHttpPayload(responseBody, contentType);
+        const contentHeaders = nexusHttpContentHeaders(response.headers);
+        if (responseBody.length || contentType || Object.keys(contentHeaders).length) {
+          result = nexusHttpPayload(responseBody, contentType, contentHeaders);
+        }
       } catch {
         const failure = nexusExternalHandlerFailure(400, { message: 'Nexus endpoint returned an invalid Temporal payload' }, false);
         const event = historyEvent(currentRecord.nextEventId, EventType.EVENT_TYPE_NEXUS_OPERATION_FAILED,
@@ -631,7 +699,7 @@ export class NexusService {
           scheduledEventId: task.scheduledEventId,
           result,
           requestId,
-        });
+        }, Date.now(), { links: responseLinks });
       await this.appendNexusTaskResult(task, currentRecord, history, event, true);
       return;
     }
@@ -654,7 +722,8 @@ export class NexusService {
       }
       if (operationState === 'succeeded') {
         const event = historyEvent(currentRecord.nextEventId, EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED,
-          'nexusOperationCompletedEventAttributes', { scheduledEventId: task.scheduledEventId, requestId });
+          'nexusOperationCompletedEventAttributes', { scheduledEventId: task.scheduledEventId, requestId },
+          Date.now(), { links: responseLinks });
         await this.appendNexusTaskResult(task, currentRecord, history, event, true);
         return;
       }
@@ -710,7 +779,7 @@ export class NexusService {
           operationId: operationToken,
           operationToken,
           requestId,
-        }, startedAt);
+        }, startedAt, { links: responseLinks });
       const startToCloseMs = durationMilliseconds(currentScheduled.startToCloseTimeout);
       const additionalTasks: NewTask[] = startToCloseMs > 0 ? [{
         ...workflowKey(currentRecord), kind: 'timeout', taskQueue: '', scheduledEventId: task.scheduledEventId,
@@ -820,7 +889,7 @@ export class NexusService {
     }
     const requestId = String(scheduled.requestId ?? '');
     const failure = nexusOperationFailure(scheduled, task.scheduledEventId,
-      { message: `Nexus operation timed out (${task.timeoutType})` }, started);
+      { message: 'operation timed out', timeoutFailureInfo: { timeoutType: nexusTimeoutType(task) } }, started);
     const event = historyEvent(record.nextEventId, EventType.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT,
       'nexusOperationTimedOutEventAttributes', {
         scheduledEventId: task.scheduledEventId,
@@ -951,7 +1020,7 @@ export class NexusService {
           return nexusHttpError(400, 'BAD_REQUEST', error instanceof Error ? error.message : 'Invalid callback URL');
         }
       }
-      const payload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '');
+      const payload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '', nexusHttpContentHeaders(requestHeaders));
       if (this.payloadExceedsBlobSizeLimit(namespace.name, payload)) {
         return nexusHttpError(400, 'BAD_REQUEST', 'input exceeds size limit');
       }
@@ -1048,7 +1117,9 @@ export class NexusService {
     }
 
     let inputPayload: temporalProtoTypes.api.common.v1.IPayload;
-    try { inputPayload = nexusHttpPayload(body, requestHeaders['content-type'] ?? ''); }
+    try {
+      inputPayload = nexusHttpPayload(body, requestHeaders['content-type'] ?? '', nexusHttpContentHeaders(requestHeaders));
+    }
     catch { return nexusHttpError(400, 'BAD_REQUEST', 'Invalid Nexus payload'); }
     if (this.payloadExceedsBlobSizeLimit(workerNamespace.name, inputPayload)) {
       return nexusHttpError(400, 'BAD_REQUEST', 'input exceeds size limit');
@@ -1078,7 +1149,16 @@ export class NexusService {
       }
       if (!isForwardableNexusHeader(lowerName, connectionOptions) || lowerName === 'content-type' || lowerName === 'request-timeout' ||
         lowerName === 'operation-timeout' || lowerName === 'nexus-request-id' || lowerName === 'nexus-operation-token' ||
-        lowerName === 'nexus-operation-state') continue;
+        lowerName === 'nexus-operation-state' || lowerName.startsWith(internalNexusHttpFieldPrefix)) continue;
+      if (lowerName === 'nexus-link') {
+        try {
+          nexusHttpLinksFromHeader(value);
+        } catch (error) {
+          return nexusHttpError(400, 'BAD_REQUEST', error instanceof Error ? error.message : 'Invalid Nexus-Link header');
+        }
+        nexusHeader[internalNexusHttpLinksField] = value;
+        continue;
+      }
       nexusHeader[name] = value;
     }
     if (callbackUrl) nexusHeader[internalNexusHttpCallbackUrlField] = callbackUrl;
@@ -1221,10 +1301,12 @@ export class NexusService {
       const responseBody = await readNexusHttpResponseBody(response);
       const responseHeaders: Record<string, string> = {};
       const responseConnectionOptions = connectionNominatedHeaderNames(response.headers.entries());
-      for (const name of ['content-type', 'nexus-operation-state', 'nexus-request-retryable', 'nexus-link', 'retry-after']) {
+      for (const [name, value] of response.headers) {
         if (responseConnectionOptions.has(name)) continue;
-        const value = response.headers.get(name);
-        if (value !== null) responseHeaders[name] = value;
+        // The body is relayed as received, so the headers that describe it (such as content-encoding) go with it.
+        if (proxiedNexusResponseHeaders.has(name) || (name.startsWith('content-') && name !== 'content-length')) {
+          responseHeaders[name] = value;
+        }
       }
       return { statusCode: response.status, headers: responseHeaders, body: responseBody };
     } catch (error) {
@@ -1354,9 +1436,12 @@ export class NexusService {
     headers.set('Nexus-Operation-State', terminalType);
     if (startedTime) headers.set('Nexus-Operation-Start-Time', new Date(timestampMilliseconds(startedTime)).toUTCString());
     headers.set('Nexus-Operation-Close-Time', new Date(timestampMilliseconds(closeTime)).toISOString());
-    const contentType = response.headers['content-type'];
-    if (contentType) headers.set('content-type', contentType);
-    else if (terminalType !== 'succeeded') headers.set('content-type', 'application/json');
+    const linkHeader = nexusHttpLinkHeader(nexusOperationStartedLinks(history, task.scheduledEventId));
+    if (linkHeader) headers.set('Nexus-Link', linkHeader);
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (name.startsWith('content-')) headers.set(name, value);
+    }
+    if (!headers.has('content-type') && terminalType !== 'succeeded') headers.set('content-type', 'application/json');
     const callbackNamespace = await this.deps.store.getNamespaceById(task.namespaceId);
     let callbackAllowedExactHosts: Set<string>;
     try {
@@ -1907,7 +1992,7 @@ export class NexusService {
             'Temporal-Callback-Token': nexusCompletionToken(task.taskToken, String(scheduled.requestId ?? '')),
           },
           payload: scheduled.input,
-          links: [],
+          links: nexusCallerLinks(record, callerNamespace.name, task.scheduledEventId, scheduled),
         },
       },
     };
@@ -2070,7 +2155,7 @@ export class NexusService {
           operationId: String(asyncSuccess.operationId || operationToken),
           operationToken,
           requestId,
-        }, startedAt);
+        }, startedAt, { links: linksFromNexusLinks(asyncSuccess.links) });
       const startToCloseMs = durationMilliseconds(scheduled.startToCloseTimeout);
       const timeoutTasks: NewTask[] = startToCloseMs > 0 ? [{
         ...workflowKey(record), kind: 'timeout', taskQueue: '', scheduledEventId: task.scheduledEventId,
@@ -2090,7 +2175,7 @@ export class NexusService {
           scheduledEventId: task.scheduledEventId,
           result: syncSuccess.payload,
           requestId,
-        });
+        }, Date.now(), { links: linksFromNexusLinks(syncSuccess.links) });
       await this.appendNexusTaskResult(task, record, history, event, true);
       return {};
     }
@@ -2346,8 +2431,9 @@ export class NexusService {
       throw new RpcError(status.INVALID_ARGUMENT, 'Nexus-Operation-State must be succeeded, failed, or canceled');
     }
     let result: temporalProtoTypes.api.common.v1.IPayload | undefined;
-    if (state === 'succeeded' && (body.length || contentType)) {
-      try { result = nexusHttpPayload(body, contentType); }
+    const contentHeaders = nexusHttpContentHeaders(headers);
+    if (state === 'succeeded' && (body.length || contentType || Object.keys(contentHeaders).length)) {
+      try { result = nexusHttpPayload(body, contentType, contentHeaders); }
       catch { throw new RpcError(status.INVALID_ARGUMENT, 'Invalid Nexus payload'); }
       if (this.payloadExceedsBlobSizeLimit(namespace.name, result)) {
         throw new RpcError(status.INVALID_ARGUMENT, 'result exceeds size limit');
@@ -2372,7 +2458,7 @@ export class NexusService {
           operationId: operationToken,
           operationToken,
           requestId: String(scheduled.requestId ?? ''),
-        }, parsedStartTime));
+        }, parsedStartTime, { links: linksFromNexusLinks(nexusHandlerLinks(header('Nexus-Link'))) }));
     }
     const effectiveStarted = started ?? { operationId: operationToken, operationToken };
     let terminalEvent: Uint8Array;

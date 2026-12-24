@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { after, before, test } from 'node:test';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { temporal } from '../src/temporal-proto.js';
 import {
   nexusExternalAllowedAddressesFromEnvironment,
@@ -23,7 +24,12 @@ before(async () => {
     request.on('end', () => {
       const path = new URL(request.url ?? '/', 'http://receiver').pathname;
       if (path.endsWith('/cancel')) response.writeHead(202).end();
-      else if (path.startsWith('/async/')) {
+      else if (path.startsWith('/compressed/')) {
+        assert.equal(request.headers['accept-encoding'], 'gzip');
+        response.writeHead(200, {
+          'content-type': 'application/json', 'content-encoding': 'gzip', 'content-language': 'fr', 'x-internal': 'hidden',
+        }).end(gzipSync('{"ok":true}'));
+      } else if (path.startsWith('/async/')) {
         response.writeHead(201, { 'content-type': 'application/json' }).end('{"token":"op-token","state":"running"}');
       } else response.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
     });
@@ -220,4 +226,21 @@ test('the Nexus external allow-list takes exact hosts only, and its rules match 
   assert.deepEqual(hosts(['nexus.internal:443'], 'https://NEXUS.internal/x'), ['nexus.internal']);
   assert.deepEqual(hosts(['[fd00::1]:443'], 'https://[fd00::1]/x'), ['fd00:0:0:0:0:0:0:1']);
   assert.deepEqual(hosts(['10.0.0.5:*'], 'http://10.0.0.6/nexus'), []);
+});
+
+test('a proxied response keeps the content headers its body needs', async () => {
+  const harness = await startWithAllowList(`127.0.0.1:${receiverPort}`);
+  try {
+    const endpointId = createEndpoint(harness, 'compressed', `http://127.0.0.1:${receiverPort}/compressed`);
+    const response = await harness.service.handleNexusHttpRequest(endpointId, 'svc', 'op', false,
+      new URL(`http://frontend/nexus/endpoints/${endpointId}/services/svc/op`),
+      { 'content-type': 'application/json', 'accept-encoding': 'gzip' }, Buffer.from('{}'));
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.headers, {
+      'content-type': 'application/json', 'content-encoding': 'gzip', 'content-language': 'fr',
+    });
+    assert.equal(gunzipSync(response.body).toString(), '{"ok":true}');
+  } finally {
+    await harness.close();
+  }
 });

@@ -532,3 +532,31 @@ test('deleting a running workflow terminates it and then deletes it', async () =
     assert.equal(await driver.pollWorkflowTaskOrNone('wf-queue'), undefined);
   });
 });
+
+test('an activity carried into a reset run gets its whole schedule-to-close timeout again', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const timeout = { seconds: 2 };
+    const { runId } = await driver.startAndComplete('deadline', [
+      command.scheduleActivity('a', { scheduleToCloseTimeout: timeout, startToCloseTimeout: timeout }),
+    ]);
+    await driver.rpc('signalWorkflowExecution', { workflowExecution: { workflowId: 'deadline' }, signalName: 'S', requestId: 's' });
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask('deadline-queue'), []);
+    const completed = (await driver.history('deadline', runId))
+      .filter(event => eventNames([event])[0] === 'WORKFLOW_TASK_COMPLETED').at(-1);
+    const activity = await driver.pollActivityTask('activity-queue');
+    await driver.rpc('respondActivityTaskCompleted', { taskToken: activity.taskToken, result: jsonPayloads('ok'), identity: 'a' });
+
+    await new Promise(resolve => setTimeout(resolve, 2_200));
+    const beforeReset = Date.now();
+    const reset = await driver.rpc('resetWorkflowExecution', {
+      workflowExecution: { workflowId: 'deadline', runId }, reason: 'test', requestId: 'reset-deadline',
+      workflowTaskFinishEventId: Number(completed!.eventId),
+    });
+    const [pending] = (await driver.describe('deadline', String(reset.runId))).pendingActivities;
+    assert.ok(timestampMs(pending.expirationTime) >= beforeReset + 1_900, 'the deadline counts from the reset');
+    await drain(driver);
+    const timedOut = (await driver.history('deadline', String(reset.runId)))
+      .find(event => eventNames([event])[0] === 'ACTIVITY_TASK_TIMED_OUT');
+    assert.ok(!timedOut || timestampMs(timedOut.eventTime) >= beforeReset + 1_900, 'nor does it time out before then');
+  });
+});

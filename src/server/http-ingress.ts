@@ -20,7 +20,7 @@ import {
   internalWorkflowRuleScanJobIdMetadataKey,
   internalWorkflowSourceMetadataKey,
 } from '../transport/internal-request-fields.js';
-import { TemporalHttpGateway, type HttpGatewayService } from '../transport/http-gateway.js';
+import { httpRequestUrl, TemporalHttpGateway, type HttpGatewayService } from '../transport/http-gateway.js';
 import {
   closeHttpRequestAfterResponse,
   drainOrCloseRejectedHttpRequest,
@@ -145,7 +145,12 @@ export function createHttpIngressServer(deps: HttpIngressDependencies): HttpServ
   const callbackHandler = (request: HttpRequest, response: HttpResponse): void => {
     void (async () => {
       if (await httpApiGateway?.handleSafely(request, response)) return;
-      const url = new URL(request.url ?? '/', 'http://localhost');
+      const url = httpRequestUrl(request);
+      if (!url) {
+        closeHttpRequestAfterResponse(request, response);
+        response.writeHead(400, { connection: 'close' }).end();
+        return;
+      }
       const callbackMatch = /^\/namespaces\/([^/]+)\/nexus\/callback$/.exec(url.pathname);
       const endpointMatch = /^\/nexus\/endpoints\/([^/]+)\/services\/([^/]+)\/([^/]+)(\/cancel)?$/.exec(url.pathname);
       const directMatch = /^\/nexus\/namespaces\/([^/]+)\/task-queues\/([^/]+)\/nexus-services\/([^/]+)\/([^/]+)(\/cancel)?$/.exec(url.pathname);

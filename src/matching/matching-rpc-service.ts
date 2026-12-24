@@ -138,6 +138,9 @@ const matchingCandidatePageSize = 512;
 const matchingCandidateOrderedScanThresholdMs = 2;
 const matchingCandidateScanPageBudget = 8;
 const matchingCandidateScanYieldMs = 10;
+// A scan that found work behind a run of ineligible tasks keeps serving from there for this long before it
+// starts over from the head, so tasks inside the run that became eligible are found again.
+const matchingCandidateScanRestartMs = 10_000;
 const matchingCandidateCursorTtlMs = 5 * 60_000;
 const matchingCandidateCursorMaxSize = 10_000;
 const matchingCandidateCursorCleanupIntervalMs = 60_000;
@@ -471,21 +474,18 @@ function mergeCompatibleVersionSets(
     }
   }
 
-  const mergedSets: MergedCompatibleVersionSet[] = [];
+  let mergedSets: MergedCompatibleVersionSet[] = [];
   const sortedBuildIds = [...buildIds.values()]
     .sort((left, right) => compareStringsOrdinal(left.id, right.id));
   for (const buildId of sortedBuildIds) {
-    const existingTarget = mergedSets.find(set => buildId.setIds.some(id => set.setIds.includes(id)));
-    let target: MergedCompatibleVersionSet;
-    if (!existingTarget) {
-      target = { setIds: [...buildId.setIds], buildIds: [], becameDefaultTimestamp: buildId.setBecameDefaultTimestamp };
-      mergedSets.push(target);
-    } else {
-      target = existingTarget;
-      target.setIds = [...new Set([...target.setIds, ...buildId.setIds])].sort();
-      target.becameDefaultTimestamp = maximumClock(target.becameDefaultTimestamp, buildId.setBecameDefaultTimestamp);
-    }
-    target.buildIds.push(buildId);
+    // The build ID may link sets that were separate until now; all of them become one.
+    const linkedSets = mergedSets.filter(set => buildId.setIds.some(id => set.setIds.includes(id)));
+    mergedSets = [...mergedSets.filter(set => !linkedSets.includes(set)), {
+      setIds: [...new Set([...linkedSets.flatMap(set => set.setIds), ...buildId.setIds])].sort(),
+      buildIds: [...linkedSets.flatMap(set => set.buildIds), buildId],
+      becameDefaultTimestamp: linkedSets.reduce(
+        (latest, set) => maximumClock(set.becameDefaultTimestamp, latest), buildId.setBecameDefaultTimestamp),
+    }];
   }
 
   mergedSets.sort((left, right) => {
@@ -747,6 +747,8 @@ interface UndeliveredPollResponse {
 interface MatchingCandidateScanState {
   revision: number;
   cursor: MatchingTaskCandidateCursor | undefined;
+  /** When a scan that found eligible work behind the head starts over. */
+  restartAt?: number;
   lastUsedAt: number;
   preferOrderedScan: boolean;
   orderedScanRejected: boolean;
@@ -754,6 +756,12 @@ interface MatchingCandidateScanState {
   orderedScanPlanRevision: number;
   fairnessProbes?: MatchingFairnessProbeState;
 }
+
+/**
+ * How far a poll got with a scan since it last waited: it read the queue from the head, it resumed behind
+ * the head at a cursor an earlier poll left, or it reached the end.
+ */
+type MatchingCandidateScanProgress = 'from-head' | 'resumed' | 'finished';
 
 type PollKind = 'workflow' | 'activity' | 'nexus';
 
@@ -1251,6 +1259,10 @@ export class TemporalMatchingRpcService {
     }
     const pollForwardAt = monotonicNow() + pollForwardingGraceMs;
     let matchingCandidateScanStartIndex = 0;
+    let matchingCandidateScanPageCount = 0;
+    let continuesCandidateScan = false;
+    let scannedQueueVersions: ReadonlyMap<string, number> = new Map();
+    const scanProgress = new Map<string, MatchingCandidateScanProgress>();
     const fifoByQueue = new Map<string, boolean>([[taskQueue, context.queueConfig?.fairnessEnabled !== true]]);
     const emptyResponse = (): MatchingPollResponse => this.emptyPollResponse(pollKind);
     const scalingDecision = (
@@ -1281,12 +1293,18 @@ export class TemporalMatchingRpcService {
           nextPollerRenewAt = monotonicNow() + Math.floor(pollerLeaseMs / 3);
         }
         let matchingCandidateScanAdvanced = false;
-        let matchingCandidateScanPageCount = 0;
         const queueVersions = new Map<string, number>();
         for (const candidateTaskQueue of pollTaskQueues) {
           queueVersions.set(candidateTaskQueue,
             await this.taskStore.getTaskQueueChangeVersion(namespaceId, candidateTaskQueue));
         }
+        if (!continuesCandidateScan) {
+          // Changes made while a scan is in progress wake the poll for another scan.
+          scannedQueueVersions = queueVersions;
+          scanProgress.clear();
+          matchingCandidateScanPageCount = 0;
+        }
+        continuesCandidateScan = false;
         if (!workerCommandsQueue) {
           const redelivered = this.takeUndeliveredPollResponse(redeliveryKey);
           if (redelivered) return await deliverStartedTask(redelivered, () => scalingDecision(false, true));
@@ -1411,9 +1429,11 @@ export class TemporalMatchingRpcService {
                 namespaceId, candidateTaskQueue, taskQueueType, kind, candidateScanIdentity,
                 partitionId ?? null, normalizedPartitionIds, fifo,
               ]);
-              let scanState = this.matchingCandidateScanState(scanKey, Date.now());
-              let scanRevision = scanState.revision;
-              let canAdvanceScan = true;
+              if (scanProgress.get(scanKey) === 'finished') continue;
+              const scanState = this.matchingCandidateScanState(scanKey, Date.now());
+              const scanRevision = scanState.revision;
+              // Read the head first: tasks may have arrived or become eligible in front of the cursor.
+              const after = scanProgress.has(scanKey) ? scanState.cursor : undefined;
               const enableAdaptiveOrderedScan = partitionId === undefined &&
                 normalizedPartitionIds.length === matchingTaskQueuePartitionCount &&
                 normalizedPartitionIds.every((candidatePartitionId, index) => candidatePartitionId === index);
@@ -1457,32 +1477,15 @@ export class TemporalMatchingRpcService {
                 }
                 return collected.page;
               };
-              let candidatePage = await fetchCandidatePage(scanState.cursor);
+              let candidatePage = await fetchCandidatePage(after);
               matchingCandidateScanPageCount += 1;
-              if (candidatePage.candidates.length === 0 && candidatePage.nextCursor) {
-                matchingCandidateScanAdvanced = this.advanceMatchingCandidateScan(
-                  scanKey, scanRevision, candidatePage.nextCursor, Date.now(),
+              let candidates = candidatePage.candidates;
+              if (!candidates.length) {
+                matchingCandidateScanAdvanced = this.passMatchingCandidatePage(
+                  scanKey, scanRevision, candidatePage.nextCursor, scanProgress, Date.now(),
                 ) || matchingCandidateScanAdvanced;
                 continue;
               }
-              if (candidatePage.candidates.length === 0 && scanState.cursor) {
-                const reset = this.advanceMatchingCandidateScan(scanKey, scanRevision, undefined, Date.now());
-                if (reset) {
-                  scanState = this.matchingCandidateScanState(scanKey, Date.now());
-                  scanRevision = scanState.revision;
-                } else {
-                  canAdvanceScan = false;
-                }
-                if (matchingCandidateScanPageCount >= matchingCandidateScanPageBudget) continue;
-                candidatePage = await fetchCandidatePage();
-                matchingCandidateScanPageCount += 1;
-                if (candidatePage.candidates.length === 0 && candidatePage.nextCursor) {
-                  this.advanceMatchingCandidateScan(scanKey, scanRevision, candidatePage.nextCursor, Date.now());
-                  continue;
-                }
-              }
-              let candidates = candidatePage.candidates;
-              if (!candidates.length) continue;
 
               const evaluate = (batch: LeasedTask[]) => this.history.evaluateMatchingTaskCandidates({
                 namespaceId, taskQueue: candidateTaskQueue, taskQueueType, kind, pollRequest, candidates: batch,
@@ -1566,9 +1569,12 @@ export class TemporalMatchingRpcService {
                 });
                 if (task) break;
               }
-              if (!task && !hasEligibleCandidate && canAdvanceScan && candidatePage.nextCursor) {
-                matchingCandidateScanAdvanced = this.advanceMatchingCandidateScan(
-                  scanKey, scanRevision, candidatePage.nextCursor, Date.now(),
+              if (hasEligibleCandidate) {
+                if (after) scanState.restartAt ??= Date.now() + matchingCandidateScanRestartMs;
+              } else if (!task) {
+                const lastPage = !candidatePage.hasMore && candidates.length < pageQuery.limit;
+                matchingCandidateScanAdvanced = this.passMatchingCandidatePage(
+                  scanKey, scanRevision, lastPage ? undefined : candidatePage.nextCursor, scanProgress, Date.now(),
                 ) || matchingCandidateScanAdvanced;
               }
               if (task) {
@@ -1584,6 +1590,7 @@ export class TemporalMatchingRpcService {
               }
           }
           matchingCandidateScanStartIndex = (startIndex + scanRequestsVisited) % candidateScanRequests.length;
+          if (scanRequestsVisited < candidateScanRequests.length) matchingCandidateScanAdvanced = true;
         }
         if (pollKind === 'workflow') {
           const speculativeTask = this.speculativeWorkflowTaskFor(namespaceId, pollTaskQueues);
@@ -1641,13 +1648,16 @@ export class TemporalMatchingRpcService {
           if (forwarded) return forwarded;
           break;
         }
-        const shouldYieldCandidateScan = matchingCandidateScanPageCount >= matchingCandidateScanPageBudget;
+        const shouldYieldCandidateScan = matchingCandidateScanAdvanced &&
+          matchingCandidateScanPageCount >= matchingCandidateScanPageBudget;
+        continuesCandidateScan = matchingCandidateScanAdvanced;
         if (matchingCandidateScanAdvanced && !shouldYieldCandidateScan) continue;
+        matchingCandidateScanPageCount = 0;
         if (!pollCancelled()) {
           await this.waitForPollWakeup(
             namespaceId,
             pollTaskQueues,
-            queueVersions,
+            shouldYieldCandidateScan ? queueVersions : scannedQueueVersions,
             pollWakeKeys,
             () => (pollKind === 'nexus' && !workerCommandsQueue && this.hasNexusTaskDispatch(namespaceId, taskQueue)) ||
               (pollKind === 'workflow' && Boolean(this.speculativeWorkflowTaskFor(namespaceId, pollTaskQueues))) ||
@@ -1817,6 +1827,37 @@ export class TemporalMatchingRpcService {
     return Array.from({ length: matchingTaskQueuePartitionCount }, (_, partitionId) => partitionId);
   }
 
+  /**
+   * Moves a scan past a page without an eligible task; no next cursor means the page was the last one.
+   * Returns whether the poll has another page to read before it waits for new work.
+   */
+  private passMatchingCandidatePage(
+    key: string,
+    expectedRevision: number,
+    nextCursor: MatchingTaskCandidateCursor | undefined,
+    progress: Map<string, MatchingCandidateScanProgress>,
+    now: number,
+  ): boolean {
+    const state = this.matchingCandidateScanStates.get(key);
+    const previous = progress.get(key);
+    if (!nextCursor) {
+      // A resumed scan has not covered the tasks between the head and the cursor it started at.
+      progress.set(key, previous === 'resumed' ? 'from-head' : 'finished');
+      if (state?.cursor) this.advanceMatchingCandidateScan(key, expectedRevision, undefined, now);
+      return previous === 'resumed';
+    }
+    if (!previous && state?.cursor && (state.restartAt === undefined || now < state.restartAt)) {
+      progress.set(key, 'resumed');
+      return true;
+    }
+    if (!previous) {
+      progress.set(key, 'from-head');
+      delete state?.restartAt;
+    }
+    this.advanceMatchingCandidateScan(key, expectedRevision, nextCursor, now);
+    return true;
+  }
+
   private advanceMatchingCandidateScan(
     key: string,
     expectedRevision: number,
@@ -1829,6 +1870,7 @@ export class TemporalMatchingRpcService {
     delete state.fairnessProbes;
     state.revision += 1;
     if (cursor === undefined) {
+      delete state.restartAt;
       state.preferOrderedScan = false;
       state.orderedScanRejected = false;
       delete state.orderedScanBaselineMs;
@@ -2057,7 +2099,7 @@ export class TemporalMatchingRpcService {
     if (code === status.NOT_FOUND) {
       // History no longer knows the task or its execution: the Matching copy is orphaned.
       this.permanentStartFailures.delete(failureKey);
-      await this.taskStore.completeTask(task.id);
+      await this.taskStore.completeTask(task.id, task.taskToken);
       this.prometheusMetrics?.recordMatchingTaskDropped({
         namespaceId,
         taskQueue: task.taskQueue,
@@ -2070,7 +2112,7 @@ export class TemporalMatchingRpcService {
     this.permanentStartFailures.delete(failureKey);
     if (failures >= permanentStartFailureLimit) {
       console.warn(`Dropping Matching task ${task.id} after ${failures} rejected start attempts`, error);
-      await this.taskStore.completeTask(task.id);
+      await this.taskStore.completeTask(task.id, task.taskToken);
       return true;
     }
     this.permanentStartFailures.set(failureKey, failures);

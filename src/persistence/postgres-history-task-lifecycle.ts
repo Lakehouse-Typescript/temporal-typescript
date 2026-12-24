@@ -36,7 +36,12 @@ import { byteArrayListsEqual, decodeHistoryEvent, historyEventId } from '../hist
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { compareStringsOrdinal } from '../string-order.js';
 import { temporal } from '../temporal-proto.js';
-import { matchingTaskFairnessVirtualTime, matchingTaskFairnessWeight } from '../matching/matching-task-store.js';
+import {
+  matchingTaskFairnessFinish,
+  matchingTaskFairnessVirtualTime,
+  matchingTaskFairnessVirtualTimeKey,
+  matchingTaskFairnessWeight,
+} from '../matching/matching-task-store.js';
 import { systemSearchAttributes } from '../search-attributes.js';
 import { withPostgresTransaction } from './postgres.js';
 import type {
@@ -167,24 +172,19 @@ export class PostgresTaskLifecycleStore {
             }
           }
           if (ownedExpiredQueryShardIds.length > 0) {
-            const expiredQueryTasks = await client.query<TaskRow>(`WITH expired_query_task_ids AS MATERIALIZED (
-                SELECT task.id, task.query_id FROM tasks AS task
-                CROSS JOIN LATERAL (
-                  SELECT query.query_id FROM workflow_queries AS query
-                  WHERE query.query_id = task.query_id AND query.namespace_id = task.namespace_id
-                    AND query.workflow_id = task.workflow_id AND query.run_id = task.run_id AND query.state <> 'pending'
-                  LIMIT 1
-                ) AS non_pending_query
-                WHERE task.poll_namespace_id = $1 AND task.task_kind = 'workflow-query' AND task.state = 'queued'
-                  AND task.history_shard_id = ANY($2::integer[])
-              )
-              UPDATE tasks AS task SET state = 'completed', task_token = NULL,
+            const expiredQueryTaskIds = await client.query<{ id: string }>(`SELECT task.id FROM tasks AS task
+              CROSS JOIN LATERAL (
+                SELECT query.query_id FROM workflow_queries AS query
+                WHERE query.query_id = task.query_id AND query.namespace_id = task.namespace_id
+                  AND query.workflow_id = task.workflow_id AND query.run_id = task.run_id AND query.state <> 'pending'
+                LIMIT 1
+              ) AS non_pending_query
+              WHERE task.poll_namespace_id = $1 AND task.task_kind = 'workflow-query' AND task.state = 'queued'
+                AND task.history_shard_id = ANY($2::integer[])`, [namespaceId, ownedExpiredQueryShardIds]);
+            const expiredQueryTasks = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', task_token = NULL,
                 lease_owner = NULL, lease_until = NULL, started_event_id = NULL, start_request_id = ''
-              FROM expired_query_task_ids
-              WHERE task.id = expired_query_task_ids.id AND task.query_id = expired_query_task_ids.query_id
-                AND task.poll_namespace_id = $1 AND task.task_kind = 'workflow-query' AND task.state = 'queued'
-                AND task.history_shard_id = ANY($2::integer[])
-              RETURNING task.*`, [namespaceId, ownedExpiredQueryShardIds]);
+              WHERE id = ANY($1::text[]) AND task_kind = 'workflow-query' AND state = 'queued'
+              RETURNING *`, [expiredQueryTaskIds.rows.map(row => row.id)]);
             for (const row of expiredQueryTasks.rows) {
               if (matchingKinds.has(row.task_kind as MatchingTaskKind)) {
                 await this.host.writeMatchingTaskSnapshot(client, row, 'completed');
@@ -377,6 +377,15 @@ export class PostgresTaskLifecycleStore {
       const fairnessRate = fairnessEnabled
         ? queueConfig.fairnessKeysRateLimitDefault?.rateLimit?.requestsPerSecond
         : undefined;
+      const recentVirtualFinish = async (priority: number, fairnessKey: string): Promise<number | undefined> => {
+        if (!taskQueueType) return undefined;
+        const state = await client.query<{ virtual_finish: string | number }>(`SELECT virtual_finish
+          FROM task_queue_fairness_state
+          WHERE namespace_id = $1 AND task_queue = $2 AND task_queue_type = $3
+            AND priority_key = $4 AND fairness_key = $5 AND updated_at >= $6`,
+        [namespaceId, taskQueue, taskQueueType, priority, fairnessKey, now - 60_000]);
+        return state.rows[0] && Number(state.rows[0].virtual_finish);
+      };
       const candidatesByPriority = new Map<number, Array<{
         row: TaskRow;
         workflow: WorkflowRecord;
@@ -392,19 +401,13 @@ export class PostgresTaskLifecycleStore {
         const fairnessWeight = fairnessEnabled
           ? matchingTaskFairnessWeight(Number(weightOverrides[item.row.fairness_key] ?? item.row.fairness_weight))
           : 1;
-        const state = taskQueueType ? await client.query<{ virtual_finish: string | number; updated_at: string | number }>(`SELECT virtual_finish, updated_at
-          FROM task_queue_fairness_state
-          WHERE namespace_id = $1 AND task_queue = $2 AND task_queue_type = $3
-            AND priority_key = $4 AND fairness_key = $5`,
-        [namespaceId, taskQueue, taskQueueType, priority, fairnessKey]) : undefined;
-        const fairness = state?.rows[0];
-        const hasFairnessState = Boolean(fairness && Number(fairness.updated_at) >= now - 60_000);
+        const virtualFinish = await recentVirtualFinish(priority, fairnessKey);
         candidates.push({
           ...item,
           fairnessKey,
           fairnessWeight,
-          virtualFinish: hasFairnessState ? Number(fairness!.virtual_finish) : 0,
-          hasFairnessState,
+          virtualFinish: virtualFinish ?? 0,
+          hasFairnessState: virtualFinish !== undefined,
         });
         candidatesByPriority.set(priority, candidates);
       }
@@ -414,10 +417,11 @@ export class PostgresTaskLifecycleStore {
         const candidates = candidatesByPriority.get(priority)!;
         const activeVirtualTime = matchingTaskFairnessVirtualTime(candidates.map(candidate => ({
           hasFairnessState: candidate.hasFairnessState, virtualFinish: candidate.virtualFinish, weight: candidate.fairnessWeight,
-        })));
+        })), fairnessEnabled ? await recentVirtualFinish(priority, matchingTaskFairnessVirtualTimeKey) : undefined);
         const scored = candidates.map(candidate => ({
           ...candidate,
-          virtualFinish: Math.max(activeVirtualTime, candidate.virtualFinish) + 1 / candidate.fairnessWeight,
+          virtualFinish: matchingTaskFairnessFinish(activeVirtualTime,
+            { virtualFinish: candidate.virtualFinish, weight: candidate.fairnessWeight }),
         })).sort((left, right) => left.virtualFinish - right.virtualFinish ||
           compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
           Number(left.row.created_at) - Number(right.row.created_at) || compareStringsOrdinal(left.row.id, right.row.id));
@@ -530,11 +534,11 @@ export class PostgresTaskLifecycleStore {
         taskQueueType, 1, selected.fairnessKey, fairnessRateState, now);
       if (taskQueueType) await client.query(`INSERT INTO task_queue_fairness_state(
           namespace_id, task_queue, task_queue_type, priority_key, fairness_key, virtual_finish, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)${fairnessEnabled ? ', ($1, $2, $3, $4, $8, $6, $7)' : ''}
         ON CONFLICT(namespace_id, task_queue, task_queue_type, priority_key, fairness_key)
         DO UPDATE SET virtual_finish = EXCLUDED.virtual_finish, updated_at = EXCLUDED.updated_at`,
       [namespaceId, taskQueue, taskQueueType, Number(leasedRow.priority_key), selected.fairnessKey,
-        selected.virtualFinish, now]);
+        selected.virtualFinish, now, ...(fairnessEnabled ? [matchingTaskFairnessVirtualTimeKey] : [])]);
       await this.host.recordTaskQueueMetricEvent(client, namespaceId, taskQueue, kind,
         'dispatch', now, Number(leasedRow.priority_key), leasedRow.id);
       if (kind === 'workflow-query' || kind === 'nexus' || kind === 'nexus-cancel' ||

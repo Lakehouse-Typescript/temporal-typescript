@@ -29,6 +29,7 @@ import {
   historyVersionHistoryItems,
   timestamp,
 } from './events.js';
+import { durationSeconds } from './workflow-service-helpers.js';
 import { systemSearchAttributes } from '../search-attributes.js';
 import type { TemporalOperatorService } from '../operator/operator-service.js';
 import type { TemporalWorkflowService } from './workflow-service.js';
@@ -671,13 +672,6 @@ type MutableStateHistoryEvent = {
   eventId: number;
 };
 
-function mutableStateEventAttributes(
-  event: ReturnType<typeof decodeHistoryEvent>,
-  attributeName: string,
-): Record<string, any> | undefined {
-  return (event as unknown as Record<string, Record<string, any> | undefined>)[attributeName];
-}
-
 function isClearedSearchAttributePayload(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const data = (value as { data?: unknown }).data;
@@ -1116,9 +1110,11 @@ export class TemporalAdminService {
     );
     if (includeUnversioned) {
       const seconds = Math.floor(stats.approximateBacklogAgeMs / 1_000);
-      const unversioned = versionsInfoInternal[''] as Record<string, any> | undefined;
-      const physicalTaskQueueInfo = unversioned?.physicalTaskQueueInfo as Record<string, any> | undefined ?? {};
-      const taskQueueStats = physicalTaskQueueInfo.taskQueueStats as Record<string, unknown> | undefined;
+      const unversioned = versionsInfoInternal[''] as {
+        physicalTaskQueueInfo?: Record<string, unknown> & { taskQueueStats?: Record<string, unknown> };
+      } | undefined;
+      const physicalTaskQueueInfo = unversioned?.physicalTaskQueueInfo;
+      const taskQueueStats = physicalTaskQueueInfo?.taskQueueStats;
       versionsInfoInternal[''] = {
         physicalTaskQueueInfo: {
           ...physicalTaskQueueInfo,
@@ -1585,23 +1581,21 @@ export class TemporalAdminService {
   ): Promise<Record<string, unknown>> {
     const key = { namespaceId: workflow.namespaceId, workflowId: workflow.workflowId, runId: workflow.runId };
     let startedEvent: MutableStateHistoryEvent | undefined;
-    let started: Record<string, any> | undefined;
+    let started: Temporal.api.history.v1.IWorkflowExecutionStartedEventAttributes | undefined;
     let latestEvent: ReturnType<typeof decodeHistoryEvent> | undefined;
     const activityInfos = new Map<number, Record<string, unknown>>();
     const timerInfos = new Map<string, Record<string, unknown>>();
     const childExecutionInfos = new Map<number, Record<string, unknown>>();
     const requestCancelInfos = new Map<number, Record<string, unknown>>();
     const signalInfos = new Map<number, Record<string, unknown>>();
-    const signalRequestedIds = new Set<string>();
     let cancelRequested = false;
-    let cancelRequestId = '';
     let latestWorkflowTaskScheduled: MutableStateHistoryEvent | undefined;
     let latestWorkflowTaskStarted: MutableStateHistoryEvent | undefined;
     let latestWorkflowTaskCompleted: MutableStateHistoryEvent | undefined;
     let workflowSignalCount = 0;
     let workflowUpdateAcceptedCount = 0;
     const indexedSearchAttributes: Record<string, unknown> = {};
-    const applySearchAttributeFields = (fields: Record<string, unknown> | undefined): void => {
+    const applySearchAttributeFields = (fields: Record<string, unknown> | null | undefined): void => {
       for (const [name, value] of Object.entries(fields ?? {})) {
         if (isClearedSearchAttributePayload(value)) delete indexedSearchAttributes[name];
         else indexedSearchAttributes[name] = value;
@@ -1613,15 +1607,13 @@ export class TemporalAdminService {
       const event = decodeHistoryEvent(data);
       const eventId = Number(event.eventId);
       const eventType = Number(event.eventType);
-      const attributes = (attributeName: string): Record<string, any> | undefined =>
-        mutableStateEventAttributes(event, attributeName);
       latestEvent = event;
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED) latestWorkflowTaskScheduled = { event, eventId };
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED) latestWorkflowTaskStarted = { event, eventId };
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED) latestWorkflowTaskCompleted = { event, eventId };
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) {
         startedEvent = { event, eventId };
-        started = attributes('workflowExecutionStartedEventAttributes');
+        started = event.workflowExecutionStartedEventAttributes ?? undefined;
         applySearchAttributeFields(started?.searchAttributes?.indexedFields);
         Object.assign(memo, started?.memo?.fields ?? {});
       }
@@ -1629,7 +1621,7 @@ export class TemporalAdminService {
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED) workflowUpdateAcceptedCount++;
 
       if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
-        const attrs = attributes('activityTaskScheduledEventAttributes') ?? {};
+        const attrs = event.activityTaskScheduledEventAttributes ?? {};
         activityInfos.set(eventId, {
           activityId: attrs.activityId ?? '',
           activityType: attrs.activityType,
@@ -1642,7 +1634,7 @@ export class TemporalAdminService {
           attempt: 1,
         });
       } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED) {
-        const attrs = attributes('activityTaskStartedEventAttributes') ?? {};
+        const attrs = event.activityTaskStartedEventAttributes ?? {};
         const scheduledEventId = Number(attrs.scheduledEventId ?? 0);
         const activity = activityInfos.get(scheduledEventId);
         if (activity) {
@@ -1653,33 +1645,30 @@ export class TemporalAdminService {
           activity.attempt = Number(attrs.attempt ?? activity.attempt ?? 1);
         }
       } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED) {
-        const attrs = attributes('activityTaskCancelRequestedEventAttributes') ?? {};
+        const attrs = event.activityTaskCancelRequestedEventAttributes ?? {};
         const activity = activityInfos.get(Number(attrs.scheduledEventId ?? 0));
         if (activity) activity.cancelRequested = true;
       } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED ||
         eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED) {
-        const attributeName = eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
-          ? 'activityTaskCompletedEventAttributes' : 'activityTaskCanceledEventAttributes';
-        const attrs = attributes(attributeName) ?? {};
-        activityInfos.delete(Number(attrs.scheduledEventId ?? 0));
+        const attrs = event.activityTaskCompletedEventAttributes ?? event.activityTaskCanceledEventAttributes;
+        activityInfos.delete(Number(attrs?.scheduledEventId ?? 0));
       }
 
       if (eventType === EventType.EVENT_TYPE_TIMER_STARTED) {
-        const attrs = attributes('timerStartedEventAttributes') ?? {};
+        const attrs = event.timerStartedEventAttributes ?? {};
         const timerId = String(attrs.timerId ?? '');
         const expiryTime = timestamp(eventTimeMilliseconds(event) + durationMilliseconds(attrs.startToFireTimeout));
         timerInfos.set(timerId, { startedEventId: eventId, timerId, expiryTime });
       } else if (eventType === EventType.EVENT_TYPE_TIMER_FIRED || eventType === EventType.EVENT_TYPE_TIMER_CANCELED) {
-        const attrs = attributes(eventType === EventType.EVENT_TYPE_TIMER_FIRED
-          ? 'timerFiredEventAttributes' : 'timerCanceledEventAttributes') ?? {};
-        const startedEventId = Number(attrs.startedEventId ?? 0);
+        const attrs = event.timerFiredEventAttributes ?? event.timerCanceledEventAttributes;
+        const startedEventId = Number(attrs?.startedEventId ?? 0);
         for (const [timerId, timer] of timerInfos) {
           if (Number(timer.startedEventId) === startedEventId) timerInfos.delete(timerId);
         }
       }
 
       if (eventType === EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED) {
-        const attrs = attributes('startChildWorkflowExecutionInitiatedEventAttributes') ?? {};
+        const attrs = event.startChildWorkflowExecutionInitiatedEventAttributes ?? {};
         childExecutionInfos.set(eventId, {
           initiatedEventId: eventId,
           startedWorkflowId: attrs.workflowId ?? '',
@@ -1689,7 +1678,7 @@ export class TemporalAdminService {
           parentClosePolicy: attrs.parentClosePolicy ?? 0,
         });
       } else if (eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED) {
-        const attrs = attributes('childWorkflowExecutionStartedEventAttributes') ?? {};
+        const attrs = event.childWorkflowExecutionStartedEventAttributes ?? {};
         const initiatedEventId = Number(attrs.initiatedEventId ?? 0);
         const child = childExecutionInfos.get(initiatedEventId);
         if (child) {
@@ -1698,58 +1687,44 @@ export class TemporalAdminService {
           child.startedRunId = attrs.workflowExecution?.runId ?? '';
         }
       } else if (eventType === EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED) {
-        const attrs = attributes('startChildWorkflowExecutionFailedEventAttributes') ?? {};
+        const attrs = event.startChildWorkflowExecutionFailedEventAttributes ?? {};
         childExecutionInfos.delete(Number(attrs.initiatedEventId ?? 0));
       } else if (eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED ||
         eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED ||
         eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED ||
         eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED ||
         eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT) {
-        const attrs = attributes(eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED
-          ? 'childWorkflowExecutionCompletedEventAttributes'
-          : eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED
-            ? 'childWorkflowExecutionFailedEventAttributes'
-            : eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED
-              ? 'childWorkflowExecutionCanceledEventAttributes'
-              : eventType === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED
-                ? 'childWorkflowExecutionTerminatedEventAttributes' : 'childWorkflowExecutionTimedOutEventAttributes') ?? {};
-        childExecutionInfos.delete(Number(attrs.initiatedEventId ?? 0));
+        const attrs = event.childWorkflowExecutionCompletedEventAttributes ??
+          event.childWorkflowExecutionFailedEventAttributes ?? event.childWorkflowExecutionCanceledEventAttributes ??
+          event.childWorkflowExecutionTerminatedEventAttributes ?? event.childWorkflowExecutionTimedOutEventAttributes;
+        childExecutionInfos.delete(Number(attrs?.initiatedEventId ?? 0));
       }
 
       if (eventType === EventType.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED) {
         requestCancelInfos.set(eventId, { initiatedEventId: eventId });
       } else if (eventType === EventType.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED ||
         eventType === EventType.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED) {
-        const attrs = attributes(eventType === EventType.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED
-          ? 'requestCancelExternalWorkflowExecutionFailedEventAttributes'
-          : 'externalWorkflowExecutionCancelRequestedEventAttributes') ?? {};
-        requestCancelInfos.delete(Number(attrs.initiatedEventId ?? 0));
+        const attrs = event.requestCancelExternalWorkflowExecutionFailedEventAttributes ??
+          event.externalWorkflowExecutionCancelRequestedEventAttributes;
+        requestCancelInfos.delete(Number(attrs?.initiatedEventId ?? 0));
       }
 
       if (eventType === EventType.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED) {
         signalInfos.set(eventId, { initiatedEventId: eventId });
       } else if (eventType === EventType.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED ||
         eventType === EventType.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED) {
-        const attrs = attributes(eventType === EventType.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED
-          ? 'signalExternalWorkflowExecutionFailedEventAttributes' : 'externalWorkflowExecutionSignaledEventAttributes') ?? {};
-        signalInfos.delete(Number(attrs.initiatedEventId ?? 0));
+        const attrs = event.signalExternalWorkflowExecutionFailedEventAttributes ??
+          event.externalWorkflowExecutionSignaledEventAttributes;
+        signalInfos.delete(Number(attrs?.initiatedEventId ?? 0));
       }
 
-      if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED) {
-        const attrs = attributes('workflowExecutionCancelRequestedEventAttributes') ?? {};
-        cancelRequested = true;
-        cancelRequestId = String(attrs.requestId ?? '');
-      }
-      if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
-        const requestId = String(attributes('workflowExecutionSignaledEventAttributes')?.requestId ?? '');
-        if (requestId) signalRequestedIds.add(requestId);
-      }
+      if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED) cancelRequested = true;
       if (eventType === EventType.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES) {
-        const attrs = attributes('upsertWorkflowSearchAttributesEventAttributes');
+        const attrs = event.upsertWorkflowSearchAttributesEventAttributes;
         applySearchAttributeFields(attrs?.searchAttributes?.indexedFields);
       }
       if (eventType === EventType.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED) {
-        const upsertedFields = attributes('workflowPropertiesModifiedEventAttributes')?.upsertedMemo?.fields;
+        const upsertedFields = event.workflowPropertiesModifiedEventAttributes?.upsertedMemo?.fields;
         for (const [name, value] of Object.entries((upsertedFields ?? {}) as Record<string, unknown>)) {
           const encoded = value
             ? temporal.api.common.v1.Payload.encode(value as Record<string, unknown>).finish()
@@ -1777,25 +1752,25 @@ export class TemporalAdminService {
       activeActivityInfos[String(scheduledEventId)] = activity;
     }
     const latestWorkflowTaskStartedAttrs = latestWorkflowTaskStarted
-      ? mutableStateEventAttributes(latestWorkflowTaskStarted.event, 'workflowTaskStartedEventAttributes') : undefined;
+      ? latestWorkflowTaskStarted.event.workflowTaskStartedEventAttributes : undefined;
     const latestWorkflowTaskCompletedAttrs = latestWorkflowTaskCompleted
-      ? mutableStateEventAttributes(latestWorkflowTaskCompleted.event, 'workflowTaskCompletedEventAttributes') : undefined;
+      ? latestWorkflowTaskCompleted.event.workflowTaskCompletedEventAttributes : undefined;
     const pendingWorkflowTaskScheduled = latestWorkflowTaskScheduled &&
       (!latestWorkflowTaskCompleted || latestWorkflowTaskScheduled.eventId > latestWorkflowTaskCompleted.eventId)
       ? latestWorkflowTaskScheduled : undefined;
     const pendingWorkflowTaskScheduledAttrs = pendingWorkflowTaskScheduled
-      ? mutableStateEventAttributes(pendingWorkflowTaskScheduled.event, 'workflowTaskScheduledEventAttributes') : undefined;
+      ? pendingWorkflowTaskScheduled.event.workflowTaskScheduledEventAttributes : undefined;
     const pendingWorkflowTaskStarted = pendingWorkflowTaskScheduled && latestWorkflowTaskStarted &&
       latestWorkflowTaskStarted.eventId > pendingWorkflowTaskScheduled.eventId &&
       Number(latestWorkflowTaskStartedAttrs?.scheduledEventId ?? 0) === pendingWorkflowTaskScheduled.eventId
       ? latestWorkflowTaskStarted : undefined;
     const pendingWorkflowTaskStartedAttrs = pendingWorkflowTaskStarted
-      ? mutableStateEventAttributes(pendingWorkflowTaskStarted.event, 'workflowTaskStartedEventAttributes') : undefined;
+      ? pendingWorkflowTaskStarted.event.workflowTaskStartedEventAttributes : undefined;
     const startedAt = startedEvent?.event.eventTime ?? timestamp(workflow.startTime);
     const retryPolicy = started?.retryPolicy ?? {};
     const startWorkflowExecutionTimeoutMs = durationMilliseconds(started?.workflowExecutionTimeout);
-    const workflowExecutionExpirationTime = startWorkflowExecutionTimeoutMs > 0
-      ? timestamp(workflow.startTime + startWorkflowExecutionTimeoutMs) : undefined;
+    const workflowExecutionExpirationTime = started?.workflowExecutionExpirationTime ?? (startWorkflowExecutionTimeoutMs > 0
+      ? timestamp(workflow.startTime + startWorkflowExecutionTimeoutMs) : undefined);
     const executionInfo: Record<string, unknown> = {
       namespaceId: workflow.namespaceId,
       workflowId: workflow.workflowId,
@@ -1811,14 +1786,14 @@ export class TemporalAdminService {
       workflowTaskScheduledEventId: pendingWorkflowTaskScheduled?.eventId,
       workflowTaskStartedEventId: pendingWorkflowTaskStarted?.eventId,
       workflowTaskTimeout: pendingWorkflowTaskScheduledAttrs?.startToCloseTimeout ?? started?.workflowTaskTimeout,
-      workflowTaskAttempt: pendingWorkflowTaskStartedAttrs?.attempt ?? pendingWorkflowTaskScheduledAttrs?.attempt ?? 0,
+      workflowTaskAttempt: workflow.transientWorkflowTask?.attempt ?? pendingWorkflowTaskScheduledAttrs?.attempt ?? 0,
       workflowTaskStartedTime: pendingWorkflowTaskStarted?.event.eventTime,
       workflowTaskScheduledTime: pendingWorkflowTaskScheduled?.event.eventTime,
       cancelRequested,
       workflowTaskRequestId: pendingWorkflowTaskStartedAttrs?.requestId ?? '',
-      cancelRequestId,
       stickyTaskQueue: workflow.stickyTaskQueue,
-      stickyScheduleToStartTimeout: started?.stickyScheduleToStartTimeout,
+      ...(workflow.stickyTaskQueue
+        ? { stickyScheduleToStartTimeout: durationSeconds(workflow.stickyScheduleToStartTimeoutMs) } : {}),
       attempt: Number(started?.attempt ?? 1),
       retryInitialInterval: retryPolicy.initialInterval,
       retryMaximumInterval: retryPolicy.maximumInterval,
@@ -1854,10 +1829,9 @@ export class TemporalAdminService {
       childExecutionInfos: Object.fromEntries([...childExecutionInfos].map(([id, info]) => [String(id), info])),
       requestCancelInfos: Object.fromEntries([...requestCancelInfos].map(([id, info]) => [String(id), info])),
       signalInfos: Object.fromEntries([...signalInfos].map(([id, info]) => [String(id), info])),
-      signalRequestedIds: [...signalRequestedIds],
       executionInfo,
       executionState: {
-        createRequestId: workflow.startRequestId || started?.requestId || '',
+        createRequestId: workflow.startRequestId ?? '',
         runId: workflow.runId,
         state: workflow.status === 'running' || workflow.status === 'paused' ? 2 : 3,
         status: workflowExecutionStatus(workflow),

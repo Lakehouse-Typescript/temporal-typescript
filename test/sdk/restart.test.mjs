@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { availableBackends, launchServer, reserveServerAddresses, temporaryDataDirectory } from '../support/server-process.ts';
 
@@ -9,6 +10,25 @@ const { Worker, NativeConnection, Runtime, DefaultLogger, bundleWorkflowCode } =
 const { Client, Connection } = require('@temporalio/client');
 
 Runtime.install({ logger: new DefaultLogger('ERROR') });
+
+async function waitForWorkerPoll(connection, taskQueue, since) {
+  const deadline = Date.now() + 60_000;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const response = await connection.withDeadline(Math.min(deadline, Date.now() + 5_000), () =>
+        connection.workflowService.describeTaskQueue({ namespace: 'default', taskQueue: { name: taskQueue }, taskQueueType: 1 }));
+      if ((response.pollers ?? []).some(poller => {
+        const time = poller.lastAccessTime;
+        return Number(time?.seconds?.toString() ?? 0) * 1000 + Number(time?.nanos ?? 0) / 1e6 > since;
+      })) return;
+    } catch (error) {
+      lastError = error;
+    }
+    await delay(250);
+  }
+  throw new Error('Worker did not resume polling after the server restarted', { cause: lastError });
+}
 
 for (const backend of availableBackends()) {
   test(`an accepted update survives a server crash on ${backend.name}`, { timeout: 240_000 }, async () => {
@@ -51,12 +71,15 @@ for (const backend of availableBackends()) {
       const runId = handle.firstExecutionRunId;
       await server.stop('SIGKILL');
       server = undefined;
+      const restartTime = Date.now();
+      server = await launch();
+      // Let the existing worker reconnect before draining its polls.
+      await waitForWorkerPoll(connection, 'restart-updates', restartTime);
       worker.shutdown();
       await running.catch(() => undefined);
       await Promise.allSettled([connection.close(), native.close()]);
       connection = native = worker = running = undefined;
 
-      server = await launch();
       client = await connect();
       const restored = client.workflow.getHandle('durable-update', runId);
       await restored.signal('stop');

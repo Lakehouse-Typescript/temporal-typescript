@@ -106,6 +106,9 @@ function decodeBatchOperationPagePosition(
 
 class WorkflowRuleScanParentInactiveError extends Error {}
 
+/** A batch job whose stored data can never be processed. */
+class InvalidBatchOperationError extends Error {}
+
 const allNamespacesAdminBatchJobIdPrefix = 'all-namespaces-';
 const adminRefreshTasksBatchOperationType = 22;
 
@@ -1024,8 +1027,8 @@ export class BatchOperationService {
       if (legacyExecutions.length) {
         for (const execution of legacyExecutions) {
           const businessId = required(execution.workflowId, 'executions.workflowId');
-          const requestedRunId = execution.runId === undefined || execution.runId === null
-            ? undefined : String(execution.runId);
+          // An unset run ID decodes as the empty string.
+          const requestedRunId = execution.runId || undefined;
           if (!addRequestedTargetOnce(ExecutionType.EXECUTION_TYPE_WORKFLOW, businessId, requestedRunId)) continue;
           const current = requestedRunId === undefined
             ? await this.deps.store.getCurrentWorkflow(namespaceId, businessId) : undefined;
@@ -1055,8 +1058,8 @@ export class BatchOperationService {
             throw new RpcError(status.INVALID_ARGUMENT, 'Workflow batch operations require Workflow execution targets');
           }
           const businessId = required(execution.businessId, 'targetExecutions.businessId');
-          const requestedRunId = execution.runId === undefined || execution.runId === null
-            ? undefined : String(execution.runId);
+          // An unset run ID decodes as the empty string.
+          const requestedRunId = execution.runId || undefined;
           if (!addRequestedTargetOnce(type, businessId, requestedRunId)) continue;
           if (standaloneActivityOperation) {
             const current = requestedRunId === undefined
@@ -1121,24 +1124,33 @@ export class BatchOperationService {
     return undefined;
   }
 
+  private decodeBatchRequest(record: BatchOperationRecord): StartBatchOperationRequest {
+    try {
+      return decodeMessage<StartBatchOperationRequest>(
+        temporal.api.workflowservice.v1.StartBatchOperationRequest, record.requestData);
+    } catch (error) {
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid request data`, { cause: error });
+    }
+  }
+
   private decodeBatchExecutions(record: BatchOperationRecord): BatchExecutionTarget[] {
     let parsed: unknown;
     try {
       parsed = JSON.parse(Buffer.from(record.executionsData).toString('utf8')) as unknown;
     } catch (error) {
-      throw new Error(`Batch operation ${record.jobId} has invalid execution data`, { cause: error });
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid execution data`, { cause: error });
     }
-    if (!Array.isArray(parsed)) throw new Error(`Batch operation ${record.jobId} execution data must be an array`);
+    if (!Array.isArray(parsed)) throw new InvalidBatchOperationError(`Batch operation ${record.jobId} execution data must be an array`);
     return parsed.map((value: unknown, index: number) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`Batch operation ${record.jobId} execution ${index} must be an object`);
+        throw new InvalidBatchOperationError(`Batch operation ${record.jobId} execution ${index} must be an object`);
       }
       const target = value as Record<string, unknown>;
       if (!Number.isSafeInteger(target.type) || !batchExecutionTypes.has(target.type as number) ||
         typeof target.businessId !== 'string' || !target.businessId ||
         typeof target.runId !== 'string' ||
         target.namespaceId !== undefined && (typeof target.namespaceId !== 'string' || !target.namespaceId)) {
-        throw new Error(`Batch operation ${record.jobId} execution ${index} has invalid fields`);
+        throw new InvalidBatchOperationError(`Batch operation ${record.jobId} execution ${index} has invalid fields`);
       }
       return {
         type: target.type as number,
@@ -1154,17 +1166,17 @@ export class BatchOperationService {
     try {
       parsed = JSON.parse(Buffer.from(record.progressData).toString('utf8')) as unknown;
     } catch (error) {
-      throw new Error(`Batch operation ${record.jobId} has invalid progress data`, { cause: error });
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid progress data`, { cause: error });
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`Batch operation ${record.jobId} progress data must be an object`);
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} progress data must be an object`);
     }
     const progressData = parsed as Record<string, unknown>;
     const count = (field: string): number => {
       const value = progressData[field];
       if (value === undefined) return 0;
       if (!Number.isSafeInteger(value) || Number(value) < 0) {
-        throw new Error(`Batch operation ${record.jobId} has invalid progress field ${field}`);
+        throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid progress field ${field}`);
       }
       return Number(value);
     };
@@ -1172,7 +1184,7 @@ export class BatchOperationService {
       const value = progressData[field];
       if (value === undefined) return [];
       if (!Array.isArray(value) || !value.every(index => Number.isSafeInteger(index) && Number(index) >= 0)) {
-        throw new Error(`Batch operation ${record.jobId} has invalid progress field ${field}`);
+        throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid progress field ${field}`);
       }
       return value as number[];
     };
@@ -1193,11 +1205,11 @@ export class BatchOperationService {
       currentChunkJobId !== undefined && (typeof currentChunkJobId !== 'string' || !currentChunkJobId) ||
       nextChunkIndex !== undefined && (!Number.isSafeInteger(nextChunkIndex) || Number(nextChunkIndex) < 0) ||
       scanFinishedValue !== undefined && typeof scanFinishedValue !== 'boolean') {
-      throw new Error(`Batch operation ${record.jobId} has invalid workflow rule scan progress`);
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} has invalid workflow rule scan progress`);
     }
     if (executionCount !== undefined && (cursor > executionCount || completeCount + failureCount > executionCount ||
       [...inFlightIndexes, ...retryIndexes].some(index => index >= executionCount || index >= cursor))) {
-      throw new Error(`Batch operation ${record.jobId} progress is outside its execution list`);
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} progress is outside its execution list`);
     }
     return {
       cursor,
@@ -1220,14 +1232,14 @@ export class BatchOperationService {
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('progress is not an object');
       parsed = value as Partial<BatchOperationProgress>;
     } catch (error) {
-      throw new Error(`Workflow rule scan ${record.jobId} has invalid progress data`, { cause: error });
+      throw new InvalidBatchOperationError(`Workflow rule scan ${record.jobId} has invalid progress data`, { cause: error });
     }
     if ((parsed.workflowRuleScanCursor !== undefined && !workflowListCursorFromUnknown(parsed.workflowRuleScanCursor)) ||
       !Number.isSafeInteger(parsed.workflowRuleScanNextChunkIndex) ||
       Number(parsed.workflowRuleScanNextChunkIndex) < 0 || typeof parsed.workflowRuleScanFinished !== 'boolean' ||
       (parsed.workflowRuleScanCurrentChunkJobId !== undefined &&
         (typeof parsed.workflowRuleScanCurrentChunkJobId !== 'string' || !parsed.workflowRuleScanCurrentChunkJobId))) {
-      throw new Error(`Workflow rule scan ${record.jobId} has invalid progress data`);
+      throw new InvalidBatchOperationError(`Workflow rule scan ${record.jobId} has invalid progress data`);
     }
     return this.batchOperationProgress(record);
   }
@@ -1251,8 +1263,7 @@ export class BatchOperationService {
           processed++;
           continue;
         }
-        const request = decodeMessage<StartBatchOperationRequest>(
-          temporal.api.workflowservice.v1.StartBatchOperationRequest, record.requestData);
+        const request = this.decodeBatchRequest(record);
         const executions = this.decodeBatchExecutions(record);
         const progress = this.batchOperationProgress(record, executions.length);
         const effectiveRate = this.effectiveBatchOperationRPS(
@@ -1274,12 +1285,19 @@ export class BatchOperationService {
         );
         processed++;
       } catch (error) {
+        const invalid = error instanceof InvalidBatchOperationError ||
+          (error instanceof RpcError && error.code === status.INVALID_ARGUMENT);
+        if (!invalid) {
+          // Anything else, such as a store error, may pass: the job stays running and is due again when this claim expires.
+          console.error(`Batch operation ${record.jobId} will be retried`, error);
+          continue;
+        }
         const updated: BatchOperationRecord = {
           ...record,
           state: BatchOperationState.BATCH_OPERATION_STATE_FAILED,
           closeTime: Date.now(),
           nextActionTime: null,
-          reason: error instanceof Error ? error.message : 'Batch operation processing failed',
+          reason: error.message,
         };
         await this.deps.store.updateBatchOperation(updated, BatchOperationState.BATCH_OPERATION_STATE_RUNNING);
         processed++;
@@ -1319,7 +1337,7 @@ export class BatchOperationService {
     if (scan.scanMode === 'chunk') {
       const parentJobId = String(scan.parentJobId ?? '');
       if (!parentJobId || !scan.scanId || !Number.isSafeInteger(scan.chunkIndex) || Number(scan.chunkIndex) < 0) {
-        throw new Error(`Workflow rule scan chunk ${record.jobId} has invalid parent metadata`);
+        throw new InvalidBatchOperationError(`Workflow rule scan chunk ${record.jobId} has invalid parent metadata`);
       }
       const parent = await this.deps.store.getBatchOperation(record.namespaceId, parentJobId);
       const parentScan = parent && workflowRuleScanRequest(parent.requestData);
@@ -1362,7 +1380,7 @@ export class BatchOperationService {
     const currentChunkJobId = progress.workflowRuleScanCurrentChunkJobId;
     if (currentChunkJobId) {
       const currentChunk = await this.deps.store.getBatchOperation(record.namespaceId, currentChunkJobId);
-      if (!currentChunk) throw new Error(`Workflow rule scan chunk ${currentChunkJobId} was not found`);
+      if (!currentChunk) throw new InvalidBatchOperationError(`Workflow rule scan chunk ${currentChunkJobId} was not found`);
       if (currentChunk.state === BatchOperationState.BATCH_OPERATION_STATE_RUNNING) {
         await this.deferBatchOperation(record);
         return;
@@ -1436,10 +1454,10 @@ export class BatchOperationService {
     if (!cursorAfter) throw new Error('Workflow visibility page returned no cursor for its last record');
     const chunkIndex = progress.workflowRuleScanNextChunkIndex ?? 0;
     if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number.MAX_SAFE_INTEGER) {
-      throw new Error(`Workflow rule scan ${record.jobId} exceeded the supported chunk count`);
+      throw new InvalidBatchOperationError(`Workflow rule scan ${record.jobId} exceeded the supported chunk count`);
     }
     const scanId = String(scan.scanId ?? '');
-    if (!scanId) throw new Error(`Workflow rule scan ${record.jobId} has no scan identifier`);
+    if (!scanId) throw new InvalidBatchOperationError(`Workflow rule scan ${record.jobId} has no scan identifier`);
     const chunkJobId = workflowRuleScanChunkJobId(record.jobId, scanId, chunkIndex);
     const chunkRequest: { workflowRuleScan: WorkflowRuleScanRequest } = {
       workflowRuleScan: {
@@ -1491,10 +1509,10 @@ export class BatchOperationService {
       if (!existing || existingScan?.scanMode !== 'chunk' || existingScan.parentJobId !== record.jobId ||
         existingScan.scanId !== scanId ||
         existingScan.chunkIndex !== chunkIndex) {
-        throw new Error(`Workflow rule scan chunk ${chunkJobId} conflicts with an existing batch operation`);
+        throw new InvalidBatchOperationError(`Workflow rule scan chunk ${chunkJobId} conflicts with an existing batch operation`);
       }
       const existingCursor = workflowListCursorFromUnknown(existingScan.cursorAfter);
-      if (!existingCursor) throw new Error(`Workflow rule scan chunk ${chunkJobId} has invalid cursor metadata`);
+      if (!existingCursor) throw new InvalidBatchOperationError(`Workflow rule scan chunk ${chunkJobId} has invalid cursor metadata`);
       committedCursor = existingCursor;
     }
     progress.workflowRuleScanCursor = committedCursor;
@@ -1560,7 +1578,7 @@ export class BatchOperationService {
   ): Promise<void> {
     if (progress.cursor > executions.length || progress.completeCount + progress.failureCount > executions.length ||
       [...progress.inFlightIndexes, ...progress.retryIndexes].some(index => index >= executions.length || index >= progress.cursor)) {
-      throw new Error(`Batch operation ${record.jobId} progress is outside its execution list`);
+      throw new InvalidBatchOperationError(`Batch operation ${record.jobId} progress is outside its execution list`);
     }
     const retryIndexes = new Set(progress.retryIndexes);
     const inFlightIndexes = new Set(progress.inFlightIndexes);
@@ -1578,42 +1596,41 @@ export class BatchOperationService {
     progress.retryIndexes = [...retryIndexes];
     progress.inFlightIndexes = [...inFlightIndexes];
 
-    let currentRecord = record;
+    let claimedUntil = Infinity;
     let writeTail: Promise<void> = Promise.resolve();
-    let writeError: unknown;
+    let stopped = false;
+    // Every snapshot holds the whole progress, so a later write also covers one that failed.
     const persistProgress = (): Promise<void> => {
       const snapshot = {
-        ...currentRecord,
+        ...record,
         progressData: Buffer.from(JSON.stringify(progress)),
         nextActionTime: Date.now() + 30_000,
       };
       const write = writeTail.then(async () => {
-        if (writeError) throw writeError;
-        const updated = await this.deps.store.updateBatchOperation(
+        // Once the claim has expired another pass may own the job, and its progress must not be overwritten.
+        stopped ||= Date.now() >= claimedUntil || !await this.deps.store.updateBatchOperation(
           snapshot, BatchOperationState.BATCH_OPERATION_STATE_RUNNING,
         );
-        if (!updated) throw new Error(`Batch operation ${record.jobId} stopped while processing`);
-        currentRecord = snapshot;
+        if (stopped) throw new Error(`Batch operation ${record.jobId} stopped while processing`);
+        claimedUntil = snapshot.nextActionTime;
       });
-      writeTail = write.catch(error => { writeError ??= error; });
+      writeTail = write.catch(() => undefined);
       return write;
     };
 
     if (selectedIndexes.length > 0) await persistProgress();
     const renewLease = selectedIndexes.length > 0
-      ? setInterval(() => { void persistProgress().catch(error => { writeError ??= error; }); }, 10_000)
+      ? setInterval(() => { void persistProgress().catch(() => undefined); }, 10_000)
       : undefined;
     renewLease?.unref();
 
     let startGate: Promise<void> = Promise.resolve();
     const reserveStart = (): Promise<void> => {
       const scheduled = startGate.then(async () => {
-        if (writeError) throw writeError;
         const intervalMs = Math.max(1, Math.ceil(1000 / effectiveRate));
         const nextStartAt = progress.lastOperationStartTime + intervalMs;
         const delayMs = nextStartAt - Date.now();
-        if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
-        if (writeError) throw writeError;
+        if (delayMs > 0 && !stopped) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
         progress.lastOperationStartTime = Date.now();
         await persistProgress();
       });
@@ -1622,7 +1639,8 @@ export class BatchOperationService {
     };
 
     try {
-      const results = await Promise.allSettled(selectedIndexes.map(async index => {
+      // A target whose start could not be recorded stays in flight for the next pass.
+      await Promise.allSettled(selectedIndexes.map(async index => {
         await reserveStart();
         try {
           await apply(executions[index]!, index);
@@ -1638,13 +1656,11 @@ export class BatchOperationService {
         progress.retryIndexes = [...retryIndexes];
         await persistProgress();
       }));
-      await writeTail;
-      if (writeError) throw writeError;
-      const failedWrite = results.find(result => result.status === 'rejected');
-      if (failedWrite?.status === 'rejected') throw failedWrite.reason;
     } finally {
       if (renewLease) clearInterval(renewLease);
     }
+    await writeTail;
+    if (stopped) return;
 
     const complete = progress.cursor >= executions.length &&
       inFlightIndexes.size === 0 && retryIndexes.size === 0;
@@ -1654,7 +1670,7 @@ export class BatchOperationService {
       : retryIndexes.size > 0 ? now + 1_000
         : Math.max(now, nextStartAt);
     await this.deps.store.updateBatchOperation({
-      ...currentRecord,
+      ...record,
       progressData: Buffer.from(JSON.stringify(progress)),
       state: complete ? BatchOperationState.BATCH_OPERATION_STATE_COMPLETED : BatchOperationState.BATCH_OPERATION_STATE_RUNNING,
       closeTime: complete ? now : null,

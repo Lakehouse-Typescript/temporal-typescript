@@ -49,6 +49,8 @@ export class PostgresHistoryShardCoordinator {
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
   private leaseRefresh: Promise<void> | undefined;
   private hasCompletedFirstRefresh = false;
+  /** Set before the first statement that may register this host or claim a shard, whatever becomes of it. */
+  private leaseRegistrationStarted = false;
   private closed = false;
 
   constructor(
@@ -382,6 +384,7 @@ export class PostgresHistoryShardCoordinator {
     const nextLeases = new Map<number, number>();
     try {
       await withPostgresTransaction(this.pool, async client => {
+        this.leaseRegistrationStarted = true;
         let fenceOwnedRanges = !this.hasCompletedFirstRefresh;
         if (this.serviceAddress) {
           await client.query(`INSERT INTO history_hosts(owner_id, service_address, lease_until, runs_background_processors, instance_id)
@@ -468,7 +471,7 @@ export class PostgresHistoryShardCoordinator {
    * registration are expired (lease_until = 0, independent of clock skew between hosts), so a
    * successor claims the shards on its first refresh instead of waiting for the lease to run out.
    * Shard rows are matched by the range this process last owned, so a stale process cannot release
-   * a successor's lease after a takeover.
+   * a successor's lease after a takeover. Without a started registration there is nothing to release.
    */
   async close(): Promise<void> {
     if (this.closed) return;
@@ -478,9 +481,11 @@ export class PostgresHistoryShardCoordinator {
       await this.leaseRefresh?.catch(() => undefined);
       const leases = [...this.leases];
       this.leases.clear();
-      await this.releaseLeases(leases).catch(error => {
-        console.error(`[history-shards] lease release failed for host=${this.ownerId}`, error);
-      });
+      if (this.leaseRegistrationStarted) {
+        await this.releaseLeases(leases).catch(error => {
+          console.error(`[history-shards] lease release failed for host=${this.ownerId}`, error);
+        });
+      }
     } finally {
       if (this.ownsPool) await this.pool.end();
     }
@@ -511,14 +516,18 @@ export class PostgresHistoryShardCoordinator {
     const marker = `history-shards-schema:${createHash('sha256')
       .update(String(PostgresHistoryShardCoordinator.prototype.applyShardSchema)).digest('hex').slice(0, 40)}`;
     let stored: { number_of_shards: string | number; hash_algorithm: string; marked: string | number } | undefined;
+    // Connects outside the try block: a database that cannot be reached is not one without tables.
+    const client = await this.pool.connect();
     try {
-      const result = await this.pool.query<{ number_of_shards: string | number; hash_algorithm: string; marked: string | number }>(
+      const result = await client.query<{ number_of_shards: string | number; hash_algorithm: string; marked: string | number }>(
         `SELECT number_of_shards, hash_algorithm,
           (SELECT COUNT(*) FROM temporal_history_schema_migrations WHERE migration_id = $1) AS marked
         FROM history_cluster_config WHERE singleton_id = 1`, [marker]);
       stored = result.rows[0];
     } catch {
       // The shard tables or the migrations table do not exist yet.
+    } finally {
+      client.release();
     }
     if (stored && Number(stored.marked) > 0) {
       this.assertClusterConfig(stored);

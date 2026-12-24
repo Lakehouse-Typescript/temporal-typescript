@@ -17,7 +17,12 @@
 import { randomBytes } from 'node:crypto';
 import { WorkflowBufferedEventsConflictError } from '../domain.js';
 import { byteArrayListsEqual, eventAttributes, historyEventId } from '../history/events.js';
-import { matchingTaskFairnessVirtualTime, matchingTaskFairnessWeight } from '../matching/matching-task-store.js';
+import {
+  matchingTaskFairnessFinish,
+  matchingTaskFairnessVirtualTime,
+  matchingTaskFairnessVirtualTimeKey,
+  matchingTaskFairnessWeight,
+} from '../matching/matching-task-store.js';
 import { compareStringsOrdinal } from '../string-order.js';
 import type {
   LeasedTask,
@@ -417,22 +422,21 @@ export class SQLiteTaskLifecycleStore {
       } else {
         const weightOverrides = (queueConfig.fairnessWeightOverrides ?? {}) as Record<string, number>;
         const fairnessRate = queueConfig.fairnessKeysRateLimitDefault?.rateLimit?.requestsPerSecond;
+        const recentVirtualFinish = (priority: number, fairnessKey: string): number | undefined =>
+          (this.host.statement(`SELECT virtual_finish FROM task_queue_fairness_state
+            WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ?
+              AND priority_key = ? AND fairness_key = ? AND updated_at >= ?`)
+            .get(namespaceId, taskQueue, taskQueueType, priority, fairnessKey, now - 60_000) as
+            { virtual_finish: number } | undefined)?.virtual_finish;
         const candidatesByPriority = new Map<number, FairnessCandidate[]>();
         for (const item of eligible) {
           const priority = item.row.priority_key;
           const groups = candidatesByPriority.get(priority) ?? [];
           const fairnessKey = item.row.fairness_key;
           const weight = matchingTaskFairnessWeight(Number(weightOverrides[fairnessKey] ?? item.row.fairness_weight));
-          const state = this.host.statement(`SELECT virtual_finish, updated_at FROM task_queue_fairness_state
-            WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ?
-              AND priority_key = ? AND fairness_key = ?`)
-            .get(namespaceId, taskQueue, taskQueueType, priority, fairnessKey) as {
-              virtual_finish: number;
-              updated_at: number;
-            } | undefined;
-          const hasFairnessState = Boolean(state && state.updated_at >= now - 60_000);
+          const virtualFinish = recentVirtualFinish(priority, fairnessKey);
           groups.push({ ...item, fairnessKey, fairnessWeight: weight,
-            virtualFinish: hasFairnessState ? state!.virtual_finish : 0, hasFairnessState });
+            virtualFinish: virtualFinish ?? 0, hasFairnessState: virtualFinish !== undefined });
           candidatesByPriority.set(priority, groups);
         }
         const priorityKeys = [...candidatesByPriority.keys()].sort((left, right) => left - right);
@@ -440,10 +444,11 @@ export class SQLiteTaskLifecycleStore {
           const candidates = candidatesByPriority.get(priority)!;
           const activeVirtualTime = matchingTaskFairnessVirtualTime(candidates.map(candidate => ({
             hasFairnessState: candidate.hasFairnessState, virtualFinish: candidate.virtualFinish, weight: candidate.fairnessWeight,
-          })));
+          })), recentVirtualFinish(priority, matchingTaskFairnessVirtualTimeKey));
           const scored = candidates.map(candidate => ({
             ...candidate,
-            virtualFinish: Math.max(activeVirtualTime, candidate.virtualFinish) + 1 / candidate.fairnessWeight,
+            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime,
+              { virtualFinish: candidate.virtualFinish, weight: candidate.fairnessWeight }),
           })).sort((left, right) => left.virtualFinish - right.virtualFinish ||
             compareStringsOrdinal(left.fairnessKey, right.fairnessKey) || left.row.created_at - right.row.created_at);
           for (const candidate of scored) {
@@ -465,14 +470,17 @@ export class SQLiteTaskLifecycleStore {
       if (fairnessRateState) this.host.consumeTaskQueueRateBucket(namespaceId, taskQueue, taskQueueType, 1,
         selected.fairnessKey, fairnessRateState, now);
       if (taskQueueType) {
-        if (fairnessEnabled) this.host.statement(`INSERT INTO task_queue_fairness_state
-          (namespace_id, task_queue, task_queue_type, priority_key, fairness_key, virtual_finish, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(namespace_id, task_queue, task_queue_type, priority_key, fairness_key)
-          DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`)
-          .run(namespaceId, taskQueue, taskQueueType, selected.row.priority_key,
-            selected.fairnessKey, selected.virtualFinish, now);
-        else this.host.statement(`INSERT INTO task_queue_fairness_state
+        if (fairnessEnabled) {
+          for (const fairnessKey of [selected.fairnessKey, matchingTaskFairnessVirtualTimeKey]) {
+            this.host.statement(`INSERT INTO task_queue_fairness_state
+              (namespace_id, task_queue, task_queue_type, priority_key, fairness_key, virtual_finish, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(namespace_id, task_queue, task_queue_type, priority_key, fairness_key)
+              DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`)
+              .run(namespaceId, taskQueue, taskQueueType, selected.row.priority_key,
+                fairnessKey, selected.virtualFinish, now);
+          }
+        } else this.host.statement(`INSERT INTO task_queue_fairness_state
           (namespace_id, task_queue, task_queue_type, priority_key, fairness_key, virtual_finish, updated_at)
           VALUES (?, ?, ?, ?, '', 1, ?)
           ON CONFLICT(namespace_id, task_queue, task_queue_type, priority_key, fairness_key)

@@ -7,6 +7,7 @@ import { TemporalMatchingRpcService } from '../src/matching/matching-rpc-service
 import type { AsyncMatchingTaskStore } from '../src/matching/matching-task-store.js';
 import type { TemporalHistoryClient } from '../src/history/history-client.js';
 import type { LeasedTask } from '../src/domain.js';
+import { matchingTaskIdInPartition, matchingTaskSnapshot, openMatchingStore } from './support/matching-store-backends.js';
 
 interface ServiceInternals {
   poll(request: Record<string, any>, kind: string, cancelled: () => boolean): Promise<Record<string, any>>;
@@ -123,6 +124,30 @@ test('History NOT_FOUND drops the stale task instead of re-queuing it, and the p
   assert.equal(Buffer.from(response.taskToken ?? []).byteLength, 0);
   assert.deepEqual(calls.complete, ['stale']);
   assert.deepEqual(calls.release, []);
+});
+
+test('a start rejected after its lease expired does not drop the attempt another poller took', async t => {
+  const { store } = await openMatchingStore(t, 'sqlite');
+  await store.completeBootstrap();
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  const id = matchingTaskIdInPartition('slow-start', 0);
+  const queueType = temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY;
+  await store.applySnapshot(matchingTaskSnapshot('namespace-id', 'queue', { id }));
+  await store.getTaskQueuePartitionOwners('namespace-id', 'queue', queueType);
+  let newer: LeasedTask | undefined;
+  const service = new TemporalMatchingRpcService(store, fakeHistory({
+    recordActivityTaskStarted: async () => {
+      Date.now = () => realNow() + 61_000;
+      newer = await store.leaseTask({ namespaceId: 'namespace-id', taskQueue: 'queue', taskQueueType: queueType, partitionId: 0,
+        kind: 'activity', owner: 'worker-2', leaseMs: 60_000, queueConfig: {}, eligible: () => ({ eligible: true }) });
+      throw new RpcError(status.NOT_FOUND, 'Activity task lease was not found');
+    },
+  }), 100) as unknown as ServiceInternals;
+  await service.poll(workflowPoll(), 'activity', () => false);
+  assert.equal(newer?.id, id);
+  await store.releaseTask(id, newer!.taskToken);
+  assert.deepEqual((await store.listCandidates('namespace-id', 'queue', 'activity')).map(task => task.id), [id]);
 });
 
 test('repeated FAILED_PRECONDITION holds the lease and eventually drops the task', async () => {

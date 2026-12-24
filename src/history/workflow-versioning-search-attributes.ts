@@ -9,6 +9,7 @@ import {
   historyEventType,
   timestamp,
 } from './events.js';
+import { workerDeploymentTargetFromValue, type WorkerDeploymentTarget } from './worker-deployment-target.js';
 
 export const DEFAULT_SEARCH_ATTRIBUTE_VALUE_SIZE_LIMIT_BYTES = 2 * 1024;
 export const DEFAULT_MAX_AUTO_RESET_POINTS = 20;
@@ -31,31 +32,6 @@ export interface WorkflowVersioningSearchAttributes {
   TemporalUsedWorkerDeploymentVersions?: string[];
   TemporalWorkflowVersioningBehavior?: 'Pinned' | 'AutoUpgrade';
   TemporalWorkerDeployment?: string;
-}
-
-interface WorkerDeploymentTarget {
-  deploymentName: string;
-  buildId: string;
-}
-
-function workerDeploymentTargetFromValue(value: unknown, deploymentNameHint = ''): WorkerDeploymentTarget | undefined {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    const deploymentName = String(record.deploymentName ?? record.name ?? deploymentNameHint);
-    const buildId = String(record.buildId ?? '');
-    return deploymentName && buildId ? { deploymentName, buildId } : undefined;
-  }
-  const legacy = String(value ?? '');
-  if (!legacy) return undefined;
-  if (deploymentNameHint && (legacy.startsWith(`${deploymentNameHint}.`) || legacy.startsWith(`${deploymentNameHint}:`))) {
-    const buildId = legacy.slice(deploymentNameHint.length + 1);
-    return buildId ? { deploymentName: deploymentNameHint, buildId } : undefined;
-  }
-  const separator = Math.max(legacy.lastIndexOf('.'), legacy.lastIndexOf(':'));
-  if (separator > 0 && separator < legacy.length - 1) {
-    return { deploymentName: legacy.slice(0, separator), buildId: legacy.slice(separator + 1) };
-  }
-  return deploymentNameHint ? { deploymentName: deploymentNameHint, buildId: legacy } : undefined;
 }
 
 function workerDeploymentVersion(target: WorkerDeploymentTarget): string {
@@ -125,8 +101,8 @@ export interface WorkflowAutoResetPoint {
   binaryChecksum: string;
   runId: string;
   firstWorkflowTaskCompletedId: number;
-  createTime: { seconds: unknown; nanos?: number };
-  expireTime?: { seconds: unknown; nanos?: number };
+  createTime: { seconds?: unknown; nanos?: number | null };
+  expireTime?: { seconds?: unknown; nanos?: number | null };
   resettable: boolean;
 }
 
@@ -160,9 +136,8 @@ export function workflowAutoResetPointsFromHistory(
   const startedAttributes = startedEvent
     ? eventAttributes(startedEvent, 'workflowExecutionStartedEventAttributes') : undefined;
   const startedAt = startedEvent ? durationMilliseconds(decodeHistoryEvent(startedEvent).eventTime) : 0;
-  const inheritedPoints = startedAttributes?.prevAutoResetPoints?.points;
-  const points: WorkflowAutoResetPoint[] = Array.isArray(inheritedPoints)
-    ? inheritedPoints.flatMap((point: Record<string, any>) => {
+  const points: WorkflowAutoResetPoint[] = (startedAttributes?.prevAutoResetPoints?.points ?? [])
+    .flatMap(point => {
       const expiresAt = point.expireTime ? durationMilliseconds(point.expireTime) : undefined;
       if (expiresAt !== undefined && expiresAt < startedAt) return [];
       if (!point.createTime) return [];
@@ -175,8 +150,7 @@ export function workflowAutoResetPointsFromHistory(
         ...(point.expireTime ? { expireTime: point.expireTime } : {}),
         resettable: Boolean(point.resettable),
       }];
-    }).slice(-maximum)
-    : [];
+    }).slice(-maximum);
   const pendingChildren = new Set<number>();
   const pendingExternalCancels = new Set<number>();
   const pendingExternalSignals = new Set<number>();
@@ -315,10 +289,13 @@ function addBuildIdToSearchAttribute(
   return limitBuildIdsValueSize(newValues, maximumSizeBytes);
 }
 
-function pinnedOverrideTarget(override: Record<string, any> | undefined): WorkerDeploymentTarget | undefined {
+type VersioningOverride = Temporal.api.workflow.v1.IVersioningOverride;
+type WorkflowTaskCompletedAttributes = Temporal.api.history.v1.IWorkflowTaskCompletedEventAttributes;
+
+function pinnedOverrideTarget(override: VersioningOverride | undefined): WorkerDeploymentTarget | undefined {
   if (!override) return undefined;
-  const deployment = override.deployment as Record<string, unknown> | undefined;
-  const nameHint = String(deployment?.deploymentName ?? deployment?.name ?? deployment?.seriesName ?? '');
+  const deployment = override.deployment;
+  const nameHint = deployment?.seriesName ?? '';
   // A decoded override has '' for an unset pinnedVersion, so it is tested for emptiness rather than with `??`.
   return workerDeploymentTargetFromValue(
     override.pinned?.version ?? (override.pinnedVersion ||
@@ -328,19 +305,18 @@ function pinnedOverrideTarget(override: Record<string, any> | undefined): Worker
   );
 }
 
-function autoUpgradeOverride(override: Record<string, any> | undefined): boolean {
-  return Boolean(override && (
-    override.override === 'autoUpgrade' || override.autoUpgrade === true ||
+function autoUpgradeOverride(override: VersioningOverride | undefined): boolean {
+  return Boolean(override && (override.autoUpgrade ||
     Number(override.behavior ?? 0) === temporal.api.enums.v1.VersioningBehavior.VERSIONING_BEHAVIOR_AUTO_UPGRADE
   ));
 }
 
 function completedTaskTargetFromAttributes(
-  attributes: Record<string, any> | null | undefined,
+  attributes: WorkflowTaskCompletedAttributes | null | undefined,
 ): WorkerDeploymentTarget | undefined {
   return workerDeploymentTargetFromValue(
     attributes?.deploymentVersion ?? attributes?.workerDeploymentVersion,
-    String(attributes?.workerDeploymentName ?? ''),
+    attributes?.workerDeploymentName ?? '',
   );
 }
 
@@ -349,25 +325,16 @@ function completedTaskTarget(eventData: Uint8Array): WorkerDeploymentTarget | un
 }
 
 function completedTaskBuildIdFromAttributes(
-  attributes: Record<string, any> | null | undefined,
+  attributes: WorkflowTaskCompletedAttributes | null | undefined,
   target: WorkerDeploymentTarget | undefined,
 ): string {
   if (target) return target.buildId;
-  const deployment = attributes?.deployment as Record<string, unknown> | undefined;
-  const stamp = attributes?.workerVersion as Record<string, unknown> | undefined;
-  return String(deployment?.buildId ?? stamp?.buildId ?? '');
+  return attributes?.deployment?.buildId ?? attributes?.workerVersion?.buildId ?? '';
 }
 
 function completedTaskBuildId(eventData: Uint8Array): string {
   const attributes = eventAttributes(eventData, 'workflowTaskCompletedEventAttributes');
   return completedTaskBuildIdFromAttributes(attributes, completedTaskTargetFromAttributes(attributes));
-}
-
-function decodedEventAttributes(
-  event: Temporal.api.history.v1.HistoryEvent,
-  attributeName: string,
-): Record<string, any> | undefined {
-  return (event as unknown as Record<string, Record<string, any> | undefined>)[attributeName];
 }
 
 /** The parts of an auto-reset point the BinaryChecksums search attribute depends on. */
@@ -529,7 +496,7 @@ export class WorkflowVersioningSearchAttributeFold {
     };
   }
 
-  private setOverride(override: Record<string, any> | null | undefined): void {
+  private setOverride(override: VersioningOverride | null | undefined): void {
     this.overridePinnedTarget = pinnedOverrideTarget(override ?? undefined);
     this.overrideAutoUpgrade = autoUpgradeOverride(override ?? undefined);
   }
@@ -549,23 +516,20 @@ export class WorkflowVersioningSearchAttributeFold {
   }
 
   private addExecutionStarted(event: Temporal.api.history.v1.HistoryEvent, isFirstEvent: boolean): void {
-    const startedAttributes = decodedEventAttributes(event, 'workflowExecutionStartedEventAttributes');
+    const startedAttributes = event.workflowExecutionStartedEventAttributes ?? undefined;
     if (!this.resetPointsStarted) {
       this.resetPointsStarted = true;
       if (isFirstEvent) this.resetPoints = this.inheritedResetPoints(event, startedAttributes);
       else this.resetPointsOutOfOrder = true;
     }
     this.hasPrevAutoResetPoints = Boolean(startedAttributes?.prevAutoResetPoints);
-    const override = startedAttributes?.versioningOverride as Record<string, any> | null | undefined;
+    const override = startedAttributes?.versioningOverride;
     this.setOverride(override);
     this.buildIds = buildIdsFromSearchAttributes(startedAttributes?.searchAttributes) ?? [];
     this.binaryChecksums = binaryChecksumsFromSearchAttributes(startedAttributes?.searchAttributes) ?? [];
     const inheritedBuildId = String(startedAttributes?.inheritedBuildId ?? '');
     const sourceVersionStamp = startedAttributes?.sourceVersionStamp as Record<string, unknown> | undefined;
-    this.inheritedPinnedTarget = workerDeploymentTargetFromValue(
-      startedAttributes?.inheritedPinnedVersion,
-      String(startedAttributes?.workerDeploymentName ?? ''),
-    );
+    this.inheritedPinnedTarget = workerDeploymentTargetFromValue(startedAttributes?.inheritedPinnedVersion);
     const inheritedAutoUpgradeInfo = startedAttributes?.inheritedAutoUpgradeInfo as Record<string, unknown> | undefined;
     this.hasInheritedAutoUpgrade = Boolean(inheritedAutoUpgradeInfo);
     this.inheritedAutoUpgradeTarget = workerDeploymentTargetFromValue(inheritedAutoUpgradeInfo?.sourceDeploymentVersion);
@@ -589,7 +553,7 @@ export class WorkflowVersioningSearchAttributeFold {
       this.setOverride(undefined);
       this.hasVersioningOverrideUpdate = true;
     } else if (attributes?.versioningOverride) {
-      this.setOverride(attributes.versioningOverride as Record<string, any>);
+      this.setOverride(attributes.versioningOverride);
       this.hasVersioningOverrideUpdate = true;
     }
     if (attributes?.unsetVersioningOverride || attributes?.versioningOverride) {
@@ -656,12 +620,11 @@ export class WorkflowVersioningSearchAttributeFold {
   /** workflowAutoResetPointsFromHistory's initial points: the run's unexpired inherited points, newest last. */
   private inheritedResetPoints(
     startedEvent: Temporal.api.history.v1.HistoryEvent,
-    startedAttributes: Record<string, any> | undefined,
+    startedAttributes: Temporal.api.history.v1.IWorkflowExecutionStartedEventAttributes | undefined,
   ): ResetPointIdentity[] {
-    const inheritedPoints = startedAttributes?.prevAutoResetPoints?.points as unknown;
-    if (!Array.isArray(inheritedPoints)) return [];
+    const inheritedPoints = startedAttributes?.prevAutoResetPoints?.points ?? [];
     const startedAt = durationMilliseconds(startedEvent.eventTime);
-    return (inheritedPoints as Array<Record<string, any>>).flatMap(point => {
+    return inheritedPoints.flatMap(point => {
       const expiresAt = point.expireTime ? durationMilliseconds(point.expireTime) : undefined;
       if (expiresAt !== undefined && expiresAt < startedAt) return [];
       if (!point.createTime) return [];

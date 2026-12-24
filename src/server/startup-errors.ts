@@ -3,9 +3,10 @@
  *
  * Until startup finishes, a configuration error stops the process with its message on one line instead of an
  * uncaught exception's stack trace. A configuration error is an EnvironmentConfigError, or any error whose message
- * names a TEMPORAL_ variable, which is how the server's setting validators word them. Other
- * errors are reported as Node reports an uncaught exception, stack included. Once the server is up the handler is
- * removed, so later failures keep Node's default handling.
+ * names a TEMPORAL_ variable, which is how the server's setting validators word them. A listener that cannot bind and
+ * a database that cannot be opened are also reported by message alone. Other errors are reported as Node reports an
+ * uncaught exception, stack included. Once the server is up the handler is removed, so later failures keep Node's
+ * default handling.
  */
 import { inspect } from 'node:util';
 import { EnvironmentConfigError } from '../config/env.js';
@@ -17,6 +18,9 @@ export function isConfigurationError(error: unknown): error is Error {
 
 /** The line a startup failure is reported with. */
 export function startupFailureReport(error: unknown): string {
+  if (error instanceof Error && /^Temporal TypeScript .*?could not (?:listen on|connect to|open) /.test(error.message)) {
+    return error.message;
+  }
   return isConfigurationError(error) ? `Invalid configuration: ${error.message}` : inspect(error);
 }
 

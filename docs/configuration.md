@@ -90,7 +90,7 @@ A malformed or out-of-range value is a startup error naming the variable; the se
 | `TEMPORAL_CALLBACK_REQUEST_TIMEOUT_MS` | `10000` | Fallback per-request timeout for workflow, Activity, and standalone Nexus completion callbacks, from 1 to 300000 milliseconds |
 | `TEMPORAL_NEXUS_MAX_REQUEST_BYTES` | `10485760` | Maximum inbound Nexus HTTP request body size |
 | `TEMPORAL_NEXUS_MAX_RESPONSE_BYTES` | `10485760` | Maximum response body size for Nexus HTTP requests, in bytes (an integer up to 1073741824) |
-| `TEMPORAL_MAX_PAYLOAD_BYTES` | `2097152` | Maximum size of one Temporal `Payload.data` field accepted by public Workflow and Operator APIs |
+| `TEMPORAL_MAX_PAYLOAD_BYTES` | `2097152` | Maximum size of one Temporal `Payload.data` field accepted by public Workflow and Operator APIs. The default applies to HTTP requests only; a value set here applies to gRPC as well, where a larger payload fails with `RESOURCE_EXHAUSTED`. The dynamic config limit `limit.blobSize.error` applies either way |
 | `TEMPORAL_NEXUS_CALLBACK_ALLOWED_ORIGINS` | — | Comma-separated HTTP(S) origins that may receive Nexus operation callbacks |
 | `TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES` | — (no non-public destinations) | Comma-separated hosts that Nexus external endpoints may reach at private, loopback, link-local, or other non-public addresses, such as `10.0.0.5:8443,nexus.internal:*,[fd00::1]:443`. Public destinations need no entry. Each entry names one host exactly, in the callback pattern syntax: `host` matches the scheme's default port, `host:port` that port, and `host:*` any port; a scheme or path is ignored. An entry with a wildcard in its host part is a startup error. Separate from `TEMPORAL_CALLBACK_ALLOWED_ADDRESSES`; see [security.md](security.md#outbound-requests) |
 | `TEMPORAL_PERSISTENCE_DRIVER` | Inferred from the URL, otherwise `sqlite` | Selects `sqlite`, `postgres`, `mysql`, or `cassandra` for History and Worker persistence |
@@ -111,6 +111,7 @@ A malformed or out-of-range value is a startup error naming the variable; the se
 | `TEMPORAL_ARCHIVAL_MODULES` | — | Comma-separated modules that register custom archive storage providers in the History and Worker roles |
 | `TEMPORAL_HISTORY_PG_POOL_SIZE` | `10` | Maximum PostgreSQL connections in the History persistence pool |
 | `TEMPORAL_POSTGRES_STATEMENT_TIMEOUT_MS` | `30000` | Maximum duration of each PostgreSQL statement in milliseconds; use `0` when the database manages query timeouts |
+| `TEMPORAL_POSTGRES_CONNECT_TIMEOUT_MS` | `30000` | Maximum time to open one PostgreSQL connection, including login, in milliseconds; use `0` for no limit |
 | `TEMPORAL_HISTORY_MYSQL_POOL_SIZE` | `10` | Maximum MySQL connections in the History persistence pool |
 | `TEMPORAL_MATCHING_DATABASE` | `${TEMPORAL_DATABASE}.matching` | Dedicated SQLite task-queue store used by the `all` and `matching` roles |
 | `TEMPORAL_MATCHING_PERSISTENCE_DRIVER` | Cassandra when the primary driver is `cassandra`; otherwise inferred from the URL, then `sqlite` | Selects `sqlite`, `postgres`, `mysql`, or `cassandra` for Matching task queues |

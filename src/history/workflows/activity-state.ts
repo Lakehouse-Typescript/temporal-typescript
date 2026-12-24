@@ -51,6 +51,8 @@ import {
   type RetryPolicyMessage,
   TimeoutType,
   activityRetryPolicyDefault,
+  activityScheduledAt,
+  closedActivityScheduledEventIds,
   failureIsRetryable,
   goZeroTimestampNanoseconds,
   retryPolicyWithDefaults,
@@ -494,7 +496,12 @@ export class ActivityState {
       (entry): entry is readonly [number, ActivityPauseRecord] => entry !== undefined,
     ));
     const scheduledEventsById = includeDetails && key ? new Map<number, Uint8Array>() : undefined;
-    const activities = this.pendingActivitiesWithPauses(history, key, pauses, scheduledEventsById);
+    let activities = this.pendingActivitiesWithPauses(history, key, pauses, scheduledEventsById);
+    if (key && !transaction && activities.length > 0) {
+      // An activity that closed while a workflow task runs is no longer pending, though its close is still buffered.
+      const closed = closedActivityScheduledEventIds(await this.host.asyncStore.listBufferedWorkflowEvents(key));
+      activities = activities.filter(activity => !closed.has(Number(activity.scheduledEventId ?? 0)));
+    }
     if (key) {
       const states = await mapLimit(activities, activityStateReadConcurrency, async activity => {
         const scheduledEventId = Number(activity.scheduledEventId ?? 0);
@@ -531,7 +538,7 @@ export class ActivityState {
                   ? Promise.resolve(undefined)
                   : this.host.asyncStore.getTaskState(key, scheduledEventId, 'activity'),
               ]);
-              const scheduledAt = timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime);
+              const scheduledAt = activityScheduledAt(history, scheduledEvent);
               const scheduleToCloseMs = durationMilliseconds(options.scheduleToCloseTimeout);
               const state = statesById.get(scheduledEventId);
               const priority = options.priority ?? scheduled.priority;

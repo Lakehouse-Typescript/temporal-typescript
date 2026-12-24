@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { ChannelCredentials, ServerCredentials, type ServerInterceptor } from '@grpc/grpc-js';
-import { envBoolean, envList, type Environment } from '../config/env.js';
+import { envBoolean, EnvironmentConfigError, envList, type Environment } from '../config/env.js';
 import { internalIdentityInterceptor } from './internal-identity.js';
 import { isLoopbackHost as isLoopbackNetworkHost } from './network-address.js';
 
@@ -23,12 +23,23 @@ export interface GrpcSecurityConfig {
   internalAllowedClientNames: string[];
 }
 
-function readPemFile(env: Environment, setting: string): Buffer | undefined {
-  const path = env[setting];
-  if (!path?.trim()) return undefined;
-  const contents = readFileSync(path.trim(), 'utf8');
-  if (!contents.trim()) throw new Error(`${setting} points to an empty PEM file`);
+/** Reads the PEM file at `path`, which `setting` names; a file that cannot be used is a configuration error. */
+export function readPemFile(setting: string, path: string): Buffer {
+  let contents: string;
+  try {
+    contents = readFileSync(path, 'utf8');
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new EnvironmentConfigError(setting, `${setting} cannot be read: ${reason}`);
+  }
+  if (!contents.trim()) throw new EnvironmentConfigError(setting, `${setting} points to an empty PEM file`);
+  if (!contents.includes('-----BEGIN ')) throw new EnvironmentConfigError(setting, `${setting} is not a PEM file: ${path}`);
   return Buffer.from(contents);
+}
+
+function readOptionalPemFile(env: Environment, setting: string): Buffer | undefined {
+  const path = env[setting]?.trim();
+  return path ? readPemFile(setting, path) : undefined;
 }
 
 function requirePair(first: Buffer | undefined, second: Buffer | undefined, setting: string): void {
@@ -51,11 +62,11 @@ export function isLoopbackBindAddress(address: string): boolean {
 }
 
 export function loadGrpcSecurityConfig(env: Environment = process.env): GrpcSecurityConfig {
-  const serverCertificate = readPemFile(env, 'TEMPORAL_GRPC_TLS_CERT_FILE');
-  const serverPrivateKey = readPemFile(env, 'TEMPORAL_GRPC_TLS_KEY_FILE');
-  const trustedRoots = readPemFile(env, 'TEMPORAL_GRPC_TLS_CA_FILE');
-  const clientCertificate = readPemFile(env, 'TEMPORAL_GRPC_TLS_CLIENT_CERT_FILE');
-  const clientPrivateKey = readPemFile(env, 'TEMPORAL_GRPC_TLS_CLIENT_KEY_FILE');
+  const serverCertificate = readOptionalPemFile(env, 'TEMPORAL_GRPC_TLS_CERT_FILE');
+  const serverPrivateKey = readOptionalPemFile(env, 'TEMPORAL_GRPC_TLS_KEY_FILE');
+  const trustedRoots = readOptionalPemFile(env, 'TEMPORAL_GRPC_TLS_CA_FILE');
+  const clientCertificate = readOptionalPemFile(env, 'TEMPORAL_GRPC_TLS_CLIENT_CERT_FILE');
+  const clientPrivateKey = readOptionalPemFile(env, 'TEMPORAL_GRPC_TLS_CLIENT_KEY_FILE');
   requirePair(serverCertificate, serverPrivateKey, 'TEMPORAL_GRPC_TLS_CERT_FILE and TEMPORAL_GRPC_TLS_KEY_FILE');
   requirePair(clientCertificate, clientPrivateKey, 'TEMPORAL_GRPC_TLS_CLIENT_CERT_FILE and TEMPORAL_GRPC_TLS_CLIENT_KEY_FILE');
 
@@ -75,11 +86,11 @@ export function loadGrpcSecurityConfig(env: Environment = process.env): GrpcSecu
     outboundTlsEnabled,
   };
 
-  const internalServerCertificate = readPemFile(env, 'TEMPORAL_INTERNAL_TLS_CERT_FILE');
-  const internalServerPrivateKey = readPemFile(env, 'TEMPORAL_INTERNAL_TLS_KEY_FILE');
-  const internalTrustedRoots = readPemFile(env, 'TEMPORAL_INTERNAL_TLS_CA_FILE');
-  const internalClientCertificate = readPemFile(env, 'TEMPORAL_INTERNAL_TLS_CLIENT_CERT_FILE');
-  const internalClientPrivateKey = readPemFile(env, 'TEMPORAL_INTERNAL_TLS_CLIENT_KEY_FILE');
+  const internalServerCertificate = readOptionalPemFile(env, 'TEMPORAL_INTERNAL_TLS_CERT_FILE');
+  const internalServerPrivateKey = readOptionalPemFile(env, 'TEMPORAL_INTERNAL_TLS_KEY_FILE');
+  const internalTrustedRoots = readOptionalPemFile(env, 'TEMPORAL_INTERNAL_TLS_CA_FILE');
+  const internalClientCertificate = readOptionalPemFile(env, 'TEMPORAL_INTERNAL_TLS_CLIENT_CERT_FILE');
+  const internalClientPrivateKey = readOptionalPemFile(env, 'TEMPORAL_INTERNAL_TLS_CLIENT_KEY_FILE');
   requirePair(internalServerCertificate, internalServerPrivateKey,
     'TEMPORAL_INTERNAL_TLS_CERT_FILE and TEMPORAL_INTERNAL_TLS_KEY_FILE');
   requirePair(internalClientCertificate, internalClientPrivateKey,
@@ -124,10 +135,20 @@ export function loadGrpcSecurityConfig(env: Environment = process.env): GrpcSecu
   return { frontend, internal, internalAllowedClientNames };
 }
 
-const config = loadGrpcSecurityConfig();
+let processConfig: GrpcSecurityConfig | undefined;
+
+/** The gRPC security settings of this process, read from its environment on first use. */
+function currentConfig(): GrpcSecurityConfig {
+  return processConfig ??= loadGrpcSecurityConfig();
+}
+
+/** Reads the settings again. Every server start does, so a program can set them after importing the package. */
+export function reloadGrpcSecurityConfig(): void {
+  processConfig = loadGrpcSecurityConfig();
+}
 
 /** In-process internal calls are available when the internal transport has no TLS policy. */
-export function canUseInProcessInternalCalls(security: GrpcSecurityConfig = config): boolean {
+export function canUseInProcessInternalCalls(security: GrpcSecurityConfig = currentConfig()): boolean {
   return !security.internal.serverCertificate && !security.internal.outboundTlsEnabled &&
     !security.internal.requireClientCertificate && security.internalAllowedClientNames.length === 0;
 }
@@ -147,29 +168,28 @@ function channelCredentials(tls: GrpcTlsConfig): ChannelCredentials {
 
 /** Credentials for the public client-facing frontend listener. */
 export function grpcServerCredentials(): ServerCredentials {
-  return serverCredentials(config.frontend);
+  return serverCredentials(currentConfig().frontend);
 }
 
 /** Credentials for the History, Matching, internal History API, and Admin listeners. */
 export function grpcInternalServerCredentials(): ServerCredentials {
-  return serverCredentials(config.internal);
+  return serverCredentials(currentConfig().internal);
 }
 
 /** Channel credentials for calls between this cluster's services (internal listeners). */
 export function grpcChannelCredentials(): ChannelCredentials {
-  return channelCredentials(config.internal);
+  return channelCredentials(currentConfig().internal);
 }
 
 /** Channel credentials for calls to another cluster's public frontend. */
 export function grpcFrontendChannelCredentials(): ChannelCredentials {
-  return channelCredentials(config.frontend);
+  return channelCredentials(currentConfig().frontend);
 }
 
 /** Interceptors enforcing the internal client-certificate allow-list, when one is configured. */
 export function internalGrpcServerInterceptors(): ServerInterceptor[] {
-  return config.internalAllowedClientNames.length > 0
-    ? [internalIdentityInterceptor(config.internalAllowedClientNames)]
-    : [];
+  const { internalAllowedClientNames } = currentConfig();
+  return internalAllowedClientNames.length > 0 ? [internalIdentityInterceptor(internalAllowedClientNames)] : [];
 }
 
 export function validateFrontendBindAddress(address: string, hasAuthorizationProvider: boolean): void {
@@ -177,7 +197,8 @@ export function validateFrontendBindAddress(address: string, hasAuthorizationPro
   if (!hasAuthorizationProvider) {
     throw new Error('A non-loopback TEMPORAL_ADDRESS requires TEMPORAL_AUTH_JWKS_URL or TEMPORAL_AUTH_MODULES');
   }
-  if (!config.frontend.serverCertificate || !config.frontend.serverPrivateKey) {
+  const { frontend } = currentConfig();
+  if (!frontend.serverCertificate || !frontend.serverPrivateKey) {
     throw new Error('A non-loopback TEMPORAL_ADDRESS requires gRPC TLS certificate and key files');
   }
 }
@@ -207,7 +228,7 @@ export function validateInternalBindAddressWithConfig(
 }
 
 export function validateInternalBindAddress(address: string, setting: string): void {
-  validateInternalBindAddressWithConfig(address, setting, config);
+  validateInternalBindAddressWithConfig(address, setting, currentConfig());
 }
 
 export function validateAdminBindAddress(address: string): void {

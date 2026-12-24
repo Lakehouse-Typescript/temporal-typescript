@@ -29,11 +29,6 @@ export default defineConfig(
   {
     // Files that still use explicit `any`. Remove an entry once its file is clean; do not add globs here.
     files: [
-      'src/history/admin-service.ts',
-      'src/history/deployments/worker-deployment-records.ts',
-      'src/history/deployments/worker-deployment-service.ts',
-      'src/history/worker-deployment-version-lifecycle.ts',
-      'src/history/workflow-versioning-search-attributes.ts',
       'test/chasm-activity-heartbeat.test.ts',
       'test/history-archival.test.ts',
       'test/history-schedules.test.ts',

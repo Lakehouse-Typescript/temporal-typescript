@@ -1102,6 +1102,7 @@ function primaryKeyColumns(tableExpression: string): string[] {
     tasks: ['id'],
     workflow_executions: ['namespace_id', 'workflow_id', 'run_id'],
     workflow_queries: ['query_id'],
+    workflow_visibility_projection_outbox: ['namespace_id', 'workflow_id', 'run_id'],
   };
   const result = keys[table];
   if (!result) throw new Error(`MySQL History RETURNING does not know the primary key for ${table}`);
@@ -1482,7 +1483,7 @@ function existsSelectAliases(sql: string): string[] {
 
 /**
  * Translates one PostgreSQL DML/query statement to MySQL: `= ANY($n::type[])` to IN lists, casts,
- * JSON operators, C collation, IS [NOT] DISTINCT FROM, NULLS FIRST/LAST ordering, ON CONFLICT,
+ * JSON operators, `~` matches, C collation, IS [NOT] DISTINCT FROM, NULLS FIRST/LAST ordering, ON CONFLICT,
  * and `$n` placeholders (outside string literals and quoted identifiers) to bound `?` values.
  */
 export function translatePostgresQuery(sql: string, values: readonly unknown[]): { sql: string; values: unknown[] } {
@@ -1575,7 +1576,7 @@ function replacePostgresCasts(sql: string): string {
       continue;
     }
     if (sql.startsWith('::', index)) {
-      const type = sql.slice(index + 2).match(/^(double\s+precision|text|bigint|integer|int|smallint|boolean|jsonb)(\[\])?/i);
+      const type = sql.slice(index + 2).match(/^(double(?:\s+precision)?|text|bigint|integer|int|smallint|boolean|jsonb)(\[\])?/i);
       if (type) {
         const end = index + 2 + type[0].length;
         if (type[2]) {
@@ -1591,7 +1592,7 @@ function replacePostgresCasts(sql: string): string {
           const mysqlType = castType === 'text' ? 'CHAR'
             : castType === 'jsonb' ? 'JSON'
               : castType === 'boolean' ? 'UNSIGNED'
-                : castType === 'double precision' ? 'DOUBLE' : 'SIGNED';
+                : castType.startsWith('double') ? 'DOUBLE' : 'SIGNED';
           result = `${prefix}CAST(${expression} AS ${mysqlType})`;
           index = end - 1;
           continue;
@@ -1827,6 +1828,7 @@ function translateJsonOperators(sql: string): string {
     })
     // jsonb_typeof returns lower-case type names; MySQL's JSON_TYPE returns upper-case ones.
     .replace(/\bjsonb_typeof\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/gi, 'LOWER(JSON_TYPE($1))')
+    .replace(/\s~\s/g, ' REGEXP ')
     .replace(new RegExp(`(${nullSafeOperand})\\s+IS\\s+NOT\\s+DISTINCT\\s+FROM\\s+(${nullSafeOperand})`, 'gi'), '($1 <=> $2)')
     .replace(new RegExp(`(${nullSafeOperand})\\s+IS\\s+DISTINCT\\s+FROM\\s+(${nullSafeOperand})`, 'gi'), 'NOT ($1 <=> $2)');
 

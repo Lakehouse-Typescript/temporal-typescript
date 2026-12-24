@@ -6,17 +6,17 @@
  * single row (singleton_id = 1) that lock, unlock, advance and sleep registration read FOR UPDATE
  * in their own transaction, so they are serialized across hosts.
  */
-import type { WorkflowKey, WorkflowRecord } from '../domain.js';
+import type { MatchingTaskKind, WorkflowKey, WorkflowRecord } from '../domain.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { withPostgresTransaction } from './postgres.js';
 import type { TestServiceTimeSkippingState, TestServiceSleepRegistration } from './store.js';
-import { type WorkflowRow, workflowRecord, numberValue } from './postgres-history-rows.js';
+import { type TaskRow, type WorkflowRow, matchingKinds, workflowRecord, numberValue } from './postgres-history-rows.js';
 import type { PostgresHistoryStoreHost } from './postgres-history-store-host.js';
 
 /** Members of the owning store that this component reads; see PostgresHistoryStoreHost. */
 export type PostgresTimeSkippingStoreHost = Pick<PostgresHistoryStoreHost,
   'historyShardCount' | 'coordinator' | 'pool' | 'queueWorkflowReplicationInsideTransaction'
-  | 'assertNamespaceCanProgress' | 'withOwnedWorkflowTransaction' | 'assertStarted'
+  | 'assertNamespaceCanProgress' | 'withOwnedWorkflowTransaction' | 'assertStarted' | 'writeMatchingTaskSnapshot'
 >;
 
 export class PostgresTimeSkippingStore {
@@ -141,7 +141,7 @@ export class PostgresTimeSkippingStore {
         allowWorkflowTimeoutSkipping, allowWorkflowStartBackoff]);
       const nextTime = numberValue(next.rows[0]?.available_at);
       if (nextTime === null) return { taskCount: 0 };
-      const updated = await client.query(`UPDATE tasks SET available_at = $1
+      const updated = await client.query<TaskRow>(`UPDATE tasks SET available_at = $1
         WHERE namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND state = 'queued'
           AND available_at = $5 AND (task_kind = 'timer' OR
             (task_kind = 'timeout' AND timeout_type IN ('workflow-run', 'workflow-execution') AND $6) OR
@@ -170,10 +170,13 @@ export class PostgresTimeSkippingStore {
                 AND activity_pause.run_id = tasks.run_id
                 AND activity_pause.scheduled_event_id = tasks.scheduled_event_id
                 AND activity_pause.paused = TRUE
-            )))`,
+            ))) RETURNING *`,
       [now, key.namespaceId, key.workflowId, key.runId, nextTime,
         allowWorkflowTimeoutSkipping, allowWorkflowStartBackoff]);
-      const taskCount = Number(updated.rowCount ?? 0);
+      for (const row of updated.rows) {
+        if (matchingKinds.has(row.task_kind as MatchingTaskKind)) await this.host.writeMatchingTaskSnapshot(client, row);
+      }
+      const taskCount = updated.rows.length;
       if (taskCount > 0) await this.host.queueWorkflowReplicationInsideTransaction(client, key);
       return taskCount > 0 ? { taskCount, targetTime: nextTime } : { taskCount: 0 };
     });

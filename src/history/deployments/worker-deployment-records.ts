@@ -1,9 +1,11 @@
 import { status } from '@grpc/grpc-js';
-import type { temporal as Temporal } from '@temporalio/proto';
+import type { google, temporal as Temporal } from '@temporalio/proto';
 import { temporal } from '../../temporal-proto.js';
 import type { WorkerDeploymentPollerRecord, WorkerDeploymentRecord, WorkerDeploymentVersionRecord } from '../../domain.js';
 import { timestamp } from '../events.js';
 import { RpcError } from '../../transport/grpc.js';
+import type { Int64Like, ProtoMessage } from '../../transport/proto-types.js';
+import { splitWorkerDeploymentVersion } from '../worker-deployment-target.js';
 import { decodeMessage, encodeMessage } from '../workflow-service-helpers.js';
 
 /**
@@ -22,6 +24,36 @@ import { decodeMessage, encodeMessage } from '../workflow-service-helpers.js';
  *   structured build IDs, so readers can use either.
  */
 
+type Timestamp = ProtoMessage<google.protobuf.ITimestamp>;
+
+/**
+ * A message whose named fields this code writes as plain timestamps. ProtoMessage over the whole of these messages
+ * takes the compiler minutes, so only the fields that need it are widened.
+ */
+type WithTimestamps<Message, Field extends keyof Message> = Omit<Message, Field> & { [Key in Field]?: Timestamp | null };
+
+type RoutingConfig = WithTimestamps<Omit<Temporal.api.deployment.v1.IRoutingConfig, 'revisionNumber'>,
+  'currentVersionChangedTime' | 'rampingVersionChangedTime' | 'rampingVersionPercentageChangedTime'> & {
+  revisionNumber?: Int64Like | null;
+};
+type DrainageInfo = WithTimestamps<Temporal.api.deployment.v1.IVersionDrainageInfo, 'lastChangedTime' | 'lastCheckedTime'>;
+export type WorkerDeploymentVersionSummary = WithTimestamps<
+  Omit<Temporal.api.deployment.v1.WorkerDeploymentInfo.IWorkerDeploymentVersionSummary, 'drainageInfo'>,
+  'createTime' | 'currentSinceTime' | 'rampingSinceTime' | 'firstActivationTime' | 'lastCurrentTime' | 'lastDeactivationTime'> & {
+  drainageInfo?: DrainageInfo | null;
+};
+export type WorkerDeploymentVersionInfo = WithTimestamps<
+  Omit<Temporal.api.deployment.v1.IWorkerDeploymentVersionInfo, 'drainageInfo'>,
+  'createTime' | 'routingChangedTime' | 'currentSinceTime' | 'rampingSinceTime' | 'firstActivationTime' |
+  'lastCurrentTime' | 'lastDeactivationTime'> & { drainageInfo?: DrainageInfo | null };
+export type WorkerDeploymentInfo = WithTimestamps<
+  Omit<Temporal.api.deployment.v1.IWorkerDeploymentInfo, 'routingConfig' | 'versionSummaries'>, 'createTime'> & {
+  routingConfig?: RoutingConfig | null;
+  versionSummaries?: WorkerDeploymentVersionSummary[] | null;
+};
+type ComputeConfig = Temporal.api.compute.v1.IComputeConfig;
+type ComputeConfigScalingGroupUpdate = Temporal.api.compute.v1.IComputeConfigScalingGroupUpdate;
+
 /** Pollers seen within this window count as live for task-queue and version describe/delete checks. */
 export const taskQueuePollerHistoryTtlMs = 5 * 60_000;
 
@@ -29,12 +61,12 @@ export function workerDeploymentConflictToken(record: WorkerDeploymentRecord): U
   return Buffer.from(String(record.conflictVersion));
 }
 
-export function workerDeploymentInfoData(record: WorkerDeploymentRecord): Record<string, any> {
-  return decodeMessage<Record<string, any>>(temporal.api.deployment.v1.WorkerDeploymentInfo, record.infoData);
+export function workerDeploymentInfoData(record: WorkerDeploymentRecord): WorkerDeploymentInfo {
+  return decodeMessage<WorkerDeploymentInfo>(temporal.api.deployment.v1.WorkerDeploymentInfo, record.infoData);
 }
 
-export function workerDeploymentVersionInfoData(record: WorkerDeploymentVersionRecord): Record<string, any> {
-  return decodeMessage<Record<string, any>>(temporal.api.deployment.v1.WorkerDeploymentVersionInfo, record.infoData);
+export function workerDeploymentVersionInfoData(record: WorkerDeploymentVersionRecord): WorkerDeploymentVersionInfo {
+  return decodeMessage<WorkerDeploymentVersionInfo>(temporal.api.deployment.v1.WorkerDeploymentVersionInfo, record.infoData);
 }
 
 export function workerDeploymentVersionString(deploymentName: string, buildId: string): string {
@@ -71,15 +103,13 @@ export function workerDeploymentVersionFromLegacyString(
   version: string,
   expectedDeploymentName?: string,
 ): { deploymentName: string; buildId: string } {
-  const dot = version.indexOf('.');
-  const colon = version.indexOf(':');
-  const separator = dot < 0 ? colon : colon < 0 ? dot : Math.min(dot, colon);
-  if (version === '__unversioned__' || separator <= 0 || separator === version.length - 1) {
+  const target = splitWorkerDeploymentVersion(version);
+  if (!target) {
     throw new RpcError(status.INVALID_ARGUMENT,
       `invalid version string '${version}', expected format is '<deployment_name>.<build_id>'`);
   }
-  const deploymentName = validateWorkerDeploymentName(version.slice(0, separator));
-  const buildId = validateWorkerDeploymentBuildId(version.slice(separator + 1));
+  const deploymentName = validateWorkerDeploymentName(target.deploymentName);
+  const buildId = validateWorkerDeploymentBuildId(target.buildId);
   if (expectedDeploymentName && deploymentName !== expectedDeploymentName) {
     throw new RpcError(status.INVALID_ARGUMENT,
       `invalid version string '${version}' does not match deployment name '${expectedDeploymentName}'`);
@@ -160,7 +190,7 @@ export function workerDeploymentBuildIdFromRequest(
   return workerDeploymentVersionFromLegacyString(version, deploymentName).buildId;
 }
 
-export function newWorkerDeploymentInfo(name: string, createdAt: number, identity = ''): Record<string, any> {
+export function newWorkerDeploymentInfo(name: string, createdAt: number, identity = ''): WorkerDeploymentInfo {
   return {
     name,
     createTime: timestamp(createdAt),
@@ -180,13 +210,11 @@ export function newWorkerDeploymentInfo(name: string, createdAt: number, identit
   };
 }
 
-export function workerDeploymentRoutingConfig(info: Record<string, any>): Record<string, any> {
-  const config = { ...((info.routingConfig ?? {}) as Record<string, any>) };
+export function workerDeploymentRoutingConfig(info: WorkerDeploymentInfo): RoutingConfig {
+  const config: RoutingConfig = info.routingConfig ?? {};
   const deploymentName = String(info.name ?? '');
-  const current = config.currentDeploymentVersion as Record<string, any> | undefined;
-  const ramping = config.rampingDeploymentVersion as Record<string, any> | undefined;
-  const currentBuildId = String(current?.buildId ?? '');
-  const rampingBuildId = String(ramping?.buildId ?? '');
+  const currentBuildId = String(config.currentDeploymentVersion?.buildId ?? '');
+  const rampingBuildId = String(config.rampingDeploymentVersion?.buildId ?? '');
   return {
     ...config,
     ...(currentBuildId ? { currentDeploymentVersion: { deploymentName, buildId: currentBuildId } } : {}),
@@ -296,41 +324,39 @@ export function workerDeploymentPollerGroups(pollers: WorkerDeploymentPollerReco
 }
 
 export function computeConfigWithUpdates(
-  original: Record<string, any>,
-  updates: Record<string, any>,
+  original: ComputeConfig,
+  updates: Record<string, ComputeConfigScalingGroupUpdate>,
   removals: string[],
-): Record<string, any> {
-  const groups = { ...((original.scalingGroups ?? {}) as Record<string, any>) };
+): ComputeConfig {
+  // Group names come from the client, so they are Map keys: as a property name, `__proto__` or `constructor` would
+  // read, and then update, a built-in object.
+  const groups = new Map(Object.entries(original.scalingGroups ?? {}));
   const accepted = new Set(['taskQueueTypes', 'regionIds', 'provider', 'provider.type', 'provider.details', 'provider.nexusEndpoint', 'scaler', 'scaler.type', 'scaler.details']);
-  for (const [name, updateValue] of Object.entries(updates)) {
-    const update = updateValue as Record<string, any>;
-    const supplied = update.scalingGroup as Record<string, any> | undefined;
+  for (const [name, update] of Object.entries(updates)) {
+    const supplied = update.scalingGroup;
     if (!name || !supplied) throw new RpcError(status.INVALID_ARGUMENT, `Scaling group ${name} requires scalingGroup`);
-    const existing = groups[name] as Record<string, any> | undefined;
+    const existing = groups.get(name);
     if (!existing) {
-      groups[name] = supplied;
+      groups.set(name, supplied);
       continue;
     }
-    const paths = (update.updateMask?.paths ?? []) as string[];
-    for (const rawPath of paths) {
+    for (const rawPath of update.updateMask?.paths ?? []) {
       const path = String(rawPath).replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
       if (!accepted.has(path)) throw new RpcError(status.INVALID_ARGUMENT, `Unsupported compute config field ${rawPath}`);
       const segments = path.split('.');
-      let target = existing;
-      let source = supplied;
+      let target = existing as Record<string, unknown>;
+      let source = supplied as Record<string, unknown>;
       for (const segment of segments.slice(0, -1)) {
-        target[segment] ??= {};
-        target = target[segment] as Record<string, any>;
-        source = (source[segment] ?? {}) as Record<string, any>;
+        target = (target[segment] ??= {}) as Record<string, unknown>;
+        source = (source[segment] ?? {}) as Record<string, unknown>;
       }
       const leaf = segments.at(-1)!;
       if (source[leaf] === undefined) delete target[leaf];
       else target[leaf] = source[leaf];
     }
-    groups[name] = existing;
   }
-  for (const name of removals) delete groups[name];
-  const config = { scalingGroups: groups };
+  for (const name of removals) groups.delete(name);
+  const config = { scalingGroups: Object.fromEntries(groups) };
   try {
     encodeMessage(temporal.api.compute.v1.ComputeConfig, config);
   } catch (error) {

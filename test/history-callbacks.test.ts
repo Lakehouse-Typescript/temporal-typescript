@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { status } from '@grpc/grpc-js';
 import { temporal } from '../src/temporal-proto.js';
 import type { CallbackDeliveryRecord, NamespaceRecord, NewTask, WorkflowKey, WorkflowRecord } from '../src/domain.js';
 import { EventType, historyEvent } from '../src/history/events.js';
 import {
-  callbackPayloadContentType,
   CallbackService,
   type CallbackServiceDependencies,
   type CallbackStore,
 } from '../src/history/callbacks/callback-service.js';
 import type { CallbackAllowedAddressRule } from '../src/history/workflow-task-completion-pagination.js';
 import type { NexusCircuitBreakerPermit } from '../src/history/nexus-circuit-breaker.js';
-import { nexusExternalFailureFromJson, type NexusFailureJson } from '../src/history/nexus/nexus-http.js';
+import {
+  nexusExternalFailureFromJson,
+  nexusHttpContentHeaders,
+  nexusHttpPayload,
+  type NexusFailureJson,
+} from '../src/history/nexus/nexus-http.js';
 import type { RpcError } from '../src/transport/grpc.js';
 
 const namespace = { id: 'namespace-id', name: 'default' } as NamespaceRecord;
@@ -288,9 +294,55 @@ test('callback infos project delivery state for DescribeWorkflowExecution', asyn
   assert.deepEqual(infos[1]!.trigger, { updateWorkflowExecutionCompleted: { updateId: 'update-1' } });
 });
 
-test('callback payload content types follow the payload metadata', () => {
-  assert.equal(callbackPayloadContentType({ metadata: { 'content-type': Buffer.from('text/plain') } }), 'text/plain');
-  assert.equal(callbackPayloadContentType({ metadata: { encoding: Buffer.from('binary/protobuf') } }), 'application/x-protobuf');
-  assert.equal(callbackPayloadContentType({ metadata: { encoding: 'binary/null' } }), undefined);
-  assert.equal(callbackPayloadContentType(undefined), undefined);
+test('a callback delivers the result payload with its metadata', async () => {
+  const bytes = (metadata: Record<string, string>): Record<string, Uint8Array> =>
+    Object.fromEntries(Object.entries(metadata).map(([name, value]) => [name, Buffer.from(value)]));
+  const requests: { headers: Record<string, string>; body: Buffer }[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', chunk => chunks.push(chunk as Buffer));
+    request.on('end', () => {
+      requests.push({ headers: request.headers as Record<string, string>, body: Buffer.concat(chunks) });
+      response.writeHead(200).end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    for (const [metadata, contentType] of [
+      [{ encoding: 'json/plain' }, 'application/json'],
+      [{ encoding: 'binary/plain' }, 'application/octet-stream'],
+      [{ encoding: 'json/protobuf', messageType: 'example.Message' },
+        'application/json; format=protobuf; message-type="example.Message"'],
+      [{ encoding: 'binary/protobuf', messageType: 'example.Message' }, 'application/x-protobuf; message-type="example.Message"'],
+      [{ encoding: 'binary/encrypted', 'encryption-key-id': 'key-1' }, 'application/x-temporal-payload'],
+      [{ encoding: 'json/plain', custom: 'value' }, 'application/x-temporal-payload'],
+      [{ encoding: 'unknown/nexus-content', type: 'text/plain', language: 'fr' }, 'text/plain'],
+    ] as const) {
+      const payload = { metadata: bytes(metadata), data: Buffer.from('{"done":1}') };
+      const history = [completedHistory()[0]!, historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+        'workflowExecutionCompletedEventAttributes', { result: { payloads: [payload] } }, startTime + 1_000)];
+      const { store, outcomes } = fakeStore([
+        delivery({ nexus: { url: 'temporal://system', header: { 'Nexus-Callback-Token': 'token-1' } } }),
+        delivery({ nexus: { url: `http://127.0.0.1:${port}/done` } }),
+      ], [], history);
+      const { service } = callbackService(store, {
+        async completeNexusOperationFromCallback(_namespace, _token, _state, body, type, headers) {
+          requests.push({ headers: { ...headers, 'content-type': type }, body: Buffer.from(body) });
+        },
+      }, { allowedAddresses: [{ pattern: `127.0.0.1:${port}`, allowInsecure: true }] });
+      await service.processDueCallbackDeliveries(namespace, 10);
+      const label = JSON.stringify(metadata);
+      assert.deepEqual(outcomes.map(item => item.outcome.success), [true, true], label);
+      for (const { headers, body } of requests.splice(0)) {
+        assert.equal(headers['content-type'], contentType, label);
+        const received = nexusHttpPayload(body, headers['content-type'], nexusHttpContentHeaders(headers));
+        assert.deepEqual(Object.entries(received.metadata ?? {}).map(([name, value]) => [name, Buffer.from(value).toString()]).sort(),
+          Object.entries(metadata).sort(), label);
+        assert.equal(Buffer.from(received.data ?? []).toString(), '{"done":1}', label);
+      }
+    }
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

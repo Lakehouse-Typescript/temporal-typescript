@@ -5,7 +5,7 @@
  * Invariants: getHistoryShardInfo and removeHistoryTask run in an owned-shard transaction for the
  * requested shard; the listings are reads on the pool.
  */
-import type { WorkflowShardWorkflowPage } from '../domain.js';
+import type { MatchingTaskKind, WorkflowShardWorkflowPage } from '../domain.js';
 import { decodeWorkflowShardWorkflowCursor, encodeWorkflowShardWorkflowCursor } from './workflow-update-admissions.js';
 import type {
   BackgroundQueueDepths,
@@ -16,12 +16,12 @@ import type {
   HistoryTaskQueueRecord,
   HistoryTaskRemovalQuery,
 } from './store.js';
-import { type WorkflowRow, workflowRecord } from './postgres-history-rows.js';
+import { type TaskRow, type WorkflowRow, matchingKinds, workflowRecord } from './postgres-history-rows.js';
 import type { PostgresHistoryStoreHost } from './postgres-history-store-host.js';
 
 /** Members of the owning store that this component reads; see PostgresHistoryStoreHost. */
 export type PostgresHistoryTaskAdminStoreHost = Pick<PostgresHistoryStoreHost,
-  'localClusterName' | 'coordinator' | 'pool' | 'assertStarted'
+  'localClusterName' | 'coordinator' | 'pool' | 'assertStarted' | 'writeMatchingTaskSnapshot'
 >;
 
 export class PostgresHistoryTaskAdminStore {
@@ -306,9 +306,14 @@ export class PostgresHistoryTaskAdminStore {
         values.push(query.fireTime);
         conditions.push(`available_at = $${values.length}`);
       }
-      const result = await client.query(`UPDATE tasks SET state = 'completed', task_token = NULL,
-          lease_owner = NULL, lease_until = NULL WHERE ${conditions.join(' AND ')}`, values);
-      return (result.rowCount ?? 0) > 0;
+      const result = await client.query<TaskRow>(`UPDATE tasks SET state = 'completed', task_token = NULL,
+          lease_owner = NULL, lease_until = NULL WHERE ${conditions.join(' AND ')} RETURNING *`, values);
+      for (const row of result.rows) {
+        if (matchingKinds.has(row.task_kind as MatchingTaskKind)) {
+          await this.host.writeMatchingTaskSnapshot(client, row, 'completed');
+        }
+      }
+      return result.rows.length > 0;
     });
   }
 }

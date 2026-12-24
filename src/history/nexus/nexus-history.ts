@@ -31,9 +31,24 @@ export const internalNexusHttpWorkflowType = syntheticWorkflowTypes.internalNexu
 export const internalNexusHttpWorkflowPrefix = '__temporal_nexus_http__/';
 /** Synthetic workflow type of a standalone Nexus operation execution. */
 export const standaloneNexusWorkflowType = syntheticWorkflowTypes.standaloneNexusOperation;
-/** Nexus header fields that carry the HTTP caller's callback URL / headers through the internal run's History. */
-export const internalNexusHttpCallbackUrlField = '__temporal.internal.callback-url';
-export const internalNexusHttpCallbackHeadersField = '__temporal.internal.callback-headers';
+const standaloneNexusWorkflowPrefix = '__temporal_nexus_operation__/';
+/**
+ * Nexus header fields that carry the HTTP caller's callback URL, headers and links through the internal run's History.
+ * A caller's own header must never be stored under a name with this prefix.
+ */
+export const internalNexusHttpFieldPrefix = '__temporal.internal.';
+export const internalNexusHttpCallbackUrlField = `${internalNexusHttpFieldPrefix}callback-url`;
+export const internalNexusHttpCallbackHeadersField = `${internalNexusHttpFieldPrefix}callback-headers`;
+export const internalNexusHttpLinksField = `${internalNexusHttpFieldPrefix}links`;
+
+/** The workflow ID under which the run of a standalone operation is stored. */
+export function standaloneNexusWorkflowId(operationId: string): string {
+  return `${standaloneNexusWorkflowPrefix}${Buffer.from(operationId).toString('base64url')}`;
+}
+
+export function standaloneNexusOperationId(record: Pick<WorkflowRecord, 'workflowId'>): string {
+  return Buffer.from(record.workflowId.slice(standaloneNexusWorkflowPrefix.length), 'base64url').toString('utf8');
+}
 
 const nexusCompletionTokenPrefix = 'nexus-completion-v1.';
 

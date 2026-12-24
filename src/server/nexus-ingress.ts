@@ -3,7 +3,7 @@
  * (`/nexus/endpoints/...`), and direct namespace and task queue dispatch (`/nexus/namespaces/...`). The API role
  * forwards each request to History; roles with a History store handle it in the workflow service.
  */
-import { Metadata, status } from '@grpc/grpc-js';
+import { status } from '@grpc/grpc-js';
 import { validateNexusCompletionTokenRequestId, type TemporalWorkflowService } from '../history/workflow-service.js';
 import type { TemporalHistoryClient } from '../history/history-client.js';
 import { temporalClientCompatibilityError } from '../temporal-client-compatibility.js';
@@ -18,7 +18,7 @@ import { nexusHttpError, nexusHttpRequestTimeoutMs } from '../history/nexus/nexu
 import type { FrontendRateLimiter } from '../transport/frontend-rate-limiter.js';
 import { nexusMaxRequestBytes, RpcError, validateIdentifierLength } from '../transport/grpc.js';
 import { monotonicNow } from '../timers.js';
-import { classifyHttpPeer, grpcStatusName, type HttpPeerPolicy } from '../transport/http-gateway.js';
+import { classifyHttpPeer, grpcStatusName, httpRequestMetadata, type HttpPeerPolicy } from '../transport/http-gateway.js';
 import { closeHttpRequestAfterResponse } from '../transport/http-request-lifecycle.js';
 import { ConcurrencyLimiter } from '../transport/concurrency-limiter.js';
 import {
@@ -399,12 +399,9 @@ export function createNexusIngress(deps: NexusIngressDependencies): NexusIngress
         };
       }
       if (authorizationProvider && target) {
-        const metadata = new Metadata();
-        if (typeof request.headers.authorization === 'string') {
-          metadata.set('authorization', request.headers.authorization);
-        }
         const context: AuthorizationContext = {
-          metadata,
+          // A Nexus header may end in -bin without being gRPC binary metadata.
+          metadata: httpRequestMetadata(request, { skipInvalidBinary: true }),
           target,
           deadline: requestDeadline,
           peer: peerAddress ?? 'unknown',
@@ -491,13 +488,9 @@ export function createNexusIngress(deps: NexusIngressDependencies): NexusIngress
     headers['request-timeout'] = `${Math.max(1, Math.floor(requestDeadlineMonotonic - monotonicNow()))}ms`;
     let releaseNexusDispatch: (() => void) | undefined;
     try {
-      const clientMetadata = new Metadata();
-      for (const name of ['client-name', 'client-version', 'supported-server-versions']) {
-        const rawValue = request.headers[name];
-        const values = Array.isArray(rawValue) ? rawValue : rawValue === undefined ? [] : [rawValue];
-        for (const value of values) clientMetadata.add(name, value);
-      }
-      const compatibilityError = temporalClientCompatibilityError(clientMetadata, true);
+      const compatibilityError = temporalClientCompatibilityError(
+        httpRequestMetadata(request, { skipInvalidBinary: true }), true,
+      );
       if (compatibilityError) {
         throw new RpcError(compatibilityError.code, compatibilityError.message, compatibilityError.protoDetails);
       }

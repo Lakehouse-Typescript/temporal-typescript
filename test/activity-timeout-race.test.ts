@@ -140,3 +140,49 @@ test('one failing background task does not stop the rest of the pass', async () 
     await harness.close();
   }
 });
+
+test('a payment receipt survives an activity timeout before acknowledgment', async () => {
+  const harness = await startInProcessService();
+  try {
+    const namespace = 'payment-retry';
+    const { activityTask, runId } = await startWorkflowWithRunningActivity(harness, namespace, {
+      retryPolicy: { initialInterval: { nanos: 1_000_000 }, maximumAttempts: 2 },
+    });
+    // The payment provider owns the receipt across worker attempts.
+    const receipts = new Map<string, string>();
+    let charges = 0;
+    function charge(task: RpcResponse): string {
+      const key = JSON.stringify([namespace, task.workflowExecution.workflowId, task.activityId]);
+      const existing = receipts.get(key);
+      if (existing) return existing;
+      const receipt = 'charge-' + ++charges;
+      receipts.set(key, receipt);
+      return receipt;
+    }
+    const receipt = charge(activityTask);
+    // The first worker exits after charging and before reporting completion.
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    await harness.service.processDueTimers();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const retry = await harness.rpc('pollActivityTaskQueue', {
+      namespace, taskQueue: { name: 'activity-queue' }, identity: 'replacement-worker',
+    });
+    assert.equal(retry.attempt, 2);
+    assert.equal(retry.workflowExecution.runId, runId);
+    assert.equal(charge(retry), receipt);
+    assert.equal(charges, 1);
+    await harness.rpc('respondActivityTaskCompleted', {
+      namespace, taskToken: retry.taskToken, identity: 'replacement-worker',
+      result: { payloads: [{ data: Buffer.from(receipt) }] },
+    });
+    const history = await harness.rpc('getWorkflowExecutionHistory', {
+      namespace, execution: { workflowId: 'workflow', runId },
+    });
+    const completed = history.history.events.filter((event: RpcResponse) =>
+      event.eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED);
+    assert.equal(completed.length, 1);
+    assert.equal(Buffer.from(completed[0].activityTaskCompletedEventAttributes.result.payloads[0].data).toString(), receipt);
+  } finally {
+    await harness.close();
+  }
+});

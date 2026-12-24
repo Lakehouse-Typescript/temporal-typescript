@@ -1,5 +1,4 @@
 import type { temporal as Temporal } from '@temporalio/proto';
-import { MIMEType } from 'node:util';
 import { temporal } from '../../temporal-proto.js';
 import { nexusMaxResponseBytes, nexusRequestTimeoutMs } from '../../config/runtime-settings.js';
 import type { LeasedTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
@@ -7,14 +6,17 @@ import { decodeHistoryEvent, durationMilliseconds, eventAttributes, EventType, h
 import { exactHostAllowList } from '../../transport/ssrf-guard.js';
 import { callbackAddressPatternMatchesUrl } from '../workflow-task-completion-pagination.js';
 import { historyEventType, timestampMilliseconds } from '../workflow-service-helpers.js';
+import { parseNexusMediaType } from './nexus-media-type.js';
 import {
   internalNexusHttpCallbackHeadersField,
+  internalNexusHttpLinksField,
   internalNexusHttpCallbackUrlField,
   NEXUS_FAILURE_MAX_DEPTH,
   type NexusFailure,
   type NexusOperationScheduledAttributes,
   nexusOperationStarted,
 } from './nexus-history.js';
+import { nexusLinksFromLinks } from './nexus-links.js';
 
 /**
  * Pure helpers for the Nexus HTTP protocol as the History service speaks it, in both directions:
@@ -157,56 +159,93 @@ export async function readNexusHttpResponseBody(response: Response): Promise<Uin
   return body;
 }
 
-export function nexusHttpPayload(data: Uint8Array, contentType: string): Temporal.api.common.v1.IPayload {
-  const metadata: Record<string, Uint8Array> = {};
-  const encoded = (encoding: string, messageType?: string): Temporal.api.common.v1.IPayload => {
+/** Read the Nexus content headers carried by HTTP Content-* headers. */
+export function nexusHttpContentHeaders(headers: Headers | Record<string, string>): Record<string, string> {
+  const entries = headers instanceof Headers ? [...headers.entries()] : Object.entries(headers);
+  return Object.fromEntries(entries.map(([name, value]) => [name.toLowerCase(), value] as const)
+    .filter(([name]) => name.startsWith('content-') && !['content-type', 'content-length', 'content-encoding'].includes(name))
+    .map(([name, value]) => [name.slice('content-'.length), value]));
+}
+
+export function nexusHttpPayload(
+  data: Uint8Array,
+  contentType: string,
+  contentHeaders: Record<string, string> = {},
+): Temporal.api.common.v1.IPayload {
+  // Node exposes HTTP header bytes as Latin-1 strings. Header names come from the peer, so `__proto__` must be a plain key.
+  const metadata = Object.create(null) as Record<string, Uint8Array>;
+  const encoded = (encoding: string, messageType?: Uint8Array): Temporal.api.common.v1.IPayload => {
     metadata.encoding = Buffer.from(encoding);
     if (messageType) metadata.messageType = Buffer.from(messageType);
     return { metadata, data };
   };
+  if (Object.keys(contentHeaders).length) {
+    for (const [key, value] of Object.entries(contentHeaders)) metadata[key] = Buffer.from(value, 'latin1');
+    if (contentType) metadata.type = Buffer.from(contentType, 'latin1');
+    return encoded('unknown/nexus-content');
+  }
   if (!contentType && !data.length) return encoded('binary/null');
-  let mediaType: MIMEType | undefined;
-  try { if (contentType) mediaType = new MIMEType(contentType); }
-  catch { /* Preserve an unrecognized content type. */ }
+  const mediaType = contentType ? parseNexusMediaType(contentType) : undefined;
   if (mediaType) {
-    const params = mediaType.params;
-    const count = [...params].length;
-    const messageType = params.get('message-type') ?? undefined;
+    const params = mediaType.parameters;
+    const count = params.size;
+    const messageType = params.get('message-type');
     switch (mediaType.essence) {
       case 'application/x-temporal-payload': return temporal.api.common.v1.Payload.decode(data);
       case 'application/json':
         if (!count) return encoded('json/plain');
-        if (count === 2 && params.get('format') === 'protobuf' && messageType) return encoded('json/protobuf', messageType);
+        if (count === 2 && params.get('format')?.equals(Buffer.from('protobuf')) && messageType?.length) {
+          return encoded('json/protobuf', messageType);
+        }
         break;
       case 'application/x-protobuf':
-        if (count === 1 && messageType) return encoded('binary/protobuf', messageType);
+        if (count === 1 && messageType?.length) return encoded('binary/protobuf', messageType);
         break;
       case 'application/octet-stream':
         if (!count) return encoded('binary/plain');
         break;
     }
   }
-  if (contentType) metadata.type = Buffer.from(contentType);
+  if (contentType) metadata.type = Buffer.from(contentType, 'latin1');
   return encoded('unknown/nexus-content');
+}
+
+/** Content headers with a meaning of their own, which payload metadata must not set under any letter case. */
+const reservedNexusContentHeaders = new Set(['encoding', 'length', 'type']);
+
+/** Whether `value` can be sent as an HTTP header value: Latin-1 without control characters other than tab. */
+export function isNexusHttpHeaderValue(value: string): boolean {
+  return [...value].every(character => {
+    const code = character.charCodeAt(0);
+    return code === 9 || (code >= 32 && code !== 127 && code <= 255);
+  });
 }
 
 /** Serialize a Temporal payload for a Nexus HTTP request or response. */
 export function nexusPayloadHttpContent(payload: Temporal.api.common.v1.IPayload | null | undefined): {
   body: Uint8Array;
   contentType: string;
+  headers?: Record<string, string>;
 } {
   if (!payload) return { body: new Uint8Array(), contentType: '' };
   const metadata = payload.metadata ?? {};
-  const value = (key: string): string => Buffer.from(metadata[key] ?? []).toString('utf8');
+  const value = (key: string): string => Buffer.from(metadata[key] ?? []).toString('latin1');
+  const isHeaderValue = (key: string): boolean => isNexusHttpHeaderValue(value(key));
   const encoding = value('encoding');
   const body = payload.data ?? new Uint8Array();
   const keys = Object.keys(metadata);
   const legacyType = value('content-type');
-  if (legacyType && keys.every(key => key === 'encoding' || key === 'content-type')) {
+  if (legacyType && isHeaderValue('content-type') && keys.every(key => key === 'encoding' || key === 'content-type')) {
     return { body, contentType: legacyType };
   }
-  if (encoding === 'unknown/nexus-content' && keys.every(key => key === 'encoding' || key === 'type')) {
-    return { body, contentType: value('type') };
+  if (encoding === 'unknown/nexus-content') {
+    const extra = keys.filter(key => key !== 'encoding' && key !== 'type').map(key => ({ key, name: key.toLowerCase() }));
+    if (isHeaderValue('type') && new Set(extra.map(({ name }) => name)).size === extra.length &&
+      extra.every(({ key, name }) => /^[a-z0-9!#$%&'*+.^_|~-]+$/.test(name) &&
+        !reservedNexusContentHeaders.has(name) && isHeaderValue(key))) {
+      const headers = Object.fromEntries(extra.map(({ key, name }) => [`content-${name}`, value(key)]));
+      return { body, contentType: value('type'), ...(extra.length ? { headers } : {}) };
+    }
   }
   if (keys.length === 1) {
     if (encoding === 'json/plain') return { body, contentType: 'application/json' };
@@ -214,7 +253,7 @@ export function nexusPayloadHttpContent(payload: Temporal.api.common.v1.IPayload
     if (encoding === 'binary/null') return { body, contentType: '' };
   }
   const messageType = value('messageType');
-  if (keys.length === 2 && messageType) {
+  if (keys.length === 2 && messageType && isHeaderValue('messageType')) {
     const quoted = JSON.stringify(messageType);
     if (encoding === 'json/protobuf') return { body, contentType: `application/json; format=protobuf; message-type=${quoted}` };
     if (encoding === 'binary/protobuf') return { body, contentType: `application/x-protobuf; message-type=${quoted}` };
@@ -462,12 +501,13 @@ export function nexusHttpResponseFromDirectDispatch(
   const start = response?.startOperation;
   if (start?.syncSuccess) {
     const syncSuccess = start.syncSuccess;
-    const { body, contentType } = nexusPayloadHttpContent(syncSuccess.payload);
+    const { body, contentType, headers } = nexusPayloadHttpContent(syncSuccess.payload);
     const linkHeader = nexusHttpLinkHeader(syncSuccess.links);
     return {
       statusCode: 200,
       headers: {
         'nexus-operation-state': 'succeeded',
+        ...headers,
         ...(contentType ? { 'content-type': contentType } : {}),
         ...(linkHeader ? { 'nexus-link': linkHeader } : {}),
       },
@@ -492,7 +532,10 @@ export function nexusHttpResponseFromDirectDispatch(
   const operationError = start?.operationError;
   if (operationError) {
     const operationFailure = operationError.failure;
-    const state = String(operationError.operationState ?? 'failed').toLowerCase();
+    const state = String(operationError.operationState || 'failed').toLowerCase();
+    if (state !== 'failed' && state !== 'canceled') {
+      return nexusHttpError(500, 'INTERNAL', 'Nexus worker returned an invalid operation state');
+    }
     const cause = operationFailure ? nexusProtoFailureToJson(operationFailure) : undefined;
     return {
       statusCode: 424,
@@ -570,7 +613,7 @@ export function nexusHttpLinkHeader(value: readonly Temporal.api.nexus.v1.ILink[
   const entries = value.flatMap((link: Temporal.api.nexus.v1.ILink | undefined) => {
     const url = String(link?.url ?? '');
     const type = String(link?.type ?? '');
-    if (!url || !type || /[<>\r\n]/.test(url) || /[\r\n]/.test(type)) return [];
+    if (!url || !type || /[<>]/.test(url) || !isNexusHttpHeaderValue(url) || !isNexusHttpHeaderValue(type)) return [];
     const escapedType = type.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     return [`<${url}>; type="${escapedType}"`];
   });
@@ -640,6 +683,13 @@ export function nexusHttpOperationToken(key: WorkflowKey, scheduledEventId: numb
   return `nx1.${value}`;
 }
 
+/** The links that the operation's handler returned when it started the operation. */
+export function nexusOperationStartedLinks(history: readonly Uint8Array[], scheduledEventId: number): Temporal.api.nexus.v1.ILink[] {
+  const event = history.find(data => historyEventType(data) === EventType.EVENT_TYPE_NEXUS_OPERATION_STARTED &&
+    Number(eventAttributes(data, 'nexusOperationStartedEventAttributes')?.scheduledEventId ?? 0) === scheduledEventId);
+  return event ? nexusLinksFromLinks(decodeHistoryEvent(event).links) : [];
+}
+
 export function nexusHttpResponseFromHistory(
   record: WorkflowRecord | undefined,
   history: Uint8Array[],
@@ -659,19 +709,26 @@ export function nexusHttpResponseFromHistory(
     return Number(eventAttributes(item.data, name)?.scheduledEventId ?? 0) === scheduledEventId;
   });
   if (!terminal) {
+    const linkHeader = nexusHttpLinkHeader(nexusOperationStartedLinks(history, scheduledEventId));
     return started ? {
       statusCode: 201,
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(linkHeader ? { 'nexus-link': linkHeader } : {}) },
       body: Buffer.from(JSON.stringify({ token, state: 'running' })),
     } : undefined;
   }
   const terminalEvent = decodeHistoryEvent(terminal.data);
   if (terminal.type === EventType.EVENT_TYPE_NEXUS_OPERATION_COMPLETED) {
     const payload = terminalEvent.nexusOperationCompletedEventAttributes?.result;
-    const { body, contentType } = nexusPayloadHttpContent(payload);
+    const { body, contentType, headers } = nexusPayloadHttpContent(payload);
+    const linkHeader = nexusHttpLinkHeader(nexusLinksFromLinks(terminalEvent.links));
     return {
       statusCode: 200,
-      headers: { 'nexus-operation-state': 'succeeded', ...(contentType ? { 'content-type': contentType } : {}) },
+      headers: {
+        'nexus-operation-state': 'succeeded',
+        ...headers,
+        ...(contentType ? { 'content-type': contentType } : {}),
+        ...(linkHeader ? { 'nexus-link': linkHeader } : {}),
+      },
       body,
     };
   }
@@ -745,5 +802,6 @@ export function nexusWorkerHeader(header: NexusOperationScheduledAttributes['nex
   const fields = { ...header };
   delete fields[internalNexusHttpCallbackUrlField];
   delete fields[internalNexusHttpCallbackHeadersField];
+  delete fields[internalNexusHttpLinksField];
   return fields;
 }

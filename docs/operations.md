@@ -9,6 +9,31 @@
 
 Use `/healthz` as the readiness probe. For liveness, prefer a long timeout or a TCP check: a History host can be alive but `NOT_SERVING` for one shard-lease period (`TEMPORAL_HISTORY_SHARD_LEASE_MS`, default 15 s) while it takes over shards.
 
+## Recover an Activity after a payment succeeds
+
+A worker can finish a charge and exit before History receives its completion.
+The next attempt can then receive the same logical payment. Assign a stable
+payment ID when creating the order and pass it to every Activity attempt.
+Use that ID as the provider's idempotency key, scoped to the merchant and
+operation. Keep the amount and currency consistent across attempts.
+
+Have the provider atomically associate the charge with its receipt and return
+that receipt for repeated requests. Keep the key valid through the entire
+retry and recovery window. For an uncertain response, look up the existing
+payment by key and reconcile its status before issuing another charge.
+
+Run the [payment retry example](../test/activity-timeout-race.test.ts) locally.
+
+```sh
+node --import tsx --test --test-name-pattern="payment receipt" test/activity-timeout-race.test.ts
+```
+
+The example uses one payment per Workflow and Activity ID pair and an
+in-memory provider shared across two attempts. It lets the first attempt
+time out after the charge, then verifies one charge and one completed
+Activity with the original receipt. A durable provider keeps this guarantee
+across process restarts.
+
 ## Metrics
 
 Each process serves Prometheus text metrics at `GET /metrics` on `TEMPORAL_METRICS_HOST:TEMPORAL_METRICS_PORT` (default `127.0.0.1:9090`). A non-loopback bind requires `TEMPORAL_METRICS_BEARER_TOKEN`. RPC counters and duration histograms are labelled by gRPC service, method, and status code; HTTP API metrics by route and status. Feature metrics (task queue dispatch, Workflow heartbeat notifications, worker deployment overrides) are described with their features in [dynamic-config.md](dynamic-config.md).

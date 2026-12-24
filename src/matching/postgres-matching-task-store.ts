@@ -21,6 +21,7 @@ import {
   matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
+  matchingTaskFairnessVirtualTimeKey,
   matchingTaskFairnessWeight,
   matchingTaskKindsForQueueType,
   matchingTaskQueueType,
@@ -166,6 +167,8 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
   private notificationReconnectTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private matchingHostLeaseTimer: ReturnType<typeof setInterval> | undefined = undefined;
   private matchingHostLeaseRefresh: Promise<void> | undefined;
+  /** Set before the first statement that may register this host, whatever becomes of it. */
+  private matchingHostRegistrationStarted = false;
   private readonly matchingHostId: string;
   private readonly matchingHostInstanceId = randomBytes(16).toString('hex');
   private readonly matchingHostName: string;
@@ -257,7 +260,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
     this.matchingHostLeaseTimer = undefined;
     try {
       await this.matchingHostLeaseRefresh?.catch(() => undefined);
-      await this.releaseMatchingHostLease();
+      if (this.matchingHostRegistrationStarted) await this.releaseMatchingHostLease();
     } catch (error) {
       console.error('Unable to release PostgreSQL Matching host lease', error);
     }
@@ -1353,9 +1356,19 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         hasFairnessState: boolean;
         initialVirtualFinishOffset: number;
       }>>();
-      const fairnessStateCache = eligible.length > 1
-        ? new Map<string, { virtual_finish: number; updated_at: number } | undefined>()
-        : undefined;
+      const fairnessStateCache = new Map<string, number | undefined>();
+      const recentVirtualFinish = async (partitionId: number, priority: number, fairnessKey: string): Promise<number | undefined> => {
+        const stateKey = JSON.stringify([partitionId, priority, fairnessKey]);
+        if (!fairnessStateCache.has(stateKey)) {
+          const state = await client.query<{ virtual_finish: string | number }>(`SELECT virtual_finish
+            FROM matching_task_fairness_state_v2
+            WHERE namespace_id = $1 AND task_queue = $2 AND task_queue_type = $3
+              AND partition_id = $4 AND priority_key = $5 AND fairness_key = $6 AND updated_at >= $7 FOR UPDATE`,
+          [options.namespaceId, options.taskQueue, options.taskQueueType, partitionId, priority, fairnessKey, now - 60_000]);
+          fairnessStateCache.set(stateKey, state.rows[0] ? Number(state.rows[0].virtual_finish) : undefined);
+        }
+        return fairnessStateCache.get(stateKey);
+      };
       for (const item of eligible) {
         const priority = item.row.priority_key;
         const group = byPriority.get(priority) ?? [];
@@ -1363,21 +1376,8 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         const weight = fairnessEnabled
           ? matchingTaskFairnessWeight(Number(weightOverrides[item.row.fairness_key] ?? item.row.fairness_weight))
           : 1;
-        const stateKey = fairnessStateCache ? JSON.stringify([item.row.partition_id, priority, fairnessKey]) : '';
-        let fairness = fairnessStateCache?.get(stateKey);
-        if (!fairnessStateCache || !fairnessStateCache.has(stateKey)) {
-          const state = await client.query<{ virtual_finish: string | number; updated_at: string | number }>(`SELECT virtual_finish, updated_at
-            FROM matching_task_fairness_state_v2
-            WHERE namespace_id = $1 AND task_queue = $2 AND task_queue_type = $3
-              AND partition_id = $4 AND priority_key = $5 AND fairness_key = $6 FOR UPDATE`,
-          [options.namespaceId, options.taskQueue, options.taskQueueType, item.row.partition_id, priority, fairnessKey]);
-          fairness = state.rows[0] ? {
-            virtual_finish: Number(state.rows[0].virtual_finish),
-            updated_at: Number(state.rows[0].updated_at),
-          } : undefined;
-          fairnessStateCache?.set(stateKey, fairness);
-        }
-        const hasFairnessState = Boolean(fairness && fairness.updated_at >= now - 60_000);
+        const virtualFinish = await recentVirtualFinish(item.row.partition_id, priority, fairnessKey);
+        const hasFairnessState = virtualFinish !== undefined;
         const ditherKey = JSON.stringify([fairnessKey, weight]);
         let initialVirtualFinishOffset = 0;
         if (fairnessPassDither && !hasFairnessState) {
@@ -1386,7 +1386,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
           initialDitherOffsets.set(ditherKey, initialVirtualFinishOffset);
         }
         group.push({ row: item.row, fairnessKey, leaseMs: Math.max(1_000, item.leaseMs), weight,
-          virtualFinish: hasFairnessState ? fairness!.virtual_finish : 0, hasFairnessState,
+          virtualFinish: virtualFinish ?? 0, hasFairnessState,
           initialVirtualFinishOffset });
         byPriority.set(priority, group);
       }
@@ -1396,7 +1396,9 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
       let selectedFairnessBucket: BucketState | undefined;
       for (const priority of priorities) {
         const groups = byPriority.get(priority)!;
-        const activeVirtualTime = matchingTaskFairnessVirtualTime(groups);
+        const storedVirtualTime = fairnessEnabled
+          ? await recentVirtualFinish(groups[0]!.row.partition_id, priority, matchingTaskFairnessVirtualTimeKey) : undefined;
+        const activeVirtualTime = matchingTaskFairnessVirtualTime(groups, storedVirtualTime);
         if (!fairnessEnabled && options.partitionId !== undefined) {
           let earliest = groups[0]!;
           for (let index = 1; index < groups.length; index += 1) {
@@ -1413,7 +1415,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         } else {
           const scored = groups.map(item => ({
             ...item,
-            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item, fairnessEnabled),
+            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item),
           })).sort((left, right) => left.virtualFinish - right.virtualFinish ||
             compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
             left.row.created_at - right.row.created_at || compareStringsOrdinal(left.row.id, right.row.id));
@@ -1443,11 +1445,12 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
         options.taskQueueType, 1, selected.fairnessKey, selectedFairnessBucket, now);
       await client.query(`INSERT INTO matching_task_fairness_state_v2(
           namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)${fairnessEnabled ? ', ($1, $2, $3, $4, $5, $9, $7, $8)' : ''}
         ON CONFLICT(namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key)
         DO UPDATE SET virtual_finish = EXCLUDED.virtual_finish, updated_at = EXCLUDED.updated_at`,
       [options.namespaceId, options.taskQueue, options.taskQueueType, selected.row.partition_id,
-        selected.row.priority_key, selected.fairnessKey, selected.virtualFinish, now]);
+        selected.row.priority_key, selected.fairnessKey, selected.virtualFinish, now,
+        ...(fairnessEnabled ? [matchingTaskFairnessVirtualTimeKey] : [])]);
 
       const token = parseChasmActivityTaskId(selected.row.id)
         ? chasmActivityTaskToken(selected.row.id)
@@ -1479,13 +1482,14 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
     return changedQueue;
   }
 
-  async completeTask(taskId: string): Promise<void> {
+  async completeTask(taskId: string, taskToken?: string): Promise<void> {
     const changedQueue = await this.transaction(async client => {
       const result = await client.query('SELECT * FROM matching_tasks WHERE id = $1 FOR UPDATE', [taskId]);
       const row = result.rows[0] ? taskRow(result.rows[0] as Record<string, unknown>) : undefined;
-      if (row) await this.advanceSubqueueAck(client, row);
+      if (!row || (taskToken !== undefined && row.task_token !== taskToken)) return undefined;
+      await this.advanceSubqueueAck(client, row);
       await client.query('DELETE FROM matching_tasks WHERE id = $1', [taskId]);
-      return row ? { namespaceId: row.poll_namespace_id, taskQueue: row.task_queue } : undefined;
+      return { namespaceId: row.poll_namespace_id, taskQueue: row.task_queue };
     });
     if (changedQueue) await this.publishTaskQueueChange(changedQueue.namespaceId, changedQueue.taskQueue);
   }
@@ -1890,6 +1894,7 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
     if (this.closed) return;
     const now = Date.now();
     await this.transaction(async client => {
+      this.matchingHostRegistrationStarted = true;
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
         'temporal-typescript-matching-host-membership',
       ]);

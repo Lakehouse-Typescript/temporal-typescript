@@ -127,8 +127,10 @@ function visibilityExpressionMatches(
   const isDirect = Object.hasOwn(direct, expression.attributeName);
   const rawValue = isDirect ? direct[expression.attributeName] : record.searchAttributes[expression.attributeName];
   const storedAttributeType = isDirect ? expression.attributeType : typesByName[expression.attributeName];
-  const values = rawValue === undefined || rawValue === null || storedAttributeType !== expression.attributeType
-    ? [] : normalizeChasmVisibilityValues(expression.attributeType, rawValue);
+  const values = rawValue === undefined || rawValue === null || storedAttributeType !== expression.attributeType ? []
+    // Execution columns hold milliseconds; a number in a Datetime search attribute holds nanoseconds.
+    : isDirect && typeof rawValue === 'number' ? [{ text: null, token: null, number: rawValue, bool: null }]
+      : normalizeChasmVisibilityValues(expression.attributeType, rawValue);
   const rawScalars = values.flatMap(value => [value.text, value.number, value.bool].filter(item => item !== null));
   const { operator, values: queryValues } = expression;
   if (operator === 'IS NULL') return rawScalars.length === 0;

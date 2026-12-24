@@ -22,7 +22,7 @@ import { temporalClientCompatibilityError } from '../temporal-client-compatibili
 import { recordTemporalSdkVersion } from './sdk-version-recorder.js';
 import { withLogContext } from '../logging.js';
 import { configuredByteLimit, maxWorkerBuildIdLengthBytes } from './identifier-limits.js';
-import { envBytes, envDuration, envInteger } from '../config/env.js';
+import { envBytes, envDuration, envInteger, envString } from '../config/env.js';
 import type { OutgoingRequest } from './proto-types.js';
 
 export interface RpcErrorDetail {
@@ -41,6 +41,11 @@ const maximumGrpcMessageBytes = 1024 * 1024 * 1024;
 export const maxTemporalPayloadBytes = envBytes(
   'TEMPORAL_MAX_PAYLOAD_BYTES', 2 * 1024 * 1024, { min: 1, max: maximumGrpcMessageBytes },
 );
+/**
+ * Whether the operator set the payload limit. Unset, a large payload sent over gRPC is left to the blob size limit of
+ * the RPC (`limit.blobSize.error`, also 2 MiB), which fails the request or the task the way Temporal does.
+ */
+export const temporalPayloadLimitConfigured = envString('TEMPORAL_MAX_PAYLOAD_BYTES') !== undefined;
 export const matchingMaxPendingDispatchBytes = envBytes(
   'TEMPORAL_MATCHING_MAX_PENDING_DISPATCH_BYTES', 128 * 1024 * 1024,
   { min: 1, max: maximumGrpcMessageBytes },
@@ -232,7 +237,7 @@ function validateRequestIdentifierLengths(request: RpcRequest): void {
   while (pending.length > 0) {
     const { value, field, path } = pending.pop()!;
     if (typeof value === 'string') {
-      if (isIdentifierField(field, path)) validateIdentifierLength(value, path, field);
+      if (isIdentifierField(field)) validateIdentifierLength(value, path, field);
       continue;
     }
     if (!value || typeof value !== 'object' || value instanceof Uint8Array || visited.has(value)) continue;
@@ -260,12 +265,11 @@ export function validateIdentifierLength(value: string, field: string, fieldName
   }
 }
 
-function isIdentifierField(field: string, path: string): boolean {
+function isIdentifierField(field: string): boolean {
   const camelField = field.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase());
-  if (explicitIdentifierFields.has(camelField) || camelField === 'name' || camelField.endsWith('Name') ||
+  return explicitIdentifierFields.has(camelField) || camelField === 'name' || camelField.endsWith('Name') ||
     camelField === 'id' || camelField === 'ID' || camelField.endsWith('Id') || camelField.endsWith('ID') ||
-    camelField.endsWith('Ids') || camelField.endsWith('IDs')) return true;
-  return camelField === 'message' && /(?:^|\.)(?:failure|cause)(?:\.|\[|$)/i.test(path);
+    camelField.endsWith('Ids') || camelField.endsWith('IDs');
 }
 
 export function reportUnexpectedError(error: unknown, operation: string): string {

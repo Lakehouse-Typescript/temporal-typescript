@@ -46,6 +46,7 @@ import {
   workflowStartDelayDeadline,
   workflowStartDelayTask,
   WorkflowActivityHistoryIndex,
+  activityScheduledAt,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import type { EffectiveActivityOptions } from './activity-state.js';
@@ -58,7 +59,7 @@ import type { EffectiveActivityOptions } from './activity-state.js';
 export function activityScheduleToCloseTimeoutTasks(
   record: WorkflowRecord,
   scheduledEventId: number,
-  scheduledEvent: Uint8Array | undefined,
+  scheduledAt: number | undefined,
   scheduleToCloseTimeout: Parameters<typeof durationMilliseconds>[0],
   startDelay?: Parameters<typeof durationMilliseconds>[0],
 ): NewTask[] {
@@ -66,7 +67,7 @@ export function activityScheduleToCloseTimeoutTasks(
   if (scheduleToCloseMs <= 0) return [];
   const scheduleTime = record.workflowType === standaloneActivityWorkflowType
     ? record.startTime
-    : scheduledEvent ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime) : record.startTime;
+    : scheduledAt ?? record.startTime;
   return [{
     namespaceId: record.namespaceId,
     workflowId: record.workflowId,
@@ -267,10 +268,9 @@ export class TimeoutProcessor {
       });
       const closeTasks = [
         ...await this.host.workflowCloseActivityWorkerCommandTasks(record, history),
-        ...(successorWorkflow ? [] : [
-          ...this.host.childCloseTasks(record, history),
-          ...this.host.parentCloseTasks(record, history),
-        ]),
+        // As when a completion closes the run: a successor takes over reporting to the parent, not the children.
+        ...(successorWorkflow ? [] : this.host.childCloseTasks(record, history)),
+        ...this.host.parentCloseTasks(record, history),
       ];
       const businessIdReuseReservation = successorWorkflow
         ? await this.host.reserveWorkflowBusinessIdReuse(record.namespaceId, record.workflowId)
@@ -296,14 +296,14 @@ export class TimeoutProcessor {
       const taskHistory = workflowTaskHistorySnapshot(history);
       const latestStarted = taskHistory.latestStartedEvent;
       const transientWorkflowTask = record.transientWorkflowTask;
-      const transientUnmaterialized = transientWorkflowTask?.scheduledEventId === task.scheduledEventId &&
+      const transientAttempt = transientWorkflowTask?.scheduledEventId === task.scheduledEventId &&
         transientWorkflowTask.startedEventId === task.triggerEventId &&
         !history.some(data => historyEventId(data) === transientWorkflowTask.startedEventId &&
           historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED);
-      const currentAttempt = transientUnmaterialized
+      const currentAttempt = transientAttempt
         ? transientWorkflowTask!.attempt
         : taskHistory.latestStartedAttempt ?? 1;
-      if (!transientUnmaterialized && (
+      if (!transientAttempt && (
         taskHistory.workflowTaskState !== 'started' ||
         !latestStarted ||
         historyEventId(latestStarted) !== task.triggerEventId
@@ -315,19 +315,26 @@ export class TimeoutProcessor {
         });
         return;
       }
-      const bufferedWorkflowEvents = transientUnmaterialized
-        ? [] : await this.host.asyncStore.listBufferedWorkflowEvents(key);
-      const events = transientUnmaterialized ? [] : [historyEvent(record.nextEventId,
+      const pendingBufferedEvents = await this.host.asyncStore.listBufferedWorkflowEvents(key);
+      // As when an attempt fails (respondWorkflowTaskFailed): a transient attempt's events are written only if input was
+      // buffered behind it, which a new task must see.
+      const transientHistory = transientAttempt && pendingBufferedEvents.length > 0
+        ? (await this.host.asyncStore.getLeasedWorkflowTask(key, task.scheduledEventId))?.transientHistory ?? [] : [];
+      const retryTransientAttempt = transientAttempt && transientHistory.length === 0;
+      // Input can only follow the attempt's events; without them it stays buffered for the retry.
+      const bufferedWorkflowEvents = retryTransientAttempt ? [] : pendingBufferedEvents;
+      const timedOutEventId = transientHistory.length > 0 ? transientWorkflowTask!.startedEventId + 1 : record.nextEventId;
+      const events = retryTransientAttempt ? [] : [...transientHistory, historyEvent(timedOutEventId,
         EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, 'workflowTaskTimedOutEventAttributes', {
           scheduledEventId: task.scheduledEventId,
           startedEventId: task.triggerEventId ?? 0,
           timeoutType: TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE,
         })];
-      events.push(...historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId + events.length));
-      let scheduledEventId = transientUnmaterialized ? task.scheduledEventId : record.nextEventId + 1;
+      events.push(...historyEventsWithIds(bufferedWorkflowEvents, timedOutEventId + 1));
+      let scheduledEventId = retryTransientAttempt ? task.scheduledEventId : record.nextEventId + 1;
       const scheduleNewAttempt = record.status === 'running' && bufferedWorkflowEvents.length > 0;
       const tasks: NewTask[] = [];
-      const startedEventId = transientUnmaterialized
+      const startedEventId = transientAttempt
         ? transientWorkflowTask!.startedEventId
         : historyEventId(latestStarted!);
       const sessionInfo = this.host.workflowTaskSessionInfo(history, startedEventId) ??
@@ -352,7 +359,7 @@ export class TimeoutProcessor {
           ? { taskQueue: String(sessionInfo.workerQueue), scheduleToStartTimeoutMs: 0 }
           : undefined;
       if (scheduleNewAttempt) {
-        scheduledEventId = record.nextEventId + events.length;
+        scheduledEventId = timedOutEventId + 1 + bufferedWorkflowEvents.length;
         events.push(await this.host.workflowTaskScheduledEvent(
           scheduledEventId,
           clearStickyTaskQueue ? { ...record, stickyTaskQueue: '' } : record,
@@ -394,8 +401,8 @@ export class TimeoutProcessor {
         stickyTaskQueueUpdate,
         reportedProblemsUpdate,
         workflowTaskAttemptsSinceLastSuccessUpdate: attemptsSinceLastSuccess,
-        expectedBufferedWorkflowEvents: transientUnmaterialized ? undefined : bufferedWorkflowEvents,
-        clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0 && !transientUnmaterialized,
+        expectedBufferedWorkflowEvents: pendingBufferedEvents,
+        clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0,
       });
       // Lost race: whatever completed this timeout task resolved the timed-out attempt, so its paginated
       // completion state is dropped either way, as for a stale timeout above.
@@ -468,7 +475,7 @@ export class TimeoutProcessor {
       await this.host.asyncStore.completeTask(task.taskToken);
       return;
     }
-    const scheduleTime = timestampMilliseconds(decodeHistoryEvent(scheduledEvent!).eventTime);
+    const scheduleTime = activityScheduledAt(history, scheduledEvent!);
     const historicalStarted = activityHistoryIndex.latestActivityStart(task.scheduledEventId);
     const timeoutAttempt = executionState?.attempt ?? createdAttempt + 1;
     const executionStateMatchesTimeout = Boolean(executionState &&
@@ -710,7 +717,7 @@ export class TimeoutProcessor {
         availableAt: retryAvailableAt + scheduleToStartMs,
         attempt: timeoutAttempt, triggerAttempt: timeoutAttempt,
       });
-      retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, task.scheduledEventId, scheduledEvent,
+      retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, task.scheduledEventId, scheduleTime,
         options.scheduleToCloseTimeout, options.startDelay));
       // This commit appends no events, so the optimistic nextEventId check cannot fence it. Instead it replaces all
       // of the activity's timeout tasks (this one included) and completes the leased attempt: a worker response
@@ -833,7 +840,7 @@ export class TimeoutProcessor {
   ): NewTask[] {
     const key = this.host.key(record);
     const tasks: NewTask[] = activityScheduleToCloseTimeoutTasks(record, scheduledEventId,
-      activityHistoryIndex.scheduledEvent(scheduledEventId), options.scheduleToCloseTimeout, options.startDelay);
+      activityHistoryIndex.scheduledAt(scheduledEventId), options.scheduleToCloseTimeout, options.startDelay);
     const latestStarted = executionState ? undefined : activityHistoryIndex.latestActivityStart(scheduledEventId);
     const attempt = Math.max(0, executionState
       ? executionState.attempt - 1

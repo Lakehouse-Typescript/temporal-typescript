@@ -78,6 +78,10 @@ export async function fetchPublicDestination(
       }
     });
     request.once('error', reject);
+    // Start the headers in Latin-1 before Node applies its content-disposition conversion.
+    if (init.body !== undefined && headers['content-disposition']?.some(value => /[\u0080-\uFFFF]/.test(value))) {
+      request.write('', 'latin1');
+    }
     request.end(init.body ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength) : undefined);
   });
 }

@@ -2,7 +2,6 @@
  * Listener security that depends on more than the environment: the authorization provider (which may load
  * modules), the bind-address rules that need it, the HTTP TLS key pair, and the per-route HTTP peer policies.
  */
-import { readFileSync } from 'node:fs';
 import {
   authorizationConfigured,
   authorizationProviderFromEnvironment,
@@ -16,6 +15,7 @@ import {
 import { KeyedTokenBucketLimiter } from '../transport/keyed-rate-limiter.js';
 import { ReplicationRequestVerifier } from '../transport/replication-auth.js';
 import {
+  readPemFile,
   validateAdminBindAddress,
   validateFrontendBindAddress,
   validateHttpBindAddress,
@@ -58,8 +58,8 @@ export function prepareHttpIngressSecurity(
 ): HttpIngressSecurity {
   const { http } = config;
   const tlsOptions = http.tlsEnabled ? {
-    cert: readFileSync(http.tlsCertificatePath!),
-    key: readFileSync(http.tlsPrivateKeyPath!),
+    cert: readPemFile('TEMPORAL_HTTP_TLS_CERT_FILE', http.tlsCertificatePath!),
+    key: readPemFile('TEMPORAL_HTTP_TLS_KEY_FILE', http.tlsPrivateKeyPath!),
   } : undefined;
   if (config.roles.runsHttpIngress) {
     validateTrustedProxyCidrs(http.trustedProxies);

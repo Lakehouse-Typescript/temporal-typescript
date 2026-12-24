@@ -4,6 +4,7 @@
 import { assertSqliteRuntimeSupported } from '../persistence/sqlite-runtime.js';
 import type { FrontendMembershipCoordinator } from '../transport/frontend-membership.js';
 import { createPrometheusHttpServer, PrometheusRpcMetrics, prometheusHttpConfigFromEnvironment } from '../transport/metrics.js';
+import { reloadGrpcSecurityConfig } from '../transport/security.js';
 import { startOperatorAndAdminServices } from './admin-role.js';
 import { startBackgroundProcessors } from './background.js';
 import { parseServerConfig } from './config.js';
@@ -71,6 +72,7 @@ export async function startTemporalServer(options: TemporalServerOptions = {}): 
 
     // Configuration and listener security; every setting is validated before any store is opened.
     const config = parseServerConfig(environment);
+    reloadGrpcSecurityConfig();
     const authorizationProvider = await loadAuthorizationAndValidateGrpcBindAddresses(config);
     // The frontend rate limiter divides its global limits by the live frontend count, known once membership starts.
     const frontendMembership: { current: FrontendMembershipCoordinator | undefined } = { current: undefined };

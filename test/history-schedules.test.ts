@@ -9,7 +9,7 @@ import {
   type ScheduleServiceDependencies,
   type ScheduleStore,
 } from '../src/history/schedules/schedule-service.js';
-import type { RpcRequest } from '../src/transport/grpc.js';
+import { RpcError, type RpcRequest } from '../src/transport/grpc.js';
 
 const namespace = {
   id: 'namespace-id',
@@ -68,7 +68,7 @@ function fakeStore(overrides: Partial<ScheduleStore> = {}) {
   return { store, schedules, calls };
 }
 
-function scheduleService(store: ScheduleStore) {
+function scheduleService(store: ScheduleStore, beforeStart: (request: RpcRequest) => void = () => {}) {
   const started: RpcRequest[] = [];
   const deps: ScheduleServiceDependencies = {
     store,
@@ -94,6 +94,7 @@ function scheduleService(store: ScheduleStore) {
       return value;
     },
     async startWorkflowExecutionFromProcessor(request) {
+      beforeStart(request);
       started.push(request);
       return { runId: `run-${started.length}` };
     },
@@ -324,4 +325,152 @@ test('with a CHASM coordinator installed, schedule records bypass the store', as
   assert.ok(coordinated.has('nightly'));
   assert.ok(!calls.includes('createSchedule'));
   assert.ok(!calls.includes('getSchedule'));
+});
+
+const scheduleInfo = (record: ScheduleRecord) => temporal.api.schedule.v1.ScheduleInfo.decode(record.infoData);
+
+test('a transient start error keeps the occurrence until it starts once; a permanent one moves on', async () => {
+  const transient = [
+    status.UNAVAILABLE, status.DEADLINE_EXCEEDED, status.RESOURCE_EXHAUSTED, status.ABORTED, status.INTERNAL, status.UNKNOWN,
+  ].map(code => new RpcError(code, 'try later'));
+  const permanent = [
+    status.INVALID_ARGUMENT, status.NOT_FOUND, status.ALREADY_EXISTS, status.PERMISSION_DENIED, status.FAILED_PRECONDITION,
+  ].map(code => new RpcError(code, 'refused'));
+  for (const error of [...transient, new Error('connection reset'), ...permanent]) {
+    const retried = !permanent.includes(error as RpcError);
+    const label = `${error.message} ${(error as Partial<RpcError>).code}`;
+    const { store, schedules } = fakeStore();
+    let failure: Error | undefined = error;
+    const { service, started } = scheduleService(store, () => { if (failure) throw failure; });
+    await service.createSchedule({ namespace: 'default', scheduleId: 'nightly', schedule: structuredClone(hourly) });
+    const fire = () => service.processDueScheduleFromChasm(schedules.get('nightly')!, schedules.get('nightly')!.nextActionTime!);
+    const first = schedules.get('nightly')!.nextScheduledTime!;
+    await fire();
+    let record = schedules.get('nightly')!;
+    assert.equal(scheduleInfo(record).invalidScheduleError, error.message, label);
+    assert.equal(record.nextScheduledTime, retried ? first : first + 3_600_000, label);
+    failure = undefined;
+    await fire();
+    record = schedules.get('nightly')!;
+    assert.deepEqual(started.map(request => request.requestId),
+      [`schedule/nightly/scheduled-${retried ? first : first + 3_600_000}`], label);
+    assert.equal(record.actionCount, 1, label);
+    assert.equal(scheduleInfo(record).invalidScheduleError, '', label);
+
+    // Manual actions follow the same rule, and one that can never start does not hold up the next.
+    let failures = 1;
+    const manual = scheduleService(store, () => { if (failures-- > 0) throw error; });
+    for (const requestId of ['one', 'two']) {
+      await service.patchSchedule({ namespace: 'default', scheduleId: 'nightly', requestId, patch: {
+        triggerImmediately: { overlapPolicy: temporal.api.enums.v1.ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL },
+      } });
+    }
+    const pending = () => JSON.parse(schedules.get('nightly')!.manualActionsData).pending.map((action: { requestId: string }) => action.requestId);
+    await manual.service.processDueScheduleFromChasm(schedules.get('nightly')!, schedules.get('nightly')!.nextActionTime!);
+    assert.deepEqual(pending(), retried ? ['one', 'two'] : [], label);
+    if (retried) await manual.service.processDueScheduleFromChasm(schedules.get('nightly')!, schedules.get('nightly')!.nextActionTime!);
+    assert.deepEqual(manual.started.map(request => request.requestId),
+      (retried ? ['one', 'two'] : ['two']).map(id => `schedule/nightly/trigger-${id}`), label);
+    assert.deepEqual(pending(), [], label);
+  }
+});
+
+test('a start that was recorded although it reported an error counts as that action', async () => {
+  for (const code of [status.INTERNAL, status.ALREADY_EXISTS]) {
+    let recorded = false;
+    const { store, schedules } = fakeStore({
+      async getWorkflowByStartRequest() {
+        return recorded ? { runId: 'recorded-run' } as WorkflowRecord : undefined;
+      },
+    });
+    const { service, started } = scheduleService(store, () => {
+      recorded = true;
+      throw new RpcError(code, 'response lost');
+    });
+    await service.createSchedule({ namespace: 'default', scheduleId: 'nightly', schedule: structuredClone(hourly) });
+    const first = schedules.get('nightly')!.nextScheduledTime!;
+    while (schedules.get('nightly')!.nextScheduledTime === first) {
+      const due = schedules.get('nightly')!;
+      assert.equal(await service.processDueScheduleFromChasm(due, due.nextActionTime!), 1);
+    }
+    const record = schedules.get('nightly')!;
+    assert.equal(record.actionCount, 1);
+    assert.equal(scheduleInfo(record).runningWorkflows[0]?.runId, 'recorded-run');
+    assert.equal(started.length, 0);
+  }
+});
+
+test('a paused schedule reports future action times from now on', async () => {
+  const { store, schedules } = fakeStore();
+  const { service } = scheduleService(store);
+  await service.createSchedule({ namespace: 'default', scheduleId: 'paused', schedule: {
+    ...structuredClone(hourly), state: { paused: true },
+  } });
+  const record = schedules.get('paused')!;
+  const pausedSince = record.nextScheduledTime! - 30 * 24 * 3_600_000;
+  schedules.set('paused', {
+    ...record, nextScheduledTime: pausedSince, nextScheduledActionTime: pausedSince,
+    infoData: temporal.api.schedule.v1.ScheduleInfo.encode(
+      temporal.api.schedule.v1.ScheduleInfo.fromObject({ updateTime: { seconds: pausedSince / 1000 } })).finish(),
+  });
+  const { info } = await service.describeSchedule({ namespace: 'default', scheduleId: 'paused' }) as {
+    info: { futureActionTimes: { seconds: number }[] };
+  };
+  assert.deepEqual(info.futureActionTimes.map(time => Number(time.seconds) * 1000),
+    Array.from({ length: 10 }, (_, index) => record.nextScheduledTime! + index * 3_600_000));
+});
+
+test('a buffered occurrence waits for the running workflow without an error', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  const { store, schedules } = fakeStore({
+    async getWorkflow(key) {
+      return { ...key, status: 'running' } as WorkflowRecord;
+    },
+  });
+  const { SCHEDULE_OVERLAP_POLICY_BUFFER_ONE, SCHEDULE_OVERLAP_POLICY_BUFFER_ALL } = temporal.api.enums.v1.ScheduleOverlapPolicy;
+  const { service, started } = scheduleService(store);
+  for (const overlapPolicy of [SCHEDULE_OVERLAP_POLICY_BUFFER_ONE, SCHEDULE_OVERLAP_POLICY_BUFFER_ALL]) {
+    const scheduleId = `buffered-${overlapPolicy}`;
+    await service.createSchedule({ namespace: 'default', scheduleId, schedule: {
+      ...structuredClone(hourly), policies: { overlapPolicy: SCHEDULE_OVERLAP_POLICY_BUFFER_ONE },
+    } });
+    const fire = async (): Promise<number> => {
+      const due = schedules.get(scheduleId)!;
+      return service.processDueScheduleFromChasm(due, due.nextActionTime!);
+    };
+    assert.equal(await fire(), 1);
+    assert.equal(await fire(), 1);
+    const buffered = schedules.get(scheduleId)!;
+    assert.ok(buffered.bufferedTime !== null);
+    const decoded = temporal.api.schedule.v1.Schedule.decode(buffered.scheduleData);
+    decoded.policies = temporal.api.schedule.v1.SchedulePolicies.fromObject({ ...decoded.policies, overlapPolicy });
+    schedules.set(scheduleId, { ...buffered, scheduleData: temporal.api.schedule.v1.Schedule.encode(decoded).finish() });
+    assert.equal(await fire(), 1, `policy ${overlapPolicy} records that the occurrence still waits`);
+    const waiting = schedules.get(scheduleId)!;
+    assert.equal(waiting.nextScheduledTime, buffered.nextScheduledTime);
+    assert.equal(waiting.nextActionTime, buffered.nextActionTime! + 1_000);
+    assert.equal(Number(scheduleInfo(waiting).bufferSize), 1);
+    assert.equal(Number(scheduleInfo(waiting).bufferDropped), 0);
+  }
+  assert.equal(started.length, 2);
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments), []);
+});
+
+test('unpause keeps an overdue occurrence unless the schedule was paused', async () => {
+  for (const paused of [false, true]) {
+    const { store, schedules } = fakeStore();
+    const { service, started } = scheduleService(store);
+    await service.createSchedule({ namespace: 'default', scheduleId: 'overdue', schedule: {
+      ...structuredClone(hourly), state: { paused },
+    } });
+    const overdue = schedules.get('overdue')!.nextScheduledTime! - 3_600_000;
+    schedules.set('overdue', {
+      ...schedules.get('overdue')!, nextScheduledTime: overdue, nextScheduledActionTime: overdue, nextActionTime: paused ? null : overdue,
+    });
+    await service.patchSchedule({ namespace: 'default', scheduleId: 'overdue', requestId: 'unpause', patch: { unpause: 'go on' } });
+    const record = schedules.get('overdue')!;
+    assert.equal(record.nextScheduledTime, paused ? overdue + 3_600_000 : overdue);
+    await service.processDueScheduleFromChasm(record, Date.now());
+    assert.equal(started.length, paused ? 0 : 1);
+  }
 });

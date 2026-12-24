@@ -50,6 +50,8 @@ import {
 } from './postgres-history-rows.js';
 import type { PostgresHistoryStoreHost } from './postgres-history-store-host.js';
 
+const taskQueueMetricCleanupBatchSize = 1_000;
+
 export interface MatchingTaskOutboxRow {
   task_id: string;
   revision: string | number;
@@ -102,6 +104,8 @@ export type PostgresTaskQueueStoreHost = Pick<PostgresHistoryStoreHost,
 >;
 
 export class PostgresTaskQueueStore {
+  private lastTaskQueueMetricCleanupAt = 0;
+
   constructor(private readonly host: PostgresTaskQueueStoreHost) {}
 
   async getTaskQueueStats(
@@ -762,6 +766,19 @@ export class PostgresTaskQueueStore {
         namespace_id, task_queue, task_queue_type, priority_key, event_type, event_time, task_id
       ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     [namespaceId, taskQueue, queueType, priorityKey, eventType, eventTime, taskId ?? null]);
+    await this.cleanupTaskQueueMetricEvents(client, Date.now());
+  }
+
+  /** Prunes old metric events at most once a minute, in batches so that no task write waits for a long delete. */
+  private async cleanupTaskQueueMetricEvents(client: PoolClient, now: number): Promise<void> {
+    if (now - this.lastTaskQueueMetricCleanupAt < 60_000) return;
+    this.lastTaskQueueMetricCleanupAt = now;
+    const expired = await client.query<{ id: string | number }>(`SELECT id FROM task_queue_metric_events
+      WHERE event_time < $1 ORDER BY event_time LIMIT ${taskQueueMetricCleanupBatchSize} FOR UPDATE SKIP LOCKED`,
+    [now - 5 * 60_000]);
+    if (expired.rows.length === 0) return;
+    await client.query('DELETE FROM task_queue_metric_events WHERE id = ANY($1::bigint[])', [expired.rows.map(row => row.id)]);
+    if (expired.rows.length === taskQueueMetricCleanupBatchSize) this.lastTaskQueueMetricCleanupAt = 0;
   }
 
   async writeMatchingTaskSnapshot(client: PoolClient, row: TaskRow, state = row.state): Promise<void> {

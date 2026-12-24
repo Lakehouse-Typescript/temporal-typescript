@@ -27,7 +27,10 @@ import {
 } from '../workflow-task-completion-pagination.js';
 import type { NexusDestinationCircuitBreaker } from '../nexus-circuit-breaker.js';
 import { nexusOperationStarted } from '../nexus/nexus-history.js';
-import { nexusTemporalFailureToJson } from '../nexus/nexus-http.js';
+import {
+  isNexusHttpHeaderValue, nexusHttpLinkHeader, nexusPayloadHttpContent, nexusTemporalFailureToJson,
+} from '../nexus/nexus-http.js';
+import { nexusLinksFromLinks } from '../nexus/nexus-links.js';
 
 /** The History-store operations the completion-callback subsystem uses. */
 export type CallbackStore = Pick<NativeAsyncEventStore,
@@ -76,9 +79,6 @@ export interface CallbackServiceDependencies {
 type Callback = Temporal.api.common.v1.ICallback;
 type Failure = Temporal.api.failure.v1.IFailure;
 type Payload = Temporal.api.common.v1.IPayload;
-
-/** A Payload whose metadata values may also be strings, as a Payload built from JSON can carry them. */
-type CallbackPayload = Omit<Payload, 'metadata'> & { metadata?: Record<string, Uint8Array | string> | null };
 
 /** The NexusHandler StartOperation request a completion-callback delivery is handed to a worker as. */
 export interface NexusHandlerCallbackRequest {
@@ -171,27 +171,6 @@ function nexusCallbackFailure(failure: Failure | null | undefined, state: 'faile
   };
   if (failure) root.cause = nexusTemporalFailureToJson(failure);
   return root;
-}
-
-function callbackPayloadData(payload: CallbackPayload | null | undefined): Buffer {
-  return payload?.data instanceof Uint8Array ? Buffer.from(payload.data) : Buffer.alloc(0);
-}
-
-export function callbackPayloadContentType(payload: CallbackPayload | null | undefined): string | undefined {
-  const metadata = payload?.metadata;
-  if (!metadata) return undefined;
-  const value = (name: string): string | undefined => {
-    const entry = metadata[name];
-    if (entry instanceof Uint8Array) return Buffer.from(entry).toString('utf8');
-    return typeof entry === 'string' ? entry : undefined;
-  };
-  const explicit = value('content-type');
-  if (explicit) return explicit;
-  const encoding = value('encoding');
-  if (encoding === 'json/plain' || encoding === 'json/protobuf') return 'application/json';
-  if (encoding === 'binary/plain') return 'application/octet-stream';
-  if (encoding === 'binary/protobuf') return 'application/x-protobuf';
-  return undefined;
 }
 
 export function callbackCircuitDestination(callbackUrl: string): string {
@@ -402,6 +381,7 @@ export class CallbackService {
           if (typeof headerValue !== 'string') throw new Error('header values must be strings');
           headerSize += Buffer.byteLength(name, 'utf8') + Buffer.byteLength(headerValue, 'utf8');
           new Headers([[name, headerValue]]);
+          if (!isNexusHttpHeaderValue(headerValue)) throw new Error('header values must not contain control characters');
         }
       } catch {
         throw new RpcError(status.INVALID_ARGUMENT, `completionCallbacks[${index}].nexus.header contains an invalid header`);
@@ -826,7 +806,9 @@ export class CallbackService {
     const headers = new Headers();
     try {
       for (const [name, value] of Object.entries(nexus.header ?? {})) {
-        headers.set(name, value);
+        if (!isNexusHttpHeaderValue(value)) throw new Error('header values must not contain control characters');
+        // Content headers describe the body built below, never the registered callback.
+        if (!name.toLowerCase().startsWith('content-')) headers.set(name, value);
       }
     } catch {
       await fail('Callback contains an invalid HTTP header', true);
@@ -855,24 +837,42 @@ export class CallbackService {
       const startEvent = acceptedEvent ?? admittedEvent;
       startTime = startEvent ? timestampMilliseconds(decodeHistoryEvent(startEvent).eventTime) : undefined;
     }
-    if (operationToken) headers.set('Nexus-Operation-Token', operationToken);
+    if (operationToken) {
+      if (!isNexusHttpHeaderValue(operationToken)) {
+        await fail('Nexus operation token cannot be sent in an HTTP header', true);
+        return;
+      }
+      headers.set('Nexus-Operation-Token', operationToken);
+    }
     headers.set('Nexus-Operation-State', operationState);
     if (startTime !== undefined) headers.set('Nexus-Operation-Start-Time', new Date(startTime).toUTCString());
     headers.set('Nexus-Operation-Close-Time', new Date(timestampMilliseconds(closeTime)).toISOString());
-    let body = callbackPayloadData(payload);
-    const contentType = callbackPayloadContentType(payload);
-    if (operationState === 'succeeded') {
-      if (contentType) headers.set('content-type', contentType);
-    } else {
-      body = Buffer.from(JSON.stringify(nexusCallbackFailure(failure, operationState)));
-      headers.set('content-type', 'application/json');
+    if (delivery.trigger === 'workflow-closed') {
+      // A caller that has not yet recorded the operation's start records this link to the run with it.
+      const registration = history.find(event => historyEventId(event) === delivery.registrationEventId);
+      const attachedRequestId = registration &&
+        eventAttributes(registration, 'workflowExecutionOptionsUpdatedEventAttributes')?.attachedRequestId;
+      const linkHeader = nexusHttpLinkHeader(nexusLinksFromLinks([{ workflowEvent: {
+        namespace: namespaceName, workflowId: delivery.workflowId, runId: delivery.runId,
+        ...(attachedRequestId ? {
+          requestIdRef: {
+            requestId: attachedRequestId, eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+          },
+        } : { eventRef: { eventId: 1, eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED } }),
+      } }]));
+      if (linkHeader) headers.set('Nexus-Link', linkHeader);
     }
+    const { body, contentType, headers: contentHeaders } = operationState === 'succeeded' ? nexusPayloadHttpContent(payload) : {
+      body: Buffer.from(JSON.stringify(nexusCallbackFailure(failure, operationState))), contentType: 'application/json', headers: {},
+    };
+    if (contentType) headers.set('content-type', contentType);
+    for (const [name, value] of Object.entries(contentHeaders ?? {})) headers.set(name, value);
 
     if (isTemporalInternalCallbackUrl(callbackUrl)) {
       const callbackToken = headers.get('Nexus-Callback-Token') ?? headers.get('Temporal-Callback-Token') ?? '';
       try {
         await this.deps.completeNexusOperationFromCallback(
-          namespaceName, callbackToken, operationState, body, contentType ?? '', Object.fromEntries(headers.entries()),
+          namespaceName, callbackToken, operationState, body, contentType, Object.fromEntries(headers.entries()),
         );
         await this.deps.store.finishCallbackDelivery(delivery.id, leaseOwner, Date.now(), { success: true });
       } catch (error) {

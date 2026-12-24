@@ -37,6 +37,21 @@ test('translatePostgresQuery maps PostgreSQL C collations, including MySQL-quote
     `SELECT 'COLLATE "C"' AS value`);
 });
 
+test('translatePostgresQuery maps double precision casts', () => {
+  assert.deepEqual(
+    translatePostgresQuery('SELECT id FROM t WHERE start_time BETWEEN $1::double precision AND $2', [1.5, 2]),
+    { sql: 'SELECT id FROM t WHERE start_time BETWEEN CAST(? AS DOUBLE) AND ?', values: [1.5, 2] },
+  );
+});
+
+test('translatePostgresQuery maps regular expression matches outside literals', () => {
+  assert.deepEqual(
+    translatePostgresQuery(`SELECT 'a ~ b' AS text FROM t WHERE (state ->> 'attempt') ~ '^[0-9]+$' AND name ~ $1`, ['x']),
+    { sql: `SELECT 'a ~ b' AS text FROM t WHERE (JSON_UNQUOTE(JSON_EXTRACT(state, '$.attempt'))) REGEXP '^[0-9]+$' AND name REGEXP ?`,
+      values: ['x'] },
+  );
+});
+
 test('fairMySqlPrefixLengths shares the InnoDB key budget without starving any key part', () => {
   const text = (maxChars: number) => ({ maxChars, bytesPerChar: 4, fixedBytes: 2 });
   // The narrow part keeps its full width; the wide part gets the rest.

@@ -14,7 +14,7 @@ import { PostgresHistoryExecutionStore } from '../persistence/postgres-history-e
 import { connectMySqlHistoryExecutionStore } from '../persistence/mysql-history-execution-store.js';
 import { ElasticsearchVisibilityStore } from '../persistence/elasticsearch-visibility-store.js';
 import type { NativeAsyncEventStore } from '../persistence/store.js';
-import type { CassandraConnection } from '../persistence/cassandra.js';
+import type { CassandraConnection, CassandraConnectionConfig } from '../persistence/cassandra.js';
 import type { CassandraHistoryStore } from '../persistence/cassandra-history.js';
 import type { CassandraPrimaryHistoryRuntime } from '../persistence/cassandra-primary-history-runtime.js';
 import { importOptionalPackage } from '../optional-package.js';
@@ -49,6 +49,68 @@ export async function loadCassandraPersistence() {
   }, 'cassandra-driver', 'Cassandra persistence');
 }
 
+const databaseNames = { sqlite: 'SQLite', postgres: 'PostgreSQL', mysql: 'MySQL', cassandra: 'Cassandra' } as const;
+
+/**
+ * Driver error codes for a database that cannot be reached or opened, or that refuses the login: system errors, TLS
+ * certificate errors, PostgreSQL SQLSTATEs, MySQL and SQLite codes.
+ */
+const unavailableDatabaseCode = new RegExp('^(?:E(?!R)[A-Z_]+|.*CERT.*|UNABLE_TO_VERIFY_LEAF_SIGNATURE|' +
+  '08...|28...|3D000|53300|57P03|ER_(?:ACCESS_DENIED|DBACCESS_DENIED|BAD_DB|CON_COUNT)_ERROR|SQLITE_(?:CANTOPEN|NOTADB).*)$');
+const unavailableDatabaseMessage =
+  /^(?:timeout expired|Connection terminated.*|The server does not support SSL connections|Cannot open database because .*)$/;
+
+/** The failure for each address the driver tried, if the error is made up of those. */
+function addressFailures(error: Error): unknown[] {
+  if (error instanceof AggregateError) return error.errors;
+  // cassandra-driver's NoHostAvailableError.
+  return Object.values((error as { innerErrors?: Record<string, unknown> }).innerErrors ?? {});
+}
+
+/**
+ * Opens a store. When its database is unavailable, the error says which database that is and why, without the
+ * connection string, which may hold a password. Any other failure is left as it is.
+ */
+async function openDatabase<T>(
+  service: 'History' | 'Matching',
+  driver: keyof typeof databaseNames,
+  location: string,
+  open: () => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await open();
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    const code = String((error as { code?: unknown }).code);
+    if (!unavailableDatabaseCode.test(code) && !unavailableDatabaseMessage.test(error.message) &&
+      error.name !== 'NoHostAvailableError') throw error;
+    const reason = addressFailures(error).map(failure => failure instanceof Error ? failure.message : String(failure)).join('; ') ||
+      error.message;
+    const database = `the ${databaseNames[driver]} ${service} database`;
+    throw new Error(driver === 'sqlite'
+      ? `Temporal TypeScript could not open ${database} ${location}: ${reason}`
+      : `Temporal TypeScript could not connect to ${database}${databaseHost(location, driver)}: ${reason}`, { cause: error });
+  }
+}
+
+/** ` at host:port` for a connection string that names a host, or for Cassandra's contact points. */
+function databaseHost(connectionString: string, driver: 'postgres' | 'mysql' | 'cassandra'): string {
+  if (driver === 'cassandra') return ` at ${connectionString}`;
+  const url = URL.canParse(connectionString) ? new URL(connectionString) : undefined;
+  return url?.hostname ? ` at ${url.hostname}:${url.port || (driver === 'mysql' ? 3306 : 5432)}` : '';
+}
+
+/** Opens a store with the Cassandra settings of the environment; see `openDatabase`. */
+function openCassandra<T>(
+  cassandra: Awaited<ReturnType<typeof loadCassandraPersistence>>,
+  service: 'History' | 'Matching',
+  open: (config: CassandraConnectionConfig) => Promise<T>,
+): Promise<T> {
+  const config = cassandra.cassandraConnectionConfigFromEnvironment();
+  const location = config.contactPoints.map(point => /:\d+$/.test(point) ? point : `${point}:${config.port}`).join(', ');
+  return openDatabase(service, 'cassandra', location, () => open(config));
+}
+
 export interface HistoryPersistence {
   /** The History store every service uses, timed for temporal_persistence_latency_seconds; absent on API and Matching roles. */
   asyncStore: NativeAsyncEventStore | undefined;
@@ -77,32 +139,34 @@ export async function openHistoryPersistence(
   const workflowVisibilityOutboxMode: 'enabled' | 'disabled' = visibility.externalEnabled ? 'enabled' : 'disabled';
   const sqliteStore = serviceRole === 'api' || serviceRole === 'matching' || persistence.driver !== 'sqlite'
     ? undefined
-    : new SQLiteEventStore(persistence.databasePath, cluster.name, cluster.initialFailoverVersion,
+    : await openDatabase('History', 'sqlite', persistence.databasePath, () => new SQLiteEventStore(
+      persistence.databasePath, cluster.name, cluster.initialFailoverVersion,
       cluster.failoverVersionIncrement, matchingTaskOutboxMode, history.shardCount,
-      undefined, undefined, workflowVisibilityOutboxMode, visibility.projectionTarget);
+      undefined, undefined, workflowVisibilityOutboxMode, visibility.projectionTarget));
   if (sqliteStore) registerCleanup?.(() => sqliteStore.close());
   const usesCassandraPrimary = persistence.driver === 'cassandra' && serviceRole !== 'api' && serviceRole !== 'matching';
   const cassandra = persistence.cassandraHistoryShadowWriteEnabled || usesCassandraPrimary
     ? await loadCassandraPersistence()
     : undefined;
   const cassandraHistoryConnection = cassandra && persistence.cassandraHistoryShadowWriteEnabled
-    ? await cassandra.CassandraConnection.connect(cassandra.cassandraConnectionConfigFromEnvironment(),
-      { initializeHistorySchema: true })
+    ? await openCassandra(cassandra, 'History', connection =>
+      cassandra.CassandraConnection.connect(connection, { initializeHistorySchema: true }))
     : undefined;
   if (cassandraHistoryConnection) registerCleanup?.(() => cassandraHistoryConnection.close());
   const cassandraHistoryStore = cassandra && cassandraHistoryConnection
     ? new cassandra.CassandraHistoryStore(cassandraHistoryConnection)
     : undefined;
   const cassandraPrimaryStore = cassandra && usesCassandraPrimary
-    ? await cassandra.CassandraPrimaryHistoryRuntime.connect(cassandra.cassandraConnectionConfigFromEnvironment(), {
-      coordinator: {
-        historyShardCount: history.shardCount,
-        serviceAddress: history.serviceAdvertiseAddress,
-        backgroundProcessor: roles.runsBackgroundProcessors,
-      },
-      namespaces: { localClusterName: cluster.name, initialFailoverVersion: cluster.initialFailoverVersion },
-      failoverVersionIncrement: cluster.failoverVersionIncrement,
-    })
+    ? await openCassandra(cassandra, 'History', connection =>
+      cassandra.CassandraPrimaryHistoryRuntime.connect(connection, {
+        coordinator: {
+          historyShardCount: history.shardCount,
+          serviceAddress: history.serviceAdvertiseAddress,
+          backgroundProcessor: roles.runsBackgroundProcessors,
+        },
+        namespaces: { localClusterName: cluster.name, initialFailoverVersion: cluster.initialFailoverVersion },
+        failoverVersionIncrement: cluster.failoverVersionIncrement,
+      }))
     : undefined;
   if (cassandraPrimaryStore) registerCleanup?.(() => cassandraPrimaryStore.close());
   let sqlStore: PostgresHistoryExecutionStore | undefined;
@@ -120,10 +184,11 @@ export async function openHistoryPersistence(
       ...(roles.runsInternalHistoryApi ? { historyServiceAddress: history.serviceAdvertiseAddress } : {}),
       ...(cassandraHistoryStore ? { cassandraHistoryStore } : {}),
     };
+    const connectSqlStore = persistence.driver === 'postgres'
+      ? () => PostgresHistoryExecutionStore.connect(persistence.databaseUrl!, sqlStoreOptions)
+      : () => connectMySqlHistoryExecutionStore(persistence.databaseUrl!, sqlStoreOptions);
     try {
-      sqlStore = persistence.driver === 'postgres'
-        ? await PostgresHistoryExecutionStore.connect(persistence.databaseUrl!, sqlStoreOptions)
-        : await connectMySqlHistoryExecutionStore(persistence.databaseUrl!, sqlStoreOptions);
+      sqlStore = await openDatabase('History', persistence.driver, persistence.databaseUrl!, connectSqlStore);
       if (sqlStore) {
         const openedStore = sqlStore;
         registerCleanup?.(() => openedStore.close());
@@ -237,17 +302,19 @@ export async function openMatchingPersistence(
     : undefined;
   const matchingTaskQueueStore = runsMatching
     ? cassandra && persistence.matchingDriver === 'cassandra'
-      ? await cassandra.CassandraMatchingTaskStore.connect(
-        cassandra.cassandraConnectionConfigFromEnvironment(), historyShardCount, matchingHostOptions,
-      )
+      ? await openCassandra(cassandra, 'Matching', connection =>
+        cassandra.CassandraMatchingTaskStore.connect(connection, historyShardCount, matchingHostOptions))
       : persistence.matchingDriver === 'postgres'
-        ? await PostgresMatchingTaskStore.connect(persistence.matchingDatabaseUrl!, historyShardCount, matchingHostOptions)
+        ? await openDatabase('Matching', 'postgres', persistence.matchingDatabaseUrl!, () =>
+          PostgresMatchingTaskStore.connect(persistence.matchingDatabaseUrl!, historyShardCount, matchingHostOptions))
         : persistence.matchingDriver === 'mysql'
-          ? await connectMySqlMatchingTaskStore(persistence.matchingDatabaseUrl!, historyShardCount, matchingHostOptions)
-          : new SQLiteMatchingTaskStore(persistence.matchingDatabasePath, historyShardCount, {
-            hostName: matching.hostName,
-            address: matching.advertiseAddress,
-          })
+          ? await openDatabase('Matching', 'mysql', persistence.matchingDatabaseUrl!, () =>
+            connectMySqlMatchingTaskStore(persistence.matchingDatabaseUrl!, historyShardCount, matchingHostOptions))
+          : await openDatabase('Matching', 'sqlite', persistence.matchingDatabasePath, () =>
+            new SQLiteMatchingTaskStore(persistence.matchingDatabasePath, historyShardCount, {
+              hostName: matching.hostName,
+              address: matching.advertiseAddress,
+            }))
     : undefined;
   if (matchingTaskQueueStore) registerCleanup?.(() => matchingTaskQueueStore.close());
   const uninstrumentedCassandraMatchingTaskReader = cassandra && cassandraPrimaryStore &&

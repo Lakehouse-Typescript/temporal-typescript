@@ -5,7 +5,7 @@ A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator AP
 [Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
 
-> **v0.2.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
+> **v0.3.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
@@ -24,11 +24,12 @@ For Node.js tests and applications, the [programmatic API](docs/embedding.md) st
 
 To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
 
-SQL Visibility applies complement semantics to negated custom Search Attribute comparisons (`!=`, `NOT IN`, `NOT STARTS_WITH`), including executions where the attribute is absent.
+Negated Visibility filters (`!=`, `NOT IN`, `NOT STARTS_WITH`, `NOT (...)`) treat executions without the attribute differently per backend:
 
-Unary `NOT` complements a visibility expression across the SQL, Elasticsearch, and Cassandra backends. For example, `NOT (CloseTime > '2024-01-01T00:00:00Z')` includes open executions while CloseTime is pending.
+- SQL databases and Cassandra leave them out. For example, `NOT (CloseTime > '2024-01-01T00:00:00Z')` does not list open executions; add `OR CloseTime IS NULL` to include them. Negated comparisons of `KeywordList` and `Text` attributes do include them.
+- Elasticsearch and OpenSearch include them for custom Search Attributes and for `NOT (...)`.
 
-The AWS and Google Cloud SDKs and `cassandra-driver` are optional dependencies. The cloud SDKs support `s3://` and `gs://` archival and the `aws-lambda`, `aws-ecs`, `aws-agentcore`, and `gcp-cloud-run` worker compute providers. They load when one of those integrations is used; `cassandra-driver` loads when the configuration selects Cassandra. For a smaller installation, run `npm install --omit=optional` and add an optional package when enabling its integration.
+The AWS and Google Cloud SDKs and `cassandra-driver` are optional peer dependencies. Install the packages for your integrations alongside `temporal-typescript`, for example `npm install temporal-typescript cassandra-driver`. The cloud SDKs support `s3://` and `gs://` archival and the `aws-lambda`, `aws-ecs`, `aws-agentcore`, and `gcp-cloud-run` worker compute providers. They load when one of those integrations is used; `cassandra-driver` loads when the configuration selects Cassandra. SQLite, PostgreSQL and MySQL work with the default installation.
 
 To build and run the compiled server:
 

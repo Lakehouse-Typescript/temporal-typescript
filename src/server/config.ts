@@ -177,6 +177,14 @@ function moduleList(value: string | undefined): string[] {
   return (value ?? '').split(',').map(path => path.trim()).filter(Boolean);
 }
 
+/** Rejects the URL of an unsupported database, which would otherwise be used as a PostgreSQL connection string. */
+function requireSqlDatabaseUrl(setting: string, url: string | undefined): void {
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url ?? '')?.[1];
+  if (scheme && !/^(?:postgres|postgresql|socket|mysql2?)$/i.test(scheme)) {
+    throw new Error(`${setting} must be a PostgreSQL or MySQL connection string, not ${scheme}://`);
+  }
+}
+
 /** Reads and validates the server settings; throws on the first invalid value. */
 export function parseServerConfig(env: Environment, host: HostIdentity = processHostIdentity()): ServerConfig {
   const parseBooleanSetting = (setting: string, fallback: boolean): boolean => envBoolean(setting, fallback, env);
@@ -271,6 +279,8 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
   if (databaseUrl && persistenceDriver === 'postgres' && /^mysql2?:\/\//i.test(databaseUrl)) {
     throw new Error('TEMPORAL_DATABASE_URL must use a PostgreSQL connection string when TEMPORAL_PERSISTENCE_DRIVER=postgres');
   }
+  requireSqlDatabaseUrl('TEMPORAL_DATABASE_URL', databaseUrl);
+  requireSqlDatabaseUrl('TEMPORAL_MATCHING_DATABASE_URL', matchingDatabaseUrl);
   if (matchingPersistenceDriver === 'sqlite' && (serviceRole === 'matching' || serviceRole === 'all') && !matchingDatabaseUrl &&
     resolve(databasePath) === resolve(matchingDatabasePath)) {
     throw new Error('TEMPORAL_MATCHING_DATABASE must be a separate SQLite file from TEMPORAL_DATABASE');

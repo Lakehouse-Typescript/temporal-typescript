@@ -6,7 +6,7 @@
  * PostgreSQL and MySQL.
  */
 import assert from 'node:assert/strict';
-import type { NewTask, WorkflowKey } from '../src/domain.js';
+import type { MatchingTaskSnapshot, NewTask, WorkflowKey } from '../src/domain.js';
 import { EventType, historyEvent } from '../src/history/events.js';
 import { workflowHistoryShardId } from '../src/history/history-shards.js';
 import type { HistoryTaskRecord, NativeAsyncEventStore } from '../src/persistence/store.js';
@@ -17,6 +17,7 @@ import {
   markerEvent,
   workflowKey,
   workflowStart,
+  workflowTaskStartedEvent,
 } from './support/history-contract-fixtures.js';
 import { HISTORY_STORE_TEST_SHARD_COUNT } from './support/history-store-backends.js';
 
@@ -180,6 +181,96 @@ historyContract('task queue stats report the queued backlog and task queue confi
   await store.setTaskQueueConfig(replaced);
   assert.deepEqual(await store.getTaskQueueConfig(namespace.id, 'activity-queue', 2), replaced);
   assert.equal(await store.getTaskQueueConfig(namespace.id, 'activity-queue', 1), undefined, 'configs are per queue type');
+});
+
+historyContract('a fairness key that returns after others were served gets its share, not a catch-up burst', async ({ store, namespace }) => {
+  let started = 0;
+  const add = async (fairnessKey: string, count: number) => {
+    for (let index = 0; index < count; index += 1) {
+      await store.startWorkflow(workflowStart(workflowKey(namespace.id, `${fairnessKey}-${started += 1}`),
+        { startedAt: BASE + started, scheduleWorkflowTask: true, startAttributes: { priority: { fairnessKey } } }));
+    }
+  };
+  const serve = async (count: number) => {
+    const served: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const leased = await store.leaseTaskAndAppendHistory(namespace.id, 'contract-queue', 'workflow', 'worker', 600_000,
+        (_task, _workflow, eventId) => workflowTaskStartedEvent(eventId, 2), undefined, undefined, { fairnessEnabled: true });
+      served.push(leased!.task.workflowId.split('-')[0]!);
+    }
+    return served;
+  };
+  await add('busy', 1);
+  await add('idle', 1);
+  assert.deepEqual(await serve(2), ['busy', 'idle']);
+  await add('busy', 16);
+  await serve(10);
+  await add('idle', 8);
+  const served = await serve(8);
+  const share = served.filter(key => key === 'idle').length;
+  assert.ok(share >= 4 && share <= 5, `the returning key took ${share} of 8 turns: ${served.join(' ')}`);
+});
+
+/** Takes the task snapshots waiting for Matching off the outbox. */
+async function drainMatchingOutbox(store: NativeAsyncEventStore): Promise<MatchingTaskSnapshot[]> {
+  const records = await store.claimMatchingTaskOutbox!(Date.now() + 1_000, 10_000, 50);
+  for (const { snapshot, leaseUntil } of records) {
+    assert.equal(await store.completeMatchingTaskOutbox!(snapshot.id, snapshot.revision, leaseUntil), true);
+  }
+  return records.map(record => record.snapshot);
+}
+
+historyContract('skipping time makes delayed tasks due and tells Matching', async ({ store, namespace }) => {
+  const now = Date.now();
+  const due = now + 3_600_000;
+  const delayed = workflowKey(namespace.id, 'delayed-start');
+  await store.startWorkflow(workflowStart(delayed, { startedAt: now,
+    additionalTasks: [{ ...delayed, kind: 'workflow', taskQueue: 'contract-queue', scheduledEventId: 2, availableAt: due }] }));
+  const retrying = workflowKey(namespace.id, 'activity-retry');
+  await store.startWorkflow(workflowStart(retrying, { startedAt: now }));
+  await store.appendHistory(retrying, [markerEvent(2)], [activity(retrying, 2, { availableAt: due, attempt: 1 })]);
+  const retryState = { ...retrying, scheduledEventId: 2, state: 'scheduled' as const, currentAttemptScheduledTime: due };
+  await store.setActivityExecutionState({ ...retryState, attempt: 1 });
+  assert.deepEqual((await drainMatchingOutbox(store)).map(task => task.availableAt), [due, due]);
+
+  assert.equal(await store.hasWorkflowInFlightTasks(delayed, now, true), false);
+  assert.equal(await store.hasWorkflowInFlightTasks(retrying, now), true, 'a first attempt is in flight');
+  assert.deepEqual(await store.advanceWorkflowTimeSkippingTasks(retrying, due, now), { taskCount: 0 });
+  await store.setActivityExecutionState({ ...retryState, attempt: 2 });
+  assert.equal(await store.hasWorkflowInFlightTasks(retrying, now), false, 'a retry backoff is not');
+
+  assert.deepEqual(await store.advanceWorkflowTimeSkippingTasks(delayed, due, now, false, true), { taskCount: 1, targetTime: due });
+  assert.equal((await store.getTaskState(delayed, 2, 'workflow'))?.availableAt, now);
+  assert.deepEqual((await drainMatchingOutbox(store)).map(task => [task.workflowId, task.availableAt]), [['delayed-start', now]]);
+  assert.deepEqual(await store.advanceWorkflowTimeSkippingTasks(retrying, due, now), { taskCount: 1, targetTime: due });
+  assert.deepEqual((await drainMatchingOutbox(store)).map(task => [task.workflowId, task.availableAt]), [['activity-retry', now]]);
+});
+
+historyContract('removing a History task removes it from Matching', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'removed-task');
+  await store.startWorkflow(workflowStart(key, { startedAt: Date.now(), scheduleWorkflowTask: true }));
+  const [queued] = await drainMatchingOutbox(store);
+  const query = { shardId: shardOf(key), taskKinds: ['workflow' as const], taskId: queued!.temporalTaskId! };
+  assert.equal(await store.removeHistoryTask(query), true);
+  assert.deepEqual((await drainMatchingOutbox(store)).map(task => [task.id, task.state]), [[queued!.id, 'completed']]);
+  assert.equal(await store.removeHistoryTask(query), false, 'already removed');
+  assert.deepEqual(await drainMatchingOutbox(store), []);
+});
+
+historyContract('an expired query of one run does not keep the next workflow task from being leased', async ({ store, namespace }) => {
+  const queried = workflowKey(namespace.id, 'queried');
+  await store.startWorkflow(workflowStart(queried));
+  await store.enqueueWorkflowQuery(queried, 'query-queue', 'expired-query', new Uint8Array([1]), Date.now() + 100, true);
+  assert.equal((await drainMatchingOutbox(store)).length, 1);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await store.startWorkflow(workflowStart(workflowKey(namespace.id, 'next'), { startedAt: Date.now(), scheduleWorkflowTask: true }));
+  await drainMatchingOutbox(store);
+  const leased = await store.leaseTaskAndAppendHistory(namespace.id, 'contract-queue', 'workflow', 'worker', 60_000,
+    (_task, _workflow, eventId) => workflowTaskStartedEvent(eventId, 2));
+  assert.equal(leased?.task.workflowId, 'next');
+  assert.equal(await store.countQueuedTasks(namespace.id, 'query-queue', 'workflow-query'), 0);
+  assert.ok((await drainMatchingOutbox(store)).some(task => task.kind === 'workflow-query' && task.state === 'completed'),
+    'Matching drops the expired query');
 });
 
 historyContract('startWorkflow stores the sticky task queue of the start request', async ({ store, namespace }) => {

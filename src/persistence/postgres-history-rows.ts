@@ -173,6 +173,14 @@ export const matchingKinds = new Set<MatchingTaskKind>([
   'workflow', 'workflow-query', 'activity', 'nexus', 'nexus-cancel', 'nexus-handler-callback',
 ]);
 
+/**
+ * SQL for a parameter compared with an integer column. PostgreSQL rejects a fraction or an out-of-range number as
+ * integer input, so those are compared as double precision; integers keep the column's type and its indexes.
+ */
+export function integerColumnParameter(placeholder: string, value: unknown): string {
+  return typeof value === 'number' && !Number.isSafeInteger(value) ? `${placeholder}::double precision` : placeholder;
+}
+
 export const numberValue = (value: string | number | null | undefined): number | null =>
   value === null || value === undefined ? null : Number(value);
 

@@ -76,6 +76,15 @@ test('an empty cron timezone directive leaves the schedule timezone unchanged', 
   assert.equal(spec.structuredCalendar.length, 2);
 });
 
+test('an unset schedule timezone stays unset, so a described spec accepts a cron timezone directive', () => {
+  const described = normalizeScheduleSpec({ cronString: ['0 12 * * *'] });
+  assert.equal(described.timezoneName, '');
+  assert.equal(nextScheduleTime(described, instant('2026-07-01T00:00:00Z')), instant('2026-07-01T12:00:00Z'));
+  const updated = normalizeScheduleSpec({ timezoneName: described.timezoneName, cronString: ['CRON_TZ=Europe/Berlin 0 12 * * *'] });
+  assert.equal(updated.timezoneName, 'Europe/Berlin');
+  assert.equal(nextScheduleTime(updated, instant('2026-07-01T00:00:00Z')), instant('2026-07-01T10:00:00Z'));
+});
+
 test('cron shorthands use the documented spelling', () => {
   assert.doesNotThrow(() => normalizeScheduleSpec({ cronString: ['@daily'] }));
   assert.throws(() => normalizeScheduleSpec({ cronString: ['@DAILY'] }));

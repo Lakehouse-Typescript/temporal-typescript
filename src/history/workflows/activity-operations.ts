@@ -52,6 +52,7 @@ import {
   validateTaskPriority,
   WorkflowActivityHistoryIndex,
   workflowPriorityFromHistory,
+  activityScheduledAt,
 } from './workflow-service-support.js';
 import type { EffectiveActivityOptions } from './activity-state.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
@@ -76,6 +77,36 @@ function activityJitterMilliseconds(value: { seconds?: unknown; nanos?: number |
     throw new RpcError(status.INVALID_ARGUMENT, 'jitter must be a valid non-negative duration');
   }
   return milliseconds;
+}
+
+/** The ActivityOptions fields an update may change. */
+const activityOptionFields = [
+  'taskQueue', 'scheduleToCloseTimeout', 'scheduleToStartTimeout', 'startToCloseTimeout',
+  'heartbeatTimeout', 'retryPolicy', 'priority', 'startDelay',
+] as const;
+
+/** Every update mask path into those fields. */
+const activityOptionPaths: ReadonlySet<string> = new Set([
+  ...activityOptionFields,
+  ...['name', 'kind', 'normalName'].map(field => `taskQueue.${field}`),
+  ...['initialInterval', 'backoffCoefficient', 'maximumInterval', 'maximumAttempts', 'nonRetryableErrorTypes']
+    .map(field => `retryPolicy.${field}`),
+  ...['priorityKey', 'fairnessKey', 'fairnessWeight'].map(field => `priority.${field}`),
+  ...[...activityOptionDurationFields, 'retryPolicy.initialInterval', 'retryPolicy.maximumInterval']
+    .flatMap(field => [`${field}.seconds`, `${field}.nanos`]),
+]);
+
+/**
+ * The field names an update mask path walks, as the decoded message spells them. The whole path is checked, not only
+ * its first field: the callers assign and delete through it, and a name such as `constructor` would lead out of the
+ * options into JavaScript's shared built-in objects.
+ */
+function activityOptionPathSegments(rawPath: unknown): string[] {
+  const path = String(rawPath).replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+  if (!activityOptionPaths.has(path)) {
+    throw new RpcError(status.INVALID_ARGUMENT, `Unsupported activity option field ${String(rawPath)}`);
+  }
+  return path.split('.');
 }
 
 function normalizeActivityOptionDurations(options: Record<string, unknown>): void {
@@ -830,7 +861,6 @@ export class ActivityOperations {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
     const supplied = request.activityOptions as Record<string, any> | undefined;
     const paths = (request.updateMask?.paths as string[] | undefined) ?? (supplied ? Object.keys(supplied) : []);
-    const allowed = new Set(['taskQueue', 'scheduleToCloseTimeout', 'scheduleToStartTimeout', 'startToCloseTimeout', 'heartbeatTimeout', 'retryPolicy', 'priority', 'startDelay']);
     const changedFields = new Set<string>();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
     let updatedOptions: Record<string, any> | undefined;
@@ -840,15 +870,14 @@ export class ActivityOperations {
       if (supplied && Object.keys(supplied).length || request.updateMask?.paths?.length) {
         throw new RpcError(status.INVALID_ARGUMENT, 'restoreOriginal cannot be combined with activityOptions or updateMask');
       }
-      for (const field of allowed) changedFields.add(field);
+      for (const field of activityOptionFields) changedFields.add(field);
     } else {
       if (!supplied || !paths.length) throw new RpcError(status.INVALID_ARGUMENT, 'activityOptions or updateMask.paths is required');
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
       const next = previousData ? decodeMessage<Record<string, any>>(temporal.api.activity.v1.ActivityOptions, previousData) : {};
       for (const rawPath of paths) {
-        const path = String(rawPath).replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        const segments = path.split('.');
-        if (!allowed.has(segments[0]!)) throw new RpcError(status.INVALID_ARGUMENT, `Unsupported activity option field ${rawPath}`);
+        const segments = activityOptionPathSegments(rawPath);
+        const path = segments.join('.');
         changedFields.add(segments[0]!);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
         let target: Record<string, any> = next;
@@ -1010,10 +1039,6 @@ export class ActivityOperations {
     const supplied = request.activityOptions as Record<string, any> | undefined;
     const paths = (request.updateMask?.paths as string[] | undefined) ?? (supplied ? Object.keys(supplied) : []);
     const restoreOriginal = Boolean(request.restoreOriginal);
-    const allowed = new Set([
-      'taskQueue', 'scheduleToCloseTimeout', 'scheduleToStartTimeout', 'startToCloseTimeout',
-      'heartbeatTimeout', 'retryPolicy', 'priority', 'startDelay',
-    ]);
     if (restoreOriginal && (Object.keys(supplied ?? {}).length || request.updateMask?.paths?.length)) {
       throw new RpcError(status.INVALID_ARGUMENT, 'restoreOriginal cannot be combined with activityOptions or updateMask');
     }
@@ -1026,19 +1051,16 @@ export class ActivityOperations {
     const changedFields = new Set<string>();
     if (restoreOriginal) {
       const original = state.originalActivityOptions ?? state.request;
-      for (const field of allowed) {
+      for (const field of activityOptionFields) {
         if (Object.hasOwn(original, field)) nextRequest[field] = original[field];
         else delete nextRequest[field];
         changedFields.add(field);
       }
     } else {
       for (const rawPath of paths) {
-        const path = String(rawPath).replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        const segments = path.split('.');
-        if (!segments[0] || !allowed.has(segments[0]) || segments.some(segment => !segment)) {
-          throw new RpcError(status.INVALID_ARGUMENT, `Unsupported activity option field ${rawPath}`);
-        }
-        changedFields.add(segments[0]);
+        const segments = activityOptionPathSegments(rawPath);
+        const path = segments.join('.');
+        changedFields.add(segments[0]!);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
         let target: Record<string, any> = nextRequest;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
@@ -1141,10 +1163,6 @@ export class ActivityOperations {
     const supplied = request.activityOptions as Record<string, any> | undefined;
     const paths = (request.updateMask?.paths as string[] | undefined) ?? (supplied ? Object.keys(supplied) : []);
     const restoreOriginal = Boolean(request.restoreOriginal);
-    const allowed = new Set([
-      'taskQueue', 'scheduleToCloseTimeout', 'scheduleToStartTimeout', 'startToCloseTimeout',
-      'heartbeatTimeout', 'retryPolicy', 'priority', 'startDelay',
-    ]);
     if (restoreOriginal && (Object.keys(supplied ?? {}).length || request.updateMask?.paths?.length)) {
       throw new RpcError(status.INVALID_ARGUMENT, 'restoreOriginal cannot be combined with activityOptions or updateMask');
     }
@@ -1179,12 +1197,10 @@ export class ActivityOperations {
       const previousStartDelay = next.startDelay;
       const changedFields = new Set<string>();
       if (restoreOriginal) {
-        for (const field of allowed) changedFields.add(field);
+        for (const field of activityOptionFields) changedFields.add(field);
       } else {
         for (const rawPath of paths) {
-          const path = String(rawPath).replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-          const segments = path.split('.');
-          if (!allowed.has(segments[0]!)) throw new RpcError(status.INVALID_ARGUMENT, `Unsupported activity option field ${rawPath}`);
+          const segments = activityOptionPathSegments(rawPath);
           changedFields.add(segments[0]!);
           // eslint-disable-next-line @typescript-eslint/no-explicit-any -- moved unchanged
           let targetValue: Record<string, any> = next;
@@ -1546,14 +1562,13 @@ export class ActivityOperations {
     });
     const scheduleToCloseMs = durationMilliseconds(options.scheduleToCloseTimeout);
     if (scheduleToCloseMs > 0) {
-      const scheduledAt = timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime);
       tasks.push({
         ...key,
         kind: 'timeout',
         taskQueue: '',
         scheduledEventId,
         timeoutType: 'activity-schedule-to-close',
-        availableAt: scheduledAt + scheduleToCloseMs,
+        availableAt: activityScheduledAt(history, scheduledEvent) + scheduleToCloseMs,
       });
     }
     return {

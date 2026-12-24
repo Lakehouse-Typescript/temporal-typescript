@@ -154,6 +154,106 @@ test('a target that hits an ownership change is retried with the same request ID
   assert.equal(jobs.get('job-1')!.state, BatchOperationState.BATCH_OPERATION_STATE_COMPLETED);
 });
 
+test('an execution without a run ID targets the current run, also when the run ID is the empty protobuf default', async () => {
+  const { store } = fakeStore();
+  const targets: unknown[] = [];
+  const service = batchService(store, async (_operation, request: RpcRequest) => {
+    targets.push(request.workflowExecution);
+    return {};
+  });
+  const { executions: _executions, ...batch } = signalBatch;
+  await service.startBatchOperation({ ...structuredClone(batch), jobId: 'legacy', executions: [{ workflowId: 'a', runId: '' }] });
+  await service.startBatchOperation({
+    ...structuredClone(batch), jobId: 'targets', targetExecutions: [{ businessId: 'b', runId: '' }],
+  });
+  await service.processDueBatchOperations();
+  assert.deepEqual(targets, [
+    { workflowId: 'a', runId: 'current-run-of-a' }, { workflowId: 'b', runId: 'current-run-of-b' },
+  ]);
+});
+
+test('a store error leaves a batch job running, and no target is lost, repeated or counted twice', async () => {
+  const executions = Array.from({ length: 6 }, (_, index) => ({ workflowId: `workflow-${index}` }));
+  const run = async (failedWrite: number) => {
+    const { store, jobs } = fakeStore();
+    const update = store.updateBatchOperation.bind(store);
+    const applied: string[] = [];
+    let writes = 0;
+    const service = batchService({ ...store, async updateBatchOperation(record, expectedState) {
+      if (++writes === failedWrite) throw new Error('connection reset');
+      return update(record, expectedState);
+    } }, async (_operation, request) => {
+      applied.push(String(request.requestId));
+      return {};
+    });
+    await service.startBatchOperation({ ...structuredClone(signalBatch), executions });
+    for (let pass = 0; pass < 10; pass++) {
+      const job = jobs.get('job-1')!;
+      if (job.state !== BatchOperationState.BATCH_OPERATION_STATE_RUNNING) break;
+      // The claim of a pass that failed has expired.
+      jobs.set('job-1', { ...job, nextActionTime: 0 });
+      await service.processDueBatchOperations();
+    }
+    const job = jobs.get('job-1')!;
+    const label = `write ${failedWrite} failed`;
+    assert.equal(job.state, BatchOperationState.BATCH_OPERATION_STATE_COMPLETED, `${label}: ${job.reason}`);
+    assert.equal(job.reason, 'nudge', label);
+    const progress = JSON.parse(Buffer.from(job.progressData).toString());
+    assert.deepEqual([progress.completeCount, progress.failureCount], [executions.length, 0], label);
+    assert.deepEqual(applied.sort(), executions.map((_, index) => `job-1/${index}`), label);
+    return writes;
+  };
+  const total = await run(0);
+  for (let failedWrite = 1; failedWrite <= total; failedWrite++) await run(failedWrite);
+});
+
+test('a pass whose claim expired does not overwrite the progress of the pass that took over', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, jobs } = fakeStore();
+  let takenOver: BatchOperationRecord | undefined;
+  const service = batchService(store, async () => {
+    if (!takenOver) {
+      t.mock.timers.setTime(Date.now() + 31_000);
+      takenOver = { ...jobs.get('job-1')!, nextActionTime: Date.now() + 30_000, progressData: Buffer.from('{"cursor":2}') };
+      jobs.set('job-1', takenOver);
+    }
+    return {};
+  });
+  await service.startBatchOperation(structuredClone(signalBatch));
+  await service.processDueBatchOperations();
+  assert.deepEqual(jobs.get('job-1'), takenOver);
+});
+
+test('a batch job whose stored data is invalid fails', async () => {
+  for (const invalid of [
+    { executionsData: Buffer.from('{') }, { progressData: Buffer.from('[]') }, { requestData: Buffer.from([0xff]) },
+  ]) {
+    const { store, jobs } = fakeStore();
+    const service = batchService(store, async () => assert.fail('an invalid job must not be applied'));
+    await service.startBatchOperation(structuredClone(signalBatch));
+    jobs.set('job-1', { ...jobs.get('job-1')!, ...invalid });
+    await service.processDueBatchOperations();
+    assert.equal(jobs.get('job-1')!.state, BatchOperationState.BATCH_OPERATION_STATE_FAILED, Object.keys(invalid).join());
+  }
+});
+
+test('a job stopped while it is processed starts no further targets and keeps its stop reason', async () => {
+  const { store, jobs } = fakeStore();
+  let applied = 0;
+  const service = batchService(store, async () => {
+    applied++;
+    await service.stopBatchOperation({ namespace: 'default', jobId: 'job-1', reason: 'changed my mind' });
+    return {};
+  });
+  await service.startBatchOperation({
+    ...structuredClone(signalBatch), executions: Array.from({ length: 6 }, (_, index) => ({ workflowId: `workflow-${index}` })),
+  });
+  await service.processDueBatchOperations();
+  assert.equal(jobs.get('job-1')!.state, BatchOperationState.BATCH_OPERATION_STATE_FAILED);
+  assert.equal(jobs.get('job-1')!.reason, 'changed my mind');
+  assert.ok(applied < 6, `${applied} targets were started`);
+});
+
 test('a stopped job is not picked up again and the concurrency limit is reported as RESOURCE_EXHAUSTED', async () => {
   const { store, jobs } = fakeStore();
   const service = batchService(store, async () => assert.fail('a stopped job must not be applied'));

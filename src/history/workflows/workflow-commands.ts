@@ -31,8 +31,10 @@ import {
   decodeMessage,
   historyEventType,
   required,
+  requiredWorkflowType,
   validateNonNegativeProtobufDuration,
 } from '../workflow-service-helpers.js';
+import { validateNexusOperationHeader } from '../nexus-http-headers.js';
 import { workflowTimeSkippingStartState } from '../time-skipping/time-skipping-service.js';
 import {
   nexusCancelRequested,
@@ -251,6 +253,7 @@ export class WorkflowCommands {
         const endpointName = required(attrs.endpoint, 'scheduleNexusOperationCommandAttributes.endpoint');
         const service = required(attrs.service, 'scheduleNexusOperationCommandAttributes.service');
         const operation = required(attrs.operation, 'scheduleNexusOperationCommandAttributes.operation');
+        validateNexusOperationHeader(attrs.nexusHeader, 'scheduleNexusOperationCommandAttributes.nexusHeader');
         const endpointRecord = await this.host.asyncStore.getNexusEndpointByName(endpointName);
         if (!endpointRecord) throw new RpcError(status.NOT_FOUND, `Nexus endpoint ${endpointName} was not found`);
         const endpoint = decodeMessage<Temporal.api.nexus.v1.IEndpoint>(temporal.api.nexus.v1.Endpoint, endpointRecord.endpointData);
@@ -431,7 +434,7 @@ export class WorkflowCommands {
       case CommandType.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION: {
         const attrs = command.startChildWorkflowExecutionCommandAttributes ?? {};
         const workflowId = required(attrs.workflowId, 'startChildWorkflowExecutionCommandAttributes.workflowId');
-        const workflowType = required(attrs.workflowType?.name, 'startChildWorkflowExecutionCommandAttributes.workflowType.name');
+        const workflowType = requiredWorkflowType(attrs.workflowType, 'startChildWorkflowExecutionCommandAttributes.workflowType');
         validateIdentifierLength(workflowId, 'WorkflowId', 'workflowId');
         validateIdentifierLength(workflowType, 'WorkflowType', 'workflowType');
         const retryPolicy = this.host.workflowRetryPolicyWithDefaults(attrs.retryPolicy);
@@ -606,17 +609,19 @@ export class WorkflowCommands {
           throw new RpcError(status.FAILED_PRECONDITION,
             `Activity scheduled event ${scheduledEventId} already has a cancel request`);
         }
+        const cancelRequestedEvent = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+          'activityTaskCancelRequestedEventAttributes', {
+            scheduledEventId,
+            workflowTaskCompletedEventId: completedEventId,
+          });
+        // As in Temporal, a request for an activity whose close the worker has not seen yet is recorded, and no more.
+        if (cancellationState?.closeBuffered) return { event: cancelRequestedEvent };
         const pending = cancellationState?.pending ?? (await this.host.pendingActivitiesAsync(
           protocolContext.history, this.host.key(record),
         )).some(activity => Number(activity.scheduledEventId) === scheduledEventId);
         if (!pending) {
           throw new RpcError(status.FAILED_PRECONDITION, `Activity scheduled event ${scheduledEventId} is not pending`);
         }
-        const cancelRequestedEvent = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
-          'activityTaskCancelRequestedEventAttributes', {
-            scheduledEventId,
-            workflowTaskCompletedEventId: completedEventId,
-          });
         const isRunning = cancellationState?.isRunning ?? await this.host.activityAttemptIsRunningAsync(
           protocolContext.history, this.host.key(record), scheduledEventId,
         );

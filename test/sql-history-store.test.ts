@@ -24,6 +24,8 @@ import {
   type FreshDatabase,
   type SqlBackend,
 } from './sql-test-databases.js';
+import { completedEvent, newNamespace, workflowKey, workflowStart } from './support/history-contract-fixtures.js';
+import { openHistoryStore } from './support/history-store-backends.js';
 
 const { IndexedValueType } = temporal.api.enums.v1;
 const SHARD_COUNT = 16;
@@ -352,4 +354,40 @@ for (const backend of ['postgres', 'mysql'] as const satisfies readonly SqlBacke
         await successor.close();
       }
     });
+
+  test(`${backend}: a delivered visibility projection is completed and not claimed again`, sqlTestOptions(backend), async t => {
+    const { store } = await openHistoryStore(t, backend, { workflowVisibilityOutboxMode: 'enabled' });
+    const sqlStore = store as PostgresHistoryExecutionStore;
+    const namespace = await store.ensureNamespace(newNamespace());
+    const workflow = workflowKey(namespace.id, 'projected');
+    await store.startWorkflow(workflowStart(workflow));
+    const [item, ...others] = await sqlStore.claimWorkflowVisibilityProjectionOutbox(Date.now() + 1_000, 1, 10);
+    assert.deepEqual([item?.workflowId, others.length], ['projected', 0]);
+    assert.equal(await sqlStore.completeWorkflowVisibilityProjectionOutbox(item!, item!.revision, item!.leaseUntil), true);
+    assert.deepEqual(await sqlStore.claimWorkflowVisibilityProjectionOutbox(Date.now() + 60_000, 1, 10), []);
+    await store.appendHistory(workflow, [completedEvent(2, Date.now())], [], 'completed');
+    assert.equal((await sqlStore.claimWorkflowVisibilityProjectionOutbox(Date.now() + 60_000, 1, 10)).length, 1,
+      'a later change is projected again');
+  });
+
+  test(`${backend}: writing tasks prunes expired task queue metric events`, sqlTestOptions(backend), async t => {
+    const { store, database } = await openHistoryStore(t, backend);
+    const namespace = await store.ensureNamespace(newNamespace());
+    const eventCounts = () => withRawConnection(database!, async query => {
+      const [row] = await query(`SELECT COUNT(*) AS total, COUNT(CASE WHEN event_time < 1000000 THEN 1 END) AS expired
+        FROM task_queue_metric_events`);
+      return [Number(row!.total), Number(row!.expired)];
+    });
+    await withRawConnection(database!, async query => {
+      const row = `('${namespace.id}', 'contract-queue', 1, 3, 'add', 1)`;
+      await query(`INSERT INTO task_queue_metric_events(namespace_id, task_queue, task_queue_type, priority_key, event_type, event_time)
+        VALUES ${Array<string>(1_500).fill(row).join(', ')}`);
+    });
+    const start = (workflowId: string) =>
+      store.startWorkflow(workflowStart(workflowKey(namespace.id, workflowId), { startedAt: Date.now(), scheduleWorkflowTask: true }));
+    await start('first');
+    assert.deepEqual(await eventCounts(), [501, 500], 'one task write prunes a bounded batch');
+    await start('second');
+    assert.deepEqual(await eventCounts(), [2, 0], 'the next one continues, and keeps current events');
+  });
 }

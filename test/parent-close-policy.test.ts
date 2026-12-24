@@ -69,6 +69,9 @@ test('parent close terminates a cross-namespace child and completes the parent t
     async listHistory() {
       return history;
     },
+    async listBufferedWorkflowEvents() {
+      return [];
+    },
     async appendSignalHistory(
       key: WorkflowKey,
       expectedNextEventId: number,
@@ -117,6 +120,9 @@ test('parent close cancellation retries after a concurrent child update', async 
     async listHistory() {
       return history;
     },
+    async listBufferedWorkflowEvents() {
+      return [];
+    },
     async appendSignalHistory(_key: WorkflowKey, _expectedNextEventId: number, events: Uint8Array[]) {
       appendedEvents.push(events);
       child.status = 'terminated';
@@ -144,6 +150,7 @@ for (const policy of [1, 3]) {
       async getWorkflow() { return child; },
       async getNamespaceById() { return { name: 'child-namespace' }; },
       async listHistory() { return [childStartEvent()]; },
+      async listBufferedWorkflowEvents() { return []; },
       async appendSignalHistory() { throw new HistoryShardOwnershipLostError(2); },
       async completeTask(token: string) { completed.push(token); },
     } as unknown as NativeAsyncEventStore;

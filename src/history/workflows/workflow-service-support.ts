@@ -34,8 +34,10 @@ import {
   eventAttributes,
   EventType,
   ExecutionStatus,
+  historyEvent,
   historyEventHeader,
   historyEventId,
+  historyEventsWithIds,
   isWorkflowTaskInputHistoryEvent,
   pendingFirstWorkflowTaskBackoff,
   timestamp,
@@ -54,6 +56,9 @@ import { syntheticWorkflowTypes } from '../../chasm/archetypes.js';
 import { isValidMatchingTaskFairnessWeight } from '../../matching/matching-task-store.js';
 import type { CancellableTimeout } from '../../timers.js';
 import type { WorkflowUpdateHistoryIndex } from '../workflow-update-protocol.js';
+import type { WorkerDeploymentTarget } from '../worker-deployment-target.js';
+
+export type { WorkerDeploymentTarget };
 
 export const adminWorkflowExecutionStates = (temporal as unknown as {
   lookupEnum(name: string): { values: Record<string, number> };
@@ -221,6 +226,8 @@ export interface WorkflowActivityCancellationState {
   cancelRequested: boolean;
   pending: boolean;
   isRunning: boolean;
+  /** The activity closed while the workflow task ran, and the event that says so is still buffered behind the task. */
+  closeBuffered?: boolean;
   executionState?: ActivityExecutionStateRecord | undefined;
 }
 
@@ -275,6 +282,12 @@ export class WorkflowActivityHistoryIndex {
   scheduledEvent(scheduledEventId: number): Uint8Array | undefined {
     this.processNewEvents();
     return this.scheduledEventsByScheduledEventId.get(scheduledEventId);
+  }
+
+  /** See activityScheduledAt. */
+  scheduledAt(scheduledEventId: number): number | undefined {
+    const scheduledEvent = this.scheduledEvent(scheduledEventId);
+    return scheduledEvent ? activityScheduledAt(this.history, scheduledEvent) : undefined;
   }
 
   scheduledAttributes(scheduledEventId: number): Temporal.api.history.v1.IActivityTaskScheduledEventAttributes | undefined {
@@ -498,6 +511,36 @@ export class WorkflowActivityHistoryIndex {
   }
 }
 
+/**
+ * When an activity's schedule-to-close time starts to count: when it was scheduled or, for an activity that a workflow
+ * reset carried into this run, when the reset created the run. As in Temporal (failInflightActivity), a reset long after
+ * the activity was scheduled does not time it out at once.
+ */
+export function activityScheduledAt(history: readonly Uint8Array[], scheduledEvent: Uint8Array): number {
+  const scheduledEventId = historyEventId(scheduledEvent);
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const data = history[index]!;
+    if (historyEventId(data) <= scheduledEventId) break;
+    if (historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED &&
+      eventAttributes(data, 'workflowTaskFailedEventAttributes')?.cause ===
+        WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW) {
+      return timestampMilliseconds(decodeHistoryEvent(data).eventTime);
+    }
+  }
+  return timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime);
+}
+
+/** The activities, by scheduled event ID, that `events` (those buffered behind a workflow task, say) close. */
+export function closedActivityScheduledEventIds(events: readonly Uint8Array[]): Set<number> {
+  const closed = new Set<number>();
+  for (const data of events) {
+    const attributes = activityOutcomeAttributes(data);
+    if (!attributes || Number(attributes.retryState ?? 0) === RetryState.RETRY_STATE_IN_PROGRESS) continue;
+    closed.add(Number(attributes.scheduledEventId ?? 0));
+  }
+  return closed;
+}
+
 export function pendingTimerStartedEventId(history: readonly Uint8Array[], timerId: string): number | undefined {
   return new PendingTimerStartedEventIndex(history).get(timerId);
 }
@@ -599,7 +642,6 @@ export function enumSymbolForValue(enumValues: Record<string, number>, value: un
   return Object.entries(enumValues).find(([, enumValue]) => enumValue === numericValue)?.[0] ?? String(value);
 }
 export const standaloneActivityWorkflowType = syntheticWorkflowTypes.standaloneActivity;
-export const standaloneNexusWorkflowPrefix = '__temporal_nexus_operation__/';
 export const standaloneNexusCancellationReasonRequestType = 'nexus-cancel-reason';
 
 export const activityExecutionQueryAttributes = new Set([
@@ -1018,6 +1060,32 @@ export function historyState(events: readonly Uint8Array[]): 'none' | 'scheduled
   return workflowTaskHistoryState(events);
 }
 
+/**
+ * The events that come before the closing event when a run is terminated from outside its workflow task. As in Temporal
+ * (workflow.TerminateWorkflow), a started workflow task is failed with FORCE_CLOSE_COMMAND, and the events buffered
+ * behind it are written rather than lost with the run.
+ */
+export function forceCloseEvents(
+  history: readonly Uint8Array[],
+  bufferedWorkflowEvents: readonly Uint8Array[],
+  nextEventId: number,
+): Uint8Array[] {
+  const events: Uint8Array[] = [];
+  const startedTaskEvent = historyState(history) === 'started'
+    ? history.filter(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED).at(-1)
+    : undefined;
+  if (startedTaskEvent) {
+    events.push(historyEvent(nextEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED, 'workflowTaskFailedEventAttributes', {
+      scheduledEventId: Number(eventAttributes(startedTaskEvent, 'workflowTaskStartedEventAttributes')?.scheduledEventId ?? 0),
+      startedEventId: historyEventId(startedTaskEvent),
+      cause: WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND,
+      identity: 'history-service',
+    }));
+  }
+  events.push(...historyEventsWithIds(bufferedWorkflowEvents, nextEventId + events.length));
+  return events;
+}
+
 /** The due time for a first Workflow Task whose start event carries a backoff, until it is scheduled. */
 export function workflowStartDelayDeadline(history: readonly Uint8Array[]): number | undefined {
   const pendingBackoff = pendingFirstWorkflowTaskBackoff(history);
@@ -1262,11 +1330,6 @@ export interface SpeculativeWorkflowTaskQueueItem {
   scheduleToStartTimer?: ReturnType<typeof setTimeout>;
   materializing?: boolean;
   materializationFailureLogged?: boolean;
-}
-
-export interface WorkerDeploymentTarget {
-  deploymentName: string;
-  buildId: string;
 }
 
 export interface WorkerDeploymentCurrentRoute {

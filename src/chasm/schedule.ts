@@ -86,7 +86,7 @@ function validateManualScheduleActions(record: ScheduleRecord): void {
       (!Array.isArray(state.completedRequestIds) || state.completedRequestIds.some(value => typeof value !== 'string'))) {
     invalidScheduleRecord(record, 'has malformed completed manual action IDs');
   }
-  for (const field of ['lastCompletionResult', 'continuedFailure'] as const) {
+  for (const field of ['createRequestId', 'lastCompletionResult', 'continuedFailure'] as const) {
     if (state[field] !== undefined && typeof state[field] !== 'string') {
       invalidScheduleRecord(record, `has malformed ${field}`);
     }

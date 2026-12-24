@@ -41,6 +41,7 @@ import {
   historyEventType,
   isOpenWorkflow,
   required,
+  requiredWorkflowType,
   timestampMilliseconds,
   validateTimestampMilliseconds,
   validatePolicyValue,
@@ -222,6 +223,8 @@ type ManualScheduleAction = ManualScheduleStart | ManualScheduleBackfill;
 type ManualScheduleActionState = {
   pending: ManualScheduleAction[];
   completedRequestIds: string[];
+  /** The CreateSchedule request ID, by which a retried create finds the schedule it already created. */
+  createRequestId?: string;
   lastCompletionResult?: string;
   continuedFailure?: string;
 };
@@ -239,6 +242,7 @@ function decodeManualScheduleActions(data: string): ManualScheduleActionState {
       completedRequestIds: Array.isArray(parsed.completedRequestIds)
         ? parsed.completedRequestIds.filter((value): value is string => typeof value === 'string').slice(-maxScheduleManualActions)
         : [],
+      ...(typeof parsed.createRequestId === 'string' ? { createRequestId: parsed.createRequestId } : {}),
       ...(typeof parsed.lastCompletionResult === 'string' ? { lastCompletionResult: parsed.lastCompletionResult } : {}),
       ...(typeof parsed.continuedFailure === 'string' ? { continuedFailure: parsed.continuedFailure } : {}),
     };
@@ -251,6 +255,7 @@ function encodeManualScheduleActions(state: ManualScheduleActionState): string {
   return JSON.stringify({
     pending: state.pending,
     completedRequestIds: state.completedRequestIds.slice(-maxScheduleManualActions),
+    ...(state.createRequestId !== undefined ? { createRequestId: state.createRequestId } : {}),
     ...(state.lastCompletionResult !== undefined ? { lastCompletionResult: state.lastCompletionResult } : {}),
     ...(state.continuedFailure !== undefined ? { continuedFailure: state.continuedFailure } : {}),
   });
@@ -409,7 +414,19 @@ function scheduleFullUpdatePayloadsSize(
 function scheduleRequestTimestampMilliseconds(value: unknown, field: string): number {
   const timestampValue = validateProtobufTimestamp(value, field);
   if (!timestampValue) throw new RpcError(status.INVALID_ARGUMENT, `${field} is required`);
-  return timestampValue.seconds * 1_000 + timestampValue.nanos / 1_000_000;
+  // Schedule records hold whole milliseconds.
+  return timestampValue.seconds * 1_000 + Math.floor(timestampValue.nanos / 1_000_000);
+}
+
+/** gRPC codes with which the same start is refused every time. */
+const permanentStartErrorCodes: ReadonlySet<unknown> = new Set([
+  status.INVALID_ARGUMENT, status.NOT_FOUND, status.ALREADY_EXISTS, status.PERMISSION_DENIED,
+  status.FAILED_PRECONDITION, status.OUT_OF_RANGE, status.UNIMPLEMENTED, status.UNAUTHENTICATED,
+]);
+
+/** Whether a scheduled start can never succeed. Errors without a gRPC code, such as store errors, may pass. */
+function isPermanentStartError(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && permanentStartErrorCodes.has(error.code);
 }
 
 interface ScheduleTimeSkippingState {
@@ -659,14 +676,18 @@ export class ScheduleService {
     }
     let processed = 0;
     for (const initial of dueSchedules) {
-      const record = initial;
+      let record = initial;
       let scheduleForComputeLimit: ScheduleMessage | undefined;
       let infoForComputeLimit: ScheduleInfoMessage | undefined;
       try {
+        if (record.nextActionTime === null || record.nextActionTime > now) continue;
+        // The outcome of a run that has closed can pause the schedule and is passed to the next run.
+        const current = await this.recordScheduleOutcomes(record);
+        if (!current) continue;
+        record = current;
         const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
         schedule.policies = normalizeSchedulePolicies(schedule.policies);
         scheduleForComputeLimit = schedule;
-        if (record.nextActionTime === null || record.nextActionTime > now) continue;
         const info = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
         const defaultMaxSessionSkipCount = info.timeSkippingInfo?.effectiveConfig
           ? this.deps.config.workflowTimeSkippingMaxSessionSkipCountForNamespace(
@@ -674,19 +695,7 @@ export class ScheduleService {
             )
           : DEFAULT_MAX_SESSION_SKIP_COUNT;
         infoForComputeLimit = info;
-        const runningWorkflows: Array<{ workflowId: string; runId: string }> = [];
-        for (const entry of info.runningWorkflows ?? []) {
-          const execution = scheduleExecutionKey(entry);
-          let workflow = await this.deps.store.getWorkflow({ namespaceId: record.namespaceId, ...execution });
-          if (workflow?.status === 'continued-as-new') {
-            const current = await this.deps.store.getCurrentWorkflow(record.namespaceId, execution.workflowId);
-            if (current && isOpenWorkflow(current.status)) workflow = current;
-          }
-          if (workflow && isOpenWorkflow(workflow.status)) {
-            runningWorkflows.push({ workflowId: workflow.workflowId, runId: workflow.runId });
-          }
-        }
-        info.runningWorkflows = runningWorkflows;
+        info.runningWorkflows = (info.runningWorkflows ?? []).map(scheduleExecutionKey);
         const pendingScheduleActions = decodeManualScheduleActions(record.manualActionsData).pending;
         const manualActionsPending = pendingScheduleActions.length > 0;
         const processingBufferedTime = record.bufferedTime !== null;
@@ -704,11 +713,11 @@ export class ScheduleService {
           )) processed++;
           continue;
         }
-        const scheduledTime = processingBufferedTime
+        let scheduledTime = processingBufferedTime
           ? record.bufferedScheduledTime ?? record.bufferedTime
           : record.nextScheduledTime;
         if (scheduledTime === null) continue;
-        const scheduledActionTime = processingBufferedTime
+        let scheduledActionTime = processingBufferedTime
           ? record.bufferedTime ?? scheduledTime
           : record.nextScheduledActionTime ?? scheduledTime;
         const active = !paused && info.runningWorkflows.length > 0;
@@ -863,6 +872,37 @@ export class ScheduleService {
           };
           if (await this.persistScheduleUpdate(advanced, record.conflictToken)) processed++;
           continue;
+        }
+        if (!processingBufferedTime && (policy === ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER ||
+            policy === ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER)) {
+          // As in Temporal, an occurrence replaces the ones that are due before it, so only the latest one starts.
+          const seed = `${record.namespaceId}-${record.scheduleId}`;
+          let reachedLatest = false;
+          for (let examined = 0; !reachedLatest && examined < 256; examined++) {
+            const following = this.nextScheduleTime(schedule.spec, scheduledTime);
+            const followingActionTime = following === undefined ? undefined : jitteredScheduleTime(
+              schedule.spec, following, this.nextScheduleTime(schedule.spec, following), seed,
+            );
+            if (following === undefined || followingActionTime === undefined || followingActionTime > scheduleTimeNow) {
+              reachedLatest = true;
+            } else {
+              scheduledTime = following;
+              scheduledActionTime = followingActionTime;
+            }
+          }
+          // The cursor is stored with whatever this pass does, so that a long backlog is passed in batches.
+          record = { ...record, nextScheduledTime: scheduledTime, nextScheduledActionTime: scheduledActionTime };
+          if (!reachedLatest) {
+            const advanced: ScheduleRecord = {
+              ...record,
+              infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, info),
+              conflictToken: randomBytes(16),
+              nextActionTime: this.scheduleActionDeadline(scheduledActionTime, now, scheduleTimeNow, timeSkipping),
+              updatedAt: now,
+            };
+            if (await this.persistScheduleUpdate(advanced, record.conflictToken)) processed++;
+            continue;
+          }
         }
         if (active && policy === ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE && !missedCatchupWindow) {
           let bufferedTime = record.bufferedTime;
@@ -1044,15 +1084,17 @@ export class ScheduleService {
             info.invalidScheduleError = '';
           } catch (error) {
             info.invalidScheduleError = error instanceof Error ? error.message : 'Scheduled workflow could not be started';
-            const delayed: ScheduleRecord = {
-              ...record,
-              infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, info),
-              conflictToken: randomBytes(16),
-              nextActionTime: now + 60_000,
-              updatedAt: now,
-            };
-            if (await this.persistScheduleUpdate(delayed, record.conflictToken)) processed++;
-            continue;
+            if (!isPermanentStartError(error)) {
+              const delayed: ScheduleRecord = {
+                ...record,
+                infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, info),
+                conflictToken: randomBytes(16),
+                nextActionTime: now + 60_000,
+                updatedAt: now,
+              };
+              if (await this.persistScheduleUpdate(delayed, record.conflictToken)) processed++;
+              continue;
+            }
           }
         }
 
@@ -1278,7 +1320,10 @@ export class ScheduleService {
         processedStarts++;
       } catch (error) {
         info.invalidScheduleError = error instanceof Error ? error.message : 'Scheduled workflow could not be started';
-        break;
+        if (!isPermanentStartError(error)) break;
+        active = (info.runningWorkflows ?? []).length > 0;
+        state.pending.splice(index, 1);
+        processedStarts++;
       }
     }
 
@@ -1321,16 +1366,6 @@ export class ScheduleService {
   }
 
   async processScheduleExecutionOutcomes(): Promise<void> {
-    const statusValues: Record<WorkflowStatus, number> = {
-      running: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING,
-      completed: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED,
-      failed: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED,
-      canceled: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_CANCELED,
-      terminated: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED,
-      'continued-as-new': ExecutionStatus.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW,
-      'timed-out': ExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT,
-      paused: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_PAUSED,
-    };
     for (const namespace of await this.deps.store.listNamespaces()) {
       if (namespace.replicationConfig.activeClusterName !== this.deps.clusterName) continue;
       let afterScheduleId: string | undefined;
@@ -1344,141 +1379,160 @@ export class ScheduleService {
           : await this.deps.store.listSchedulesAfter(namespace.id, 1000, afterScheduleId);
         if (schedules.length === 0) break;
         for (const record of schedules) {
-          const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
-          const info = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
-          const actionState = decodeManualScheduleActions(record.manualActionsData);
-          const executionResolutionCache = new Map<string, Promise<WorkflowRecord | undefined>>();
-          const resolveExecution = (execution: { workflowId: string; runId: string }): Promise<WorkflowRecord | undefined> => {
-            const cacheKey = `${execution.workflowId}\0${execution.runId}`;
-            const cached = executionResolutionCache.get(cacheKey);
-            if (cached) return cached;
-            const resolution = (async () => {
-              let workflow = await this.deps.store.getWorkflow({ namespaceId: namespace.id, ...execution });
-              const seen = new Set<string>();
-              while (workflow && !isOpenWorkflow(workflow.status) && !seen.has(workflow.runId)) {
-                seen.add(workflow.runId);
-                const history = await this.deps.store.listHistory(workflow);
-                const terminal = history.at(-1);
-                if (!terminal) break;
-                const type = historyEventType(terminal);
-                const attributes = type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
-                  ? eventAttributes(terminal, 'workflowExecutionCompletedEventAttributes')
-                  : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED
-                    ? eventAttributes(terminal, 'workflowExecutionFailedEventAttributes')
-                    : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT
-                      ? eventAttributes(terminal, 'workflowExecutionTimedOutEventAttributes')
-                      : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW
-                        ? eventAttributes(terminal, 'workflowExecutionContinuedAsNewEventAttributes')
-                        : undefined;
-                const nextRunId = String(attributes?.newExecutionRunId ?? '');
-                if (!nextRunId) break;
-                const next = await this.deps.store.getWorkflow({
-                  namespaceId: namespace.id,
-                  workflowId: workflow.workflowId,
-                  runId: nextRunId,
-                });
-                if (!next) break;
-                workflow = next;
-              }
-              return workflow;
-            })();
-            executionResolutionCache.set(cacheKey, resolution);
-            return resolution;
-          };
-          const runningWorkflows: Array<{ workflowId: string; runId: string }> = [];
-          const outcomeUpdates: Array<{ closeTime: number; result?: string; failure?: string }> = [];
-          let failed = false;
-          let changed = false;
-          for (const execution of info.runningWorkflows ?? []) {
-            const workflow = await resolveExecution(scheduleExecutionKey(execution));
-            if (workflow && isOpenWorkflow(workflow.status)) {
-              runningWorkflows.push({ workflowId: workflow.workflowId, runId: workflow.runId });
-              continue;
-            }
-            if (workflow) {
-              if (workflow.status === 'failed' || workflow.status === 'timed-out') failed = true;
-              const history = await this.deps.store.listHistory(workflow);
-              const terminal = history.at(-1);
-              if (terminal) {
-                const type = historyEventType(terminal);
-                if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED) {
-                  const result = eventAttributes(terminal, 'workflowExecutionCompletedEventAttributes')?.result;
-                  if (result !== undefined && result !== null) {
-                    outcomeUpdates.push({
-                      closeTime: workflow.closeTime ?? 0,
-                      result: encodeScheduleOutcomeMessage(temporal.api.common.v1.Payloads, result),
-                    });
-                  }
-                } else if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED) {
-                  const failure = eventAttributes(terminal, 'workflowExecutionFailedEventAttributes')?.failure;
-                  if (failure !== undefined && failure !== null) {
-                    outcomeUpdates.push({
-                      closeTime: workflow.closeTime ?? 0,
-                      failure: encodeScheduleOutcomeMessage(temporal.api.failure.v1.Failure, failure),
-                    });
-                  }
-                }
-                // A timed-out, canceled or terminated run records no outcome: those close events carry no result or
-                // failure (WorkflowExecutionTimedOut has only a retry state).
-              }
-            }
-            changed = true;
-          }
-          outcomeUpdates.sort((left, right) => left.closeTime - right.closeTime);
-          for (const outcome of outcomeUpdates) {
-            if (outcome.result !== undefined) {
-              actionState.lastCompletionResult = outcome.result;
-              delete actionState.continuedFailure;
-            } else if (outcome.failure !== undefined) {
-              actionState.continuedFailure = outcome.failure;
-            }
-          }
-          const recentActions: ScheduleActionResultMessage[] = [];
-          for (const action of info.recentActions ?? []) {
-            const execution = action.startWorkflowResult;
-            if (!execution?.workflowId || !execution?.runId) {
-              recentActions.push(action);
-              continue;
-            }
-            const actionStatus = Number(action.startWorkflowStatus ?? 0);
-            if (actionStatus !== 0 && actionStatus !== ExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING) {
-              recentActions.push(action);
-              continue;
-            }
-            const workflow = await resolveExecution({ workflowId: execution.workflowId, runId: execution.runId });
-            const updatedAction = workflow ? { ...action, startWorkflowStatus: statusValues[workflow.status] } : action;
-            if (updatedAction.startWorkflowStatus !== action.startWorkflowStatus) changed = true;
-            recentActions.push(updatedAction);
-          }
-          if (runningWorkflows.length !== (info.runningWorkflows ?? []).length || runningWorkflows.some((execution, index) => {
-            const previous = info.runningWorkflows?.[index];
-            return previous?.workflowId !== execution.workflowId || previous?.runId !== execution.runId;
-          })) changed = true;
-          if (failed && schedule.policies?.pauseOnFailure && !schedule.state?.paused) {
-            schedule.state = { ...schedule.state, paused: true, notes: 'Paused after workflow failure' };
-            changed = true;
-          }
-          if (!changed) continue;
-          const now = Date.now();
-          const updated: ScheduleRecord = {
-            ...record,
-            scheduleData: encodeMessage(temporal.api.schedule.v1.Schedule, schedule),
-            infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, {
-              ...info,
-              runningWorkflows,
-              recentActions,
-              updateTime: timestamp(now),
-            }),
-            manualActionsData: encodeManualScheduleActions(actionState),
-            conflictToken: randomBytes(16),
-            updatedAt: now,
-          };
-          await this.persistScheduleUpdate(updated, record.conflictToken);
+          await this.recordScheduleOutcomes(record);
         }
         afterScheduleId = schedules.at(-1)!.scheduleId;
         if (schedules.length < 1000) break;
       }
     }
+  }
+
+  /**
+   * Records what became of the runs a schedule started: closed runs leave `runningWorkflows` with their result or
+   * failure, retried and continued runs are followed, and `pauseOnFailure` is applied. The update is conditional on
+   * the record, so each outcome is recorded once. Returns the current record, or undefined if it changed meanwhile.
+   */
+  private async recordScheduleOutcomes(record: ScheduleRecord): Promise<ScheduleRecord | undefined> {
+    const statusValues: Record<WorkflowStatus, number> = {
+      running: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING,
+      completed: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+      failed: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED,
+      canceled: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_CANCELED,
+      terminated: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+      'continued-as-new': ExecutionStatus.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW,
+      'timed-out': ExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT,
+      paused: ExecutionStatus.WORKFLOW_EXECUTION_STATUS_PAUSED,
+    };
+    const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
+    const info = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
+    const actionState = decodeManualScheduleActions(record.manualActionsData);
+    const executionResolutionCache = new Map<string, Promise<WorkflowRecord | undefined>>();
+    const resolveExecution = (execution: { workflowId: string; runId: string }): Promise<WorkflowRecord | undefined> => {
+      const cacheKey = `${execution.workflowId}\0${execution.runId}`;
+      const cached = executionResolutionCache.get(cacheKey);
+      if (cached) return cached;
+      const resolution = (async () => {
+        let workflow = await this.deps.store.getWorkflow({ namespaceId: record.namespaceId, ...execution });
+        const seen = new Set<string>();
+        while (workflow && !isOpenWorkflow(workflow.status) && !seen.has(workflow.runId)) {
+          seen.add(workflow.runId);
+          const history = await this.deps.store.listHistory(workflow);
+          const terminal = history.at(-1);
+          if (!terminal) break;
+          const type = historyEventType(terminal);
+          const attributes = type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+            ? eventAttributes(terminal, 'workflowExecutionCompletedEventAttributes')
+            : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED
+              ? eventAttributes(terminal, 'workflowExecutionFailedEventAttributes')
+              : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT
+                ? eventAttributes(terminal, 'workflowExecutionTimedOutEventAttributes')
+                : type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW
+                  ? eventAttributes(terminal, 'workflowExecutionContinuedAsNewEventAttributes')
+                  : undefined;
+          const nextRunId = String(attributes?.newExecutionRunId ?? '');
+          if (!nextRunId) break;
+          const next = await this.deps.store.getWorkflow({
+            namespaceId: record.namespaceId,
+            workflowId: workflow.workflowId,
+            runId: nextRunId,
+          });
+          if (!next) break;
+          workflow = next;
+        }
+        return workflow;
+      })();
+      executionResolutionCache.set(cacheKey, resolution);
+      return resolution;
+    };
+    const runningWorkflows: Array<{ workflowId: string; runId: string }> = [];
+    const outcomeUpdates: Array<{ closeTime: number; result?: string; failure?: string }> = [];
+    let failed = false;
+    let changed = false;
+    for (const execution of info.runningWorkflows ?? []) {
+      const workflow = await resolveExecution(scheduleExecutionKey(execution));
+      if (workflow && isOpenWorkflow(workflow.status)) {
+        runningWorkflows.push({ workflowId: workflow.workflowId, runId: workflow.runId });
+        continue;
+      }
+      if (workflow) {
+        if (workflow.status === 'failed' || workflow.status === 'timed-out') failed = true;
+        const history = await this.deps.store.listHistory(workflow);
+        const terminal = history.at(-1);
+        if (terminal) {
+          const type = historyEventType(terminal);
+          if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED) {
+            const result = eventAttributes(terminal, 'workflowExecutionCompletedEventAttributes')?.result;
+            if (result !== undefined && result !== null) {
+              outcomeUpdates.push({
+                closeTime: workflow.closeTime ?? 0,
+                result: encodeScheduleOutcomeMessage(temporal.api.common.v1.Payloads, result),
+              });
+            }
+          } else if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED) {
+            const failure = eventAttributes(terminal, 'workflowExecutionFailedEventAttributes')?.failure;
+            if (failure !== undefined && failure !== null) {
+              outcomeUpdates.push({
+                closeTime: workflow.closeTime ?? 0,
+                failure: encodeScheduleOutcomeMessage(temporal.api.failure.v1.Failure, failure),
+              });
+            }
+          }
+          // A timed-out, canceled or terminated run records no outcome: those close events carry no result or
+          // failure (WorkflowExecutionTimedOut has only a retry state).
+        }
+      }
+      changed = true;
+    }
+    outcomeUpdates.sort((left, right) => left.closeTime - right.closeTime);
+    for (const outcome of outcomeUpdates) {
+      if (outcome.result !== undefined) {
+        actionState.lastCompletionResult = outcome.result;
+        delete actionState.continuedFailure;
+      } else if (outcome.failure !== undefined) {
+        actionState.continuedFailure = outcome.failure;
+      }
+    }
+    const recentActions: ScheduleActionResultMessage[] = [];
+    for (const action of info.recentActions ?? []) {
+      const execution = action.startWorkflowResult;
+      if (!execution?.workflowId || !execution?.runId) {
+        recentActions.push(action);
+        continue;
+      }
+      const actionStatus = Number(action.startWorkflowStatus ?? 0);
+      if (actionStatus !== 0 && actionStatus !== ExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING) {
+        recentActions.push(action);
+        continue;
+      }
+      const workflow = await resolveExecution({ workflowId: execution.workflowId, runId: execution.runId });
+      const updatedAction = workflow ? { ...action, startWorkflowStatus: statusValues[workflow.status] } : action;
+      if (updatedAction.startWorkflowStatus !== action.startWorkflowStatus) changed = true;
+      recentActions.push(updatedAction);
+    }
+    if (runningWorkflows.length !== (info.runningWorkflows ?? []).length || runningWorkflows.some((execution, index) => {
+      const previous = info.runningWorkflows?.[index];
+      return previous?.workflowId !== execution.workflowId || previous?.runId !== execution.runId;
+    })) changed = true;
+    if (failed && schedule.policies?.pauseOnFailure && !schedule.state?.paused) {
+      schedule.state = { ...schedule.state, paused: true, notes: 'Paused after workflow failure' };
+      changed = true;
+    }
+    if (!changed) return record;
+    const now = Date.now();
+    const updated: ScheduleRecord = {
+      ...record,
+      scheduleData: encodeMessage(temporal.api.schedule.v1.Schedule, schedule),
+      infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, {
+        ...info,
+        runningWorkflows,
+        recentActions,
+        updateTime: timestamp(now),
+      }),
+      manualActionsData: encodeManualScheduleActions(actionState),
+      conflictToken: randomBytes(16),
+      updatedAt: now,
+    };
+    return await this.persistScheduleUpdate(updated, record.conflictToken) ? updated : undefined;
   }
 
   async createSchedule(request: CreateScheduleRequest): Promise<unknown> {
@@ -1504,7 +1558,7 @@ export class ScheduleService {
     await this.deps.validateSearchAttributePayloads(namespace.id, request.searchAttributes, 'searchAttributes');
     await this.deps.validateSearchAttributePayloads(namespace.id, action.searchAttributes, 'schedule.action.startWorkflow.searchAttributes');
     required(action.workflowId, 'schedule.action.startWorkflow.workflowId');
-    required(action.workflowType?.name, 'schedule.action.startWorkflow.workflowType.name');
+    requiredWorkflowType(action.workflowType, 'schedule.action.startWorkflow.workflowType');
     required(action.taskQueue?.name, 'schedule.action.startWorkflow.taskQueue.name');
     this.validateSchedulePayloadSize(namespace.name, request.memo, action.input);
     const now = Date.now();
@@ -1534,7 +1588,7 @@ export class ScheduleService {
       invalidScheduleError: '',
       stateSizeBytes: scheduleData.length,
     };
-    const record: ScheduleRecord = {
+    let record: ScheduleRecord = {
       namespaceId: namespace.id,
       scheduleId,
       scheduleData,
@@ -1550,20 +1604,25 @@ export class ScheduleService {
         : nextScheduledActionTime,
       bufferedTime: null,
       bufferedScheduledTime: null,
-      manualActionsData: encodeManualScheduleActions({ pending: [], completedRequestIds: [] }),
+      manualActionsData: encodeManualScheduleActions({
+        pending: [], completedRequestIds: [], ...(request.requestId ? { createRequestId: request.requestId } : {}),
+      }),
       actionCount: 0,
       createdAt: now,
       updatedAt: now,
     };
+    if (initialPatch) {
+      record = this.applySchedulePatch(namespace, record, initialPatch, String(request.requestId || randomUUID())) ?? record;
+    }
     const createdSchedule = this.chasmCoordinator
       ? await this.chasmCoordinator.create(record)
       : await this.deps.store.createSchedule(record);
-    if (!createdSchedule) throw new RpcError(status.ALREADY_EXISTS, `Schedule ${scheduleId} already exists`);
-    if (request.initialPatch) {
-      await this.patchScheduleInternal({ ...request, scheduleId, patch: request.initialPatch }, false);
+    const current = await this.scheduleRecordAsync(namespace.id, scheduleId);
+    if (!createdSchedule && (!request.requestId ||
+      decodeManualScheduleActions(current.manualActionsData).createRequestId !== request.requestId)) {
+      throw new RpcError(status.ALREADY_EXISTS, `Schedule ${scheduleId} already exists`);
     }
-    const created = await this.scheduleRecordAsync(namespace.id, scheduleId);
-    return { conflictToken: created.conflictToken };
+    return { conflictToken: current.conflictToken };
   }
 
   async describeSchedule(request: DescribeScheduleRequest): Promise<unknown> {
@@ -1637,7 +1696,7 @@ export class ScheduleService {
     }
     await this.deps.validateSearchAttributePayloads(namespace.id, action.searchAttributes, 'schedule.action.startWorkflow.searchAttributes');
     required(action.workflowId, 'schedule.action.startWorkflow.workflowId');
-    required(action.workflowType?.name, 'schedule.action.startWorkflow.workflowType.name');
+    requiredWorkflowType(action.workflowType, 'schedule.action.startWorkflow.workflowType');
     required(action.taskQueue?.name, 'schedule.action.startWorkflow.taskQueue.name');
     this.validateSchedulePayloadSize(namespace.name, request.memo, action.input);
     const now = Date.now();
@@ -1726,26 +1785,39 @@ export class ScheduleService {
   }
 
   async patchSchedule(request: PatchScheduleRequest): Promise<unknown> {
-    return this.patchScheduleInternal(request, true);
-  }
-
-  private async patchScheduleInternal(
-    request: PatchScheduleRequest,
-    validatePayloadSize: boolean,
-  ): Promise<unknown> {
     const namespace = await this.deps.getNamespaceAsync(request.namespace);
     const patch = request.patch;
     if (!patch) throw new RpcError(status.INVALID_ARGUMENT, 'patch is required');
     validateSchedulePatchOverlapPolicies(patch, 'patch');
-    if (validatePayloadSize) {
-      this.validateBlobPayloadSize(namespace.name, protoPayloadsMessageSize(
-        'temporal.api.schedule.v1.SchedulePatch',
-        temporal.api.schedule.v1.SchedulePatch.encode(
-          patch as unknown as TemporalProto.api.schedule.v1.ISchedulePatch,
-        ).finish(),
-      ));
-    }
+    this.validateBlobPayloadSize(namespace.name, protoPayloadsMessageSize(
+      'temporal.api.schedule.v1.SchedulePatch',
+      temporal.api.schedule.v1.SchedulePatch.encode(
+        patch as unknown as TemporalProto.api.schedule.v1.ISchedulePatch,
+      ).finish(),
+    ));
     const record = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
+    const requestId = String(request.requestId || randomUUID());
+    const updated = this.applySchedulePatch(namespace, record, patch, requestId);
+    if (!updated) return {};
+    if (!await this.persistScheduleUpdate(updated, record.conflictToken)) {
+      if (patch.triggerImmediately || patch.backfillRequest?.length) {
+        const latestRecord = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
+        const latestManualActions = decodeManualScheduleActions(latestRecord.manualActionsData);
+        if (latestManualActions.completedRequestIds.includes(requestId) ||
+          latestManualActions.pending.some(action => action.requestId === requestId)) return {};
+      }
+      throw new RpcError(status.ABORTED, 'Schedule changed while the patch was being applied');
+    }
+    return {};
+  }
+
+  /** The record with `patch` applied, or undefined if the patch changes nothing. */
+  private applySchedulePatch(
+    namespace: NamespaceRecord,
+    record: ScheduleRecord,
+    patch: SchedulePatchMessage,
+    requestId: string,
+  ): ScheduleRecord | undefined {
     const schedule = decodeMessage<ScheduleMessage>(temporal.api.schedule.v1.Schedule, record.scheduleData);
     const info = decodeMessage<ScheduleInfoMessage>(temporal.api.schedule.v1.ScheduleInfo, record.infoData);
     const manualActions = decodeManualScheduleActions(record.manualActionsData);
@@ -1777,6 +1849,7 @@ export class ScheduleService {
         changed = true;
       }
     }
+    const unpaused = Boolean(patch.unpause) && Boolean(schedule.state?.paused);
     if (patch.pause) {
       schedule.state = { ...schedule.state, paused: true, notes: String(patch.pause || 'Paused by client') };
       changed = true;
@@ -1787,7 +1860,6 @@ export class ScheduleService {
     }
     const backfills = patch.backfillRequest ?? [];
     const hasManualActions = Boolean(patch.triggerImmediately) || backfills.length > 0;
-    const requestId = String(request.requestId || randomUUID());
     const requestAlreadyHandled = manualActions.completedRequestIds.includes(requestId) ||
       manualActions.pending.some(action => action.requestId === requestId);
     if (hasManualActions && !requestAlreadyHandled) {
@@ -1856,7 +1928,7 @@ export class ScheduleService {
         manualActions.completedRequestIds = manualActions.completedRequestIds.slice(-maxScheduleManualActions);
       }
     }
-    if (!changed) return {};
+    if (!changed) return undefined;
     const now = Date.now();
     const defaultMaxSessionSkipCount = this.deps.config
       .workflowTimeSkippingMaxSessionSkipCountForNamespace(namespace.name);
@@ -1874,7 +1946,7 @@ export class ScheduleService {
     const scheduleTimeNow = timeSkipping?.currentTime ?? now;
     let nextScheduledTime = record.nextScheduledTime;
     let nextScheduledActionTime = record.nextScheduledActionTime;
-    if (patch.unpause) {
+    if (unpaused) {
       nextScheduledTime = this.scheduleHasRemainingActions(schedule)
         ? this.nextScheduleTime(schedule.spec, scheduleTimeNow) ?? null
         : null;
@@ -1898,7 +1970,7 @@ export class ScheduleService {
       nextActionTime = hasPendingManualActions ? now : null;
     } else if (hasPendingManualActions || hasPendingScheduleActions || record.bufferedTime !== null) {
       nextActionTime = now;
-    } else if (patch.timeSkippingConfig != null || patch.unpause) {
+    } else if (patch.timeSkippingConfig != null || unpaused) {
       nextActionTime = nextScheduledActionTime === null || limitedAndExhausted
         ? null
         : this.scheduleActionDeadline(nextScheduledActionTime, now, scheduleTimeNow, timeSkipping);
@@ -1909,7 +1981,7 @@ export class ScheduleService {
       actionCount: record.actionCount,
       futureActionTimes: [],
     };
-    const updated: ScheduleRecord = {
+    return {
       ...record,
       scheduleData: encodeMessage(temporal.api.schedule.v1.Schedule, schedule),
       infoData: encodeMessage(temporal.api.schedule.v1.ScheduleInfo, updatedInfo),
@@ -1922,16 +1994,6 @@ export class ScheduleService {
       bufferedScheduledTime: record.bufferedScheduledTime,
       updatedAt: now,
     };
-    if (!await this.persistScheduleUpdate(updated, record.conflictToken)) {
-      if (hasManualActions) {
-        const latestRecord = await this.scheduleRecordAsync(namespace.id, request.scheduleId);
-        const latestManualActions = decodeManualScheduleActions(latestRecord.manualActionsData);
-        if (latestManualActions.completedRequestIds.includes(requestId) ||
-          latestManualActions.pending.some(action => action.requestId === requestId)) return {};
-      }
-      throw new RpcError(status.ABORTED, 'Schedule changed while the patch was being applied');
-    }
-    return {};
   }
 
   async listScheduleMatchingTimes(request: ListScheduleMatchingTimesRequest): Promise<unknown> {
@@ -2100,7 +2162,7 @@ export class ScheduleService {
     spec: ScheduleSpecMessage,
     firstScheduledTime: number | null,
     firstActionTime: number | null,
-    updatedAt: number,
+    now: number,
     limit: number,
     seed: string,
   ): number[] {
@@ -2112,8 +2174,9 @@ export class ScheduleService {
     );
     while (times.length < limit) {
       if (scheduledTime === undefined) break;
-      if (actionTime >= updatedAt) times.push(actionTime);
-      scheduledTime = this.nextScheduleTime(spec, scheduledTime);
+      if (actionTime >= now) times.push(actionTime);
+      // The next occurrence of a schedule that has been paused for long lies far in the past.
+      scheduledTime = this.nextScheduleTime(spec, actionTime < now ? Math.max(scheduledTime, now - 1) : scheduledTime);
       if (scheduledTime !== undefined) {
         actionTime = jitteredScheduleTime(spec, scheduledTime, this.nextScheduleTime(spec, scheduledTime), seed);
       }
@@ -2249,7 +2312,7 @@ export class ScheduleService {
           schedule.spec,
           record.nextScheduledTime,
           record.nextScheduledActionTime,
-          timestampMilliseconds(info.updateTime),
+          scheduleTimeNow,
           futureActionLimit,
           `${record.namespaceId}-${record.scheduleId}`,
         );
@@ -2303,6 +2366,7 @@ export class ScheduleService {
     end: number,
     limit = 10_000,
   ): number[] {
+    if (start > end) return [];
     return computeMatchingScheduleTimes(spec, start, end, limit, this.scheduleComputeBudget());
   }
 
@@ -2682,7 +2746,7 @@ export class ScheduleService {
     const workflowId = schedule.policies?.keepOriginalWorkflowId
       ? String(action.workflowId)
       : `${action.workflowId}-${scheduleTimestampSuffix(nominalScheduledTime)}`;
-    required(action.workflowType?.name, 'schedule.action.startWorkflow.workflowType.name');
+    requiredWorkflowType(action.workflowType, 'schedule.action.startWorkflow.workflowType');
     required(action.taskQueue?.name, 'schedule.action.startWorkflow.taskQueue.name');
     const namespace = await this.deps.store.getNamespaceById(record.namespaceId);
     if (!namespace) throw new RpcError(status.NOT_FOUND, `Namespace ${record.namespaceId} was not found`);
@@ -2745,7 +2809,7 @@ export class ScheduleService {
     const continuedFailure = allowAll ? undefined : decodeScheduleOutcomeMessage<FailureMessage>(
       temporal.api.failure.v1.Failure, outcomeState.continuedFailure,
     );
-    const response = existing ? { runId: existing.runId } : await this.deps.startWorkflowExecutionFromProcessor({
+    const response = existing ?? await this.deps.startWorkflowExecutionFromProcessor({
       namespace: namespace.name,
       workflowId,
       workflowType: action.workflowType,
@@ -2767,6 +2831,12 @@ export class ScheduleService {
       header: action.header,
       identity: 'temporal-schedule',
       requestId,
+    }).catch(async (error: unknown) => {
+      // Another History host may have made this same start just before.
+      if (!isPermanentStartError(error)) throw error;
+      const started = await this.deps.store.getWorkflowByStartRequest(record.namespaceId, workflowId, requestId);
+      if (!started) throw error;
+      return started;
     });
     // StartWorkflowExecution answers with a StartWorkflowExecutionResponse.
     const runId = String((response as { runId?: unknown }).runId);

@@ -12,7 +12,7 @@
  * leased for a retry.
  */
 import { status } from '@grpc/grpc-js';
-import type { LeasedTask, NewTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
+import type { LeasedTask, NewTask, WorkflowKey, WorkflowRecord, WorkflowSignalAppendResult } from '../../domain.js';
 import { HistoryShardOwnershipLostError, WorkflowHistoryConflictError } from '../../domain.js';
 import { decodeHistoryEvent, eventAttributes, EventType, historyEvent, historyEventId } from '../events.js';
 import { RpcError } from '../../transport/grpc.js';
@@ -23,6 +23,7 @@ import {
   SignalExternalFailureCause,
   StartChildFailureCause,
   childCloseRecheckDelayMs,
+  forceCloseEvents,
   workflowRootExecution,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
@@ -33,6 +34,7 @@ export type ChildWorkflowsHost = Pick<WorkflowServiceHost,
   | 'asyncStore' | 'key' | 'nextWorkflowTask' | 'externalWorkflowFromProcessor' | 'startChildWorkflowFromProcessor'
   | 'terminateWorkflowFromProcessor' | 'recordChildCompletionFromProcessor' | 'workerDeploymentVersionTargetFromOverride'
   | 'workflowCloseActivityWorkerCommandTasks' | 'workflowTaskScheduledEvent' | 'workflowVersioningInheritance'
+  | 'workflowWrites'
 >;
 
 export class ChildWorkflows {
@@ -463,70 +465,78 @@ export class ChildWorkflows {
         await this.host.asyncStore.completeTask(taskToken);
         return;
       }
-      const history = await this.host.asyncStore.listHistory(childKey);
-      const append = async (...args: Parameters<typeof this.host.asyncStore.appendSignalHistory>) => {
-        try {
-          return await this.host.asyncStore.appendSignalHistory(...args);
-        } catch (error) {
-          if (!(error instanceof HistoryShardOwnershipLostError)) throw error;
-          await this.applyChildParentClosePolicyOnOwner(taskToken, currentChild, policy);
-          return 'routed' as const;
-        }
-      };
-      if (policy === 3) {
-        if (history.some(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)) {
-          await this.host.asyncStore.completeTask(taskToken);
-          return;
-        }
-        const childStartedEvent = history.find(data => historyEventId(data) === 1);
-        const parentExecution = childStartedEvent
-          ? eventAttributes(childStartedEvent, 'workflowExecutionStartedEventAttributes')?.parentWorkflowExecution
-          : undefined;
-        const events = [historyEvent(currentChild.nextEventId,
-          EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
-          'workflowExecutionCancelRequestedEventAttributes', {
-            cause: '',
-            identity: 'parent-close',
-            requestId: `parent-close:${taskToken}`,
-            // As in Temporal (applyParentClosePolicy), the request names the closed parent.
-            ...(parentExecution?.workflowId ? {
-              externalWorkflowExecution: {
-                workflowId: String(parentExecution.workflowId),
-                runId: String(parentExecution.runId ?? ''),
-              },
-            } : {}),
-          })];
-        const tasks = this.host.nextWorkflowTask(currentChild, history, currentChild);
-        if (tasks.length) events.push(await this.host.workflowTaskScheduledEvent(currentChild.nextEventId + 1, currentChild));
-        const result = await append(childKey, currentChild.nextEventId, events, tasks);
-        if (result === 'routed') return;
-        if (result === 'retry') continue;
-        await this.host.asyncStore.completeTask(taskToken);
+      let result: WorkflowSignalAppendResult | 'already-requested';
+      try {
+        // The parent's own cycle has ended by now, so only the child's is held here (see WorkflowWriteSerializer).
+        result = await this.host.workflowWrites.run(childKey, () => policy === 3
+          ? this.requestChildCancelOnParentClose(taskToken, currentChild)
+          : this.terminateChildOnParentClose(currentChild));
+      } catch (error) {
+        if (!(error instanceof HistoryShardOwnershipLostError)) throw error;
+        await this.applyChildParentClosePolicyOnOwner(taskToken, currentChild, policy);
         return;
       }
-      const event = historyEvent(currentChild.nextEventId,
-        EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
-          reason: 'Parent workflow closed',
-          identity: 'parent-close',
-          cause: 0,
-        });
-      const result = await append(
-        childKey,
-        currentChild.nextEventId,
-        [event],
-        [
-          ...await this.host.workflowCloseActivityWorkerCommandTasks(currentChild, history),
-          ...this.childCloseTasks(currentChild, history),
-          ...this.parentCloseTasks(currentChild, history),
-        ],
-        'terminated',
-      );
-      if (result === 'routed') return;
       if (result === 'retry') continue;
       await this.host.asyncStore.completeTask(taskToken);
       return;
     }
     throw new Error(`Child workflow ${child.workflowId}/${child.runId} changed while applying its parent close policy`);
+  }
+
+  private async requestChildCancelOnParentClose(
+    taskToken: string, child: WorkflowRecord,
+  ): Promise<WorkflowSignalAppendResult | 'already-requested'> {
+    const childKey = this.host.key(child);
+    const history = await this.host.asyncStore.listHistory(childKey);
+    const buffered = await this.host.asyncStore.listBufferedWorkflowEvents(childKey);
+    if ([...history, ...buffered].some(data =>
+      historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)) return 'already-requested';
+    const childStartedEvent = history.find(data => historyEventId(data) === 1);
+    const parentExecution = childStartedEvent
+      ? eventAttributes(childStartedEvent, 'workflowExecutionStartedEventAttributes')?.parentWorkflowExecution
+      : undefined;
+    const events = [historyEvent(child.nextEventId,
+      EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+      'workflowExecutionCancelRequestedEventAttributes', {
+        cause: '',
+        identity: 'parent-close',
+        requestId: `parent-close:${taskToken}`,
+        // As in Temporal (applyParentClosePolicy), the request names the closed parent.
+        ...(parentExecution?.workflowId ? {
+          externalWorkflowExecution: {
+            workflowId: String(parentExecution.workflowId),
+            runId: String(parentExecution.runId ?? ''),
+          },
+        } : {}),
+      })];
+    const tasks = this.host.nextWorkflowTask(child, history, child);
+    if (tasks.length) events.push(await this.host.workflowTaskScheduledEvent(child.nextEventId + 1, child));
+    return this.host.asyncStore.appendSignalHistory(childKey, child.nextEventId, events, tasks);
+  }
+
+  private async terminateChildOnParentClose(child: WorkflowRecord): Promise<WorkflowSignalAppendResult> {
+    const childKey = this.host.key(child);
+    const history = await this.host.asyncStore.listHistory(childKey);
+    const events = forceCloseEvents(
+      history, await this.host.asyncStore.listBufferedWorkflowEvents(childKey), child.nextEventId,
+    );
+    events.push(historyEvent(child.nextEventId + events.length,
+      EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
+        reason: 'Parent workflow closed',
+        identity: 'parent-close',
+        cause: 0,
+      }));
+    return this.host.asyncStore.appendSignalHistory(
+      childKey,
+      child.nextEventId,
+      events,
+      [
+        ...await this.host.workflowCloseActivityWorkerCommandTasks(child, history),
+        ...this.childCloseTasks(child, history),
+        ...this.parentCloseTasks(child, history),
+      ],
+      'terminated',
+    );
   }
 
   private async applyChildParentClosePolicyOnOwner(taskToken: string, child: WorkflowRecord, policy: number): Promise<void> {
@@ -588,6 +598,11 @@ export class ChildWorkflows {
       failureCause = signal
         ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND
         : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND;
+    } else if (workflowId === source.workflowId && targetNamespace.id === source.namespaceId) {
+      // As in Temporal, a workflow cannot signal or cancel its own workflow ID, whichever run the command names.
+      failureCause = signal
+        ? SignalExternalFailureCause.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND
+        : CancelExternalFailureCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND;
     } else if (workflowId) {
       target = runId
         ? await this.host.asyncStore.getWorkflow({ namespaceId: targetNamespace.id, workflowId, runId })

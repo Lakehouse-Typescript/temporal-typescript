@@ -421,6 +421,9 @@ export function defaultAuthorize(claims: AuthorizationClaims, target: Authorizat
   const authorizeNamespace = (required: AuthorizationAccess): boolean =>
     Boolean(target.namespace && isRoleAllowed(claims.namespaceRoles[target.namespace], required));
 
+  // HTTP ingress to a Nexus endpoint with an external target, which belongs to no namespace.
+  if (target.apiName === 'Nexus' && !target.namespace) return isRoleAllowed(claims.systemRole, 'worker');
+
   if (isWorkflowService) {
     if (methodName === 'getSystemInfo' && Object.keys(claims.namespaceRoles).length > 0) return true;
     if (methodName === 'getSearchAttributes' && target.namespace) return authorizeNamespace('read');
@@ -752,6 +755,8 @@ export async function authenticateRequest(
 export interface AuthorizeServiceHandlersOptions {
   /** Defaults to the process-wide limiter from TEMPORAL_AUTH_MAX_FAILURES_PER_MINUTE; `null` disables it. */
   failedAuthenticationLimiter?: FailedAuthenticationLimiter | null;
+  /** Finds the namespace to authorize when a request gives `namespaceId` instead of a name. */
+  namespaceNameById?: ((namespaceId: string) => Promise<string | undefined>) | undefined;
 }
 
 export function authorizeServiceHandlers(
@@ -799,6 +804,10 @@ export function authorizeServiceHandlers(
         const claims = await authenticateRequest(
           provider, context, failedAuthenticationLimiter, authenticationFailureRateLimitKey(context),
         );
+        const { namespaceId } = call.request;
+        if (options.namespaceNameById && !target.namespace && typeof namespaceId === 'string' && namespaceId.trim()) {
+          target.namespace = await options.namespaceNameById(namespaceId.trim()) ?? '';
+        }
         if (call.cancelled) throw new RpcError(status.CANCELLED, 'Request was cancelled');
         let decision: AuthorizationDecision;
         try {

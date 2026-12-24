@@ -827,6 +827,25 @@ test('updateActivityOptions changes the options that describe and the next poll 
   });
 });
 
+test('updateActivityOptions rejects mask paths that are not activity option fields', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const { runId } = await scheduleActivity(driver, 'update-options-paths');
+    const builtins = Object.getOwnPropertyNames(Object.prototype).sort();
+    for (const path of [
+      'retry_policy.constructor.prototype.name', 'priority.constructor.prototype.has_own_property',
+      'task_queue.constructor.name', 'priority.to_string', 'retry_policy.unknown_field', 'retry_policy.', 'constructor',
+    ]) {
+      for (const activityOptions of [{ retryPolicy: { maximumAttempts: 3 } }, { priority: { priorityKey: 2 } }]) {
+        await expectRpcError(driver.rpc('updateActivityOptions', {
+          execution: { workflowId: 'update-options-paths', runId }, id: 'a1', identity: 'operator',
+          activityOptions, updateMask: { paths: [path] },
+        }), status.INVALID_ARGUMENT);
+      }
+      assert.deepEqual(Object.getOwnPropertyNames(Object.prototype).sort(), builtins, `${path} changed Object.prototype`);
+    }
+  });
+});
+
 test('updateActivityOptions of the retry policy does not append history events', async () => {
   await withDriver(NAMESPACE, async driver => {
     const { runId } = await scheduleActivity(driver, 'update-options-history');

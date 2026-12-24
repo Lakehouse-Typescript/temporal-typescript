@@ -142,6 +142,7 @@ export function registerGrpcServices(deps: GrpcServiceDependencies): GrpcService
       publicIngress ? frontendRateLimiter.wrapHandlers(operatorHandlers) : operatorHandlers,
       provider,
       externalVisibilityEnabled,
+      { namespaceNameById: async id => (await asyncStore?.getNamespaceById(id))?.name },
     ));
     if (testService) {
       const testHandlers = testService.handlers();

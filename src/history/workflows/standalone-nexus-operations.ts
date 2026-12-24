@@ -42,15 +42,17 @@ import {
   validateNonNegativeProtobufDuration,
   validateTimestampMilliseconds,
 } from '../workflow-service-helpers.js';
+import { validateNexusOperationHeader } from '../nexus-http-headers.js';
 import { batchOperationResourceExhausted } from '../batch-operations/batch-operation-service.js';
-import { standaloneNexusWorkflowType } from '../nexus/nexus-history.js';
+import {
+  standaloneNexusOperationId, standaloneNexusWorkflowId, standaloneNexusWorkflowType,
+} from '../nexus/nexus-history.js';
 import { remapSearchAttributePayloads } from '../../search-attribute-aliases.js';
 import {
   type StandaloneExecutionQueryOptions,
   nexusOperationQueryAttributes,
   nexusSerializationContextFromTarget,
   standaloneNexusCancellationReasonRequestType,
-  standaloneNexusWorkflowPrefix,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { monotonicNow } from '../../timers.js';
@@ -161,6 +163,7 @@ export class StandaloneNexusOperations {
     const endpointName = required(request.endpoint, 'endpoint');
     const service = required(request.service, 'service');
     const operation = required(request.operation, 'operation');
+    validateNexusOperationHeader(request.nexusHeader, 'nexusHeader');
     const scheduleToCloseTimeout = validateNonNegativeProtobufDuration(
       request.scheduleToCloseTimeout, 'scheduleToCloseTimeout',
     );
@@ -759,11 +762,11 @@ export class StandaloneNexusOperations {
   }
 
   standaloneNexusWorkflowId(operationId: string): string {
-    return `${standaloneNexusWorkflowPrefix}${Buffer.from(operationId).toString('base64url')}`;
+    return standaloneNexusWorkflowId(operationId);
   }
 
   standaloneNexusOperationId(record: WorkflowRecord): string {
-    return Buffer.from(record.workflowId.slice(standaloneNexusWorkflowPrefix.length), 'base64url').toString('utf8');
+    return standaloneNexusOperationId(record);
   }
 
   private async getStandaloneNexusOperation(

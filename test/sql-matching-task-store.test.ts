@@ -10,7 +10,8 @@ import type { MatchingTaskSnapshot } from '../src/domain.js';
 import type { AsyncMatchingTaskStore } from '../src/matching/matching-task-store.js';
 import { connectMySqlMatchingTaskStore } from '../src/matching/mysql-matching-task-store.js';
 import { PostgresMatchingTaskStore } from '../src/matching/postgres-matching-task-store.js';
-import { freshDatabase, sqlTestOptions, withRawConnection, type FreshDatabase } from './sql-test-databases.js';
+import { createPostgresPool } from '../src/persistence/postgres.js';
+import { freshDatabase, losingCommitAfter, sqlTestOptions, withRawConnection, type FreshDatabase } from './sql-test-databases.js';
 
 function connect(database: FreshDatabase): Promise<AsyncMatchingTaskStore> {
   return database.backend === 'mysql'
@@ -79,3 +80,17 @@ for (const backend of ['postgres', 'mysql'] as const) {
       }
     });
 }
+
+test('postgres Matching store releases a host registration with an unknown outcome', sqlTestOptions('postgres'), async t => {
+  const database = await freshDatabase(t, 'postgres');
+  const pool = createPostgresPool({ connectionString: database.url, maxConnections: 4, applicationName: 'unknown-registration-test' });
+  const connects = t.mock.method(pool, 'connect');
+  try {
+    await assert.rejects(PostgresMatchingTaskStore.connectWithPool(losingCommitAfter(pool, 'INSERT INTO matching_service_hosts'), 16),
+      /the answer to COMMIT was lost/);
+    assert.equal(connects.mock.callCount(), 3, 'schema, registration, release');
+    assert.deepEqual((await pool.query('SELECT host_id FROM matching_service_hosts')).rows, []);
+  } finally {
+    await pool.end();
+  }
+});

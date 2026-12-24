@@ -31,6 +31,7 @@ import {
   workerDeploymentRoutingConfig,
   workerDeploymentVersionString,
 } from '../deployments/worker-deployment-records.js';
+import { workerDeploymentTargetFromValue } from '../worker-deployment-target.js';
 import { taskQueueDeploymentRoutingInfo } from '../../matching/worker-deployment-user-data.js';
 import {
   type WorkerDeploymentCurrentRoute,
@@ -134,23 +135,7 @@ export class WorkerVersioningDispatch {
   }
 
   workerDeploymentTargetFromValue(value: unknown, deploymentNameHint = ''): WorkerDeploymentTarget | undefined {
-    if (value && typeof value === 'object') {
-      const version: { deploymentName?: unknown; buildId?: unknown } = value;
-      const deploymentName = String(version.deploymentName ?? deploymentNameHint);
-      const buildId = String(version.buildId ?? '');
-      return deploymentName && buildId ? { deploymentName, buildId } : undefined;
-    }
-    const legacy = String(value ?? '');
-    if (!legacy) return undefined;
-    if (deploymentNameHint && legacy.startsWith(`${deploymentNameHint}.`)) {
-      const buildId = legacy.slice(deploymentNameHint.length + 1);
-      return buildId ? { deploymentName: deploymentNameHint, buildId } : undefined;
-    }
-    const separator = legacy.lastIndexOf('.');
-    if (separator > 0 && separator < legacy.length - 1) {
-      return { deploymentName: legacy.slice(0, separator), buildId: legacy.slice(separator + 1) };
-    }
-    return deploymentNameHint ? { deploymentName: deploymentNameHint, buildId: legacy } : undefined;
+    return workerDeploymentTargetFromValue(value, deploymentNameHint);
   }
 
   /**

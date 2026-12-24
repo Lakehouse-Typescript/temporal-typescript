@@ -5,6 +5,7 @@
  * when the test that created it finishes.
  */
 import type { TestContext } from 'node:test';
+import type { Pool } from 'pg';
 
 export type SqlBackend = 'postgres' | 'mysql';
 
@@ -75,6 +76,29 @@ export async function freshDatabase(context: Pick<TestContext, 'after'>, backend
   const database = await createFreshDatabase(backend);
   context.after(() => database.drop());
   return database;
+}
+
+/** `pool`, except that the first commit after a statement containing `sql` succeeds but is reported as failed. */
+export function losingCommitAfter(pool: Pool, sql: string): Pool {
+  let state: 'waiting' | 'seen' | 'lost' = 'waiting';
+  return {
+    query: pool.query.bind(pool),
+    connect: async () => {
+      const client = await pool.connect();
+      return {
+        release: (destroy?: boolean) => client.release(destroy),
+        query: async (text: string, values?: unknown[]) => {
+          const result = await client.query(text, values);
+          if (state === 'waiting' && text.includes(sql)) state = 'seen';
+          if (state === 'seen' && text === 'COMMIT') {
+            state = 'lost';
+            throw new Error('the answer to COMMIT was lost');
+          }
+          return result;
+        },
+      };
+    },
+  } as unknown as Pool;
 }
 
 /**

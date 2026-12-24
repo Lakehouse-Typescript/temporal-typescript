@@ -45,3 +45,18 @@ test('namespace access permits SDK discovery and system roles remain cluster sco
   assert.equal(defaultAuthorize(claims, workflowTarget('GetSearchAttributes', 'billing')), false);
   assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'admin' }, workflowTarget('RegisterNamespace', '')), true);
 });
+
+test('ingress to a Nexus endpoint without a namespace needs the system worker role', () => {
+  const target: AuthorizationTarget = {
+    ...workflowTarget('pollNexusTaskQueue', ''), apiName: 'Nexus', request: { endpointId: 'e', service: 's', operation: 'o' },
+  };
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'worker' }, target), true);
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'admin' }, target), true);
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'read' }, target), false);
+  assert.equal(defaultAuthorize({ namespaceRoles: { orders: 'admin', '': 'admin' } }, target), false);
+  // An endpoint with a worker target still needs a role in that namespace.
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'admin' }, { ...target, namespace: 'orders' }), false);
+  assert.equal(defaultAuthorize({ namespaceRoles: { orders: 'worker' } }, { ...target, namespace: 'orders' }), true);
+  // The same method called over gRPC without a namespace is not Nexus ingress.
+  assert.equal(defaultAuthorize({ namespaceRoles: {}, systemRole: 'admin' }, workflowTarget('pollNexusTaskQueue', '')), false);
+});

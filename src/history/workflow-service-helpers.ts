@@ -1,4 +1,5 @@
 import { status } from '@grpc/grpc-js';
+import { syntheticWorkflowTypes } from '../chasm/archetypes.js';
 import type { WorkflowKey, WorkflowStatus } from '../domain.js';
 import { RpcError } from '../transport/grpc.js';
 import { validateVisibilityQueryLength, VisibilityQueryError } from '../visibility-query.js';
@@ -38,6 +39,15 @@ export function decodeMessage<T>(codec: ProtobufMessageCodec, data: Uint8Array):
 export function required(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new RpcError(status.INVALID_ARGUMENT, `${field} is required`);
   return value;
+}
+
+/** The workflow type of a client's start request, which cannot be one the server stores its own executions under. */
+export function requiredWorkflowType(type: { name?: string | null } | null | undefined, field: string): string {
+  const name = required(type?.name, `${field}.name`);
+  if (Object.values<string>(syntheticWorkflowTypes).includes(name)) {
+    throw new RpcError(status.INVALID_ARGUMENT, `${field}.name ${name} is reserved for the server`);
+  }
+  return name;
 }
 
 export function validatePolicyValue(value: unknown, field: string, defaultValue: number, validValues: readonly number[]): number {

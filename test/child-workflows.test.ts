@@ -572,3 +572,52 @@ test('parent close policy ABANDON leaves the child running and able to complete'
     assert.equal((await driver.historyNames('parent', parentRunId)).at(-1), 'WORKFLOW_EXECUTION_COMPLETED');
   });
 });
+
+for (const [name, options] of [
+  ['a workflow retry', { retryPolicy: { initialInterval: seconds(0.001), maximumAttempts: 3 } }],
+  ['a cron schedule', { cronSchedule: '@every 1s' }],
+] as const) {
+  test(`the parent close policy applies when ${name} replaces the failed parent run`, async () => {
+    await withDriver(NAMESPACE, async driver => {
+      const runId = await driver.start('replaced-parent', options);
+      const deadline = Date.now() + 15_000;
+      let task: RpcResponse | undefined;
+      while (!task && Date.now() < deadline) {
+        await driver.harness.service.processDueTimers();
+        task = await driver.pollWorkflowTaskOrNone('replaced-parent-queue');
+      }
+      assert.ok(task);
+      await driver.completeWorkflowTask(task, [
+        command.startChild('orphan', { parentClosePolicy: ParentClosePolicy.PARENT_CLOSE_POLICY_TERMINATE }),
+      ]);
+      await drain(driver);
+      await driver.completeWorkflowTask(await driver.pollWorkflowTask('replaced-parent-queue'), [command.failWorkflow('boom')]);
+      await drain(driver);
+      assert.equal((await driver.historyNames('replaced-parent', runId)).at(-1), 'WORKFLOW_EXECUTION_FAILED');
+      assert.equal((await driver.describe('orphan')).workflowExecutionInfo.status,
+        WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED);
+    });
+  });
+}
+
+test('a workflow cannot signal or cancel its own workflow ID', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const { runId } = await driver.startAndComplete('self', [
+      command.signalExternal('self', 'to-myself'), command.cancelExternal('self'),
+    ]);
+    await drain(driver);
+    const events = await driver.history('self', runId);
+    const names = eventNames(events);
+    assert.ok(!names.includes('WORKFLOW_EXECUTION_SIGNALED') && !names.includes('WORKFLOW_EXECUTION_CANCEL_REQUESTED'));
+    const causes = events.flatMap(event => {
+      const attributes = event.signalExternalWorkflowExecutionFailedEventAttributes ??
+        event.requestCancelExternalWorkflowExecutionFailedEventAttributes;
+      return attributes ? [attributes.cause] : [];
+    });
+    assert.deepEqual(causes, [
+      enums.SignalExternalWorkflowExecutionFailedCause
+        .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND,
+      CancelExternalFailedCause.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND,
+    ]);
+  });
+});

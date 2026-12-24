@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
 import { temporal } from '../../temporal-proto.js';
 import { BufferedWorkflowSignalIndex } from '../buffered-workflow-signal-index.js';
-import type { NewTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
+import type { NamespaceRecord, NewTask, WorkflowKey, WorkflowRecord } from '../../domain.js';
 import type { TaskInvalidation } from '../../persistence/store.js';
 import {
   decodeHistoryEvent,
@@ -24,7 +24,6 @@ import {
   EventType,
   historyEvent,
   historyEventId,
-  historyEventsWithIds,
 } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import type { Long } from '../../transport/proto-types.js';
@@ -35,9 +34,9 @@ import {
   type ExternalWorkflowRequestSource,
   PendingActivityState,
   RetryState,
-  WorkflowTaskFailedCause,
   effectiveWorkflowRunTimeout,
-  historyState,
+  activityScheduledAt,
+  forceCloseEvents,
   validateTaskPriority,
   validateWorkflowPayloadSize,
   workflowPriorityFromHistory,
@@ -388,10 +387,20 @@ export class WorkflowControl {
     autoResetOptions?: { expectedCurrentRunId: string; invalidateCurrentTask: TaskInvalidation },
   ): Promise<unknown> {
     const namespace = await this.host.getNamespaceAsync(request.namespace);
-    const workflowExecution = request.workflowExecution;
-    if (!workflowExecution) throw new RpcError(status.INVALID_ARGUMENT, 'workflowExecution is required');
-    const workflowId = required(workflowExecution.workflowId, 'workflowExecution.workflowId');
-    const baseRunId = String(workflowExecution.runId ?? '');
+    if (!request.workflowExecution) throw new RpcError(status.INVALID_ARGUMENT, 'workflowExecution is required');
+    const workflowId = required(request.workflowExecution.workflowId, 'workflowExecution.workflowId');
+    // A signal buffered while this builds the new run would be in neither run (see WorkflowWriteSerializer).
+    return this.host.workflowWrites.run({ namespaceId: namespace.id, workflowId }, () =>
+      this.resetResolvedWorkflowExecution(namespace, workflowId, request, autoResetOptions));
+  }
+
+  private async resetResolvedWorkflowExecution(
+    namespace: NamespaceRecord,
+    workflowId: string,
+    request: ApiRequest<Temporal.api.workflowservice.v1.IResetWorkflowExecutionRequest>,
+    autoResetOptions?: { expectedCurrentRunId: string; invalidateCurrentTask: TaskInvalidation },
+  ): Promise<unknown> {
+    const baseRunId = String(request.workflowExecution?.runId ?? '');
     const resetRequestId = String(request.requestId ?? '');
     const storageRequestId = resetRequestId ? `reset:${resetRequestId}` : randomUUID();
     const previousResetRun = async () => resetRequestId
@@ -447,6 +456,9 @@ export class WorkflowControl {
     }
     const currentKey = current ? this.host.key(current) : undefined;
     const currentHistory = currentKey ? await this.host.asyncStore.listHistory(currentKey) : [];
+    const currentCloseEvents = current && currentKey && isOpenWorkflow(current.status)
+      ? forceCloseEvents(currentHistory, await this.host.asyncStore.listBufferedWorkflowEvents(currentKey), current.nextEventId)
+      : [];
     const resetReapplicationEventTypes = new Set([
       EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
       EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
@@ -467,9 +479,9 @@ export class WorkflowControl {
       EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
       EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
     ]);
-    const reapplicationHistory = baseHistory.filter(data =>
-      historyEventId(data) >= finishEventId && resetReapplicationEventTypes.has(historyEventType(data)),
-    );
+    // Reapplying covers the events buffered in the current run, which are written when the reset closes that run.
+    const reapplicationHistory = [...baseHistory, ...(base.runId === current?.runId ? currentCloseEvents : [])]
+      .filter(data => historyEventId(data) >= finishEventId && resetReapplicationEventTypes.has(historyEventType(data)));
     const visitedRunIds = new Set([base.runId]);
     let continuedRunId = this.workflowContinuationRunId(baseHistory);
     while (continuedRunId && !visitedRunIds.has(continuedRunId)) {
@@ -479,7 +491,7 @@ export class WorkflowControl {
         : await this.host.asyncStore.getWorkflow({ namespaceId: namespace.id, workflowId, runId: continuedRunId });
       if (!continuedRun) break;
       const continuedHistory = current?.runId === continuedRunId
-        ? currentHistory
+        ? [...currentHistory, ...currentCloseEvents]
         : await this.host.asyncStore.listHistory(this.host.key(continuedRun));
       reapplicationHistory.push(...continuedHistory.filter(data =>
         resetReapplicationEventTypes.has(historyEventType(data)),
@@ -595,7 +607,7 @@ export class WorkflowControl {
           scheduledEventId: scheduledId,
           triggerEventId: scheduledId,
           timeoutType,
-          availableAt: timestampMilliseconds(decodeHistoryEvent(activityEvent).eventTime) + timeoutMs,
+          availableAt: activityScheduledAt(events, activityEvent) + timeoutMs,
         });
       }
       const scheduleToStartMs = durationMilliseconds(attrs.scheduleToStartTimeout);
@@ -967,10 +979,12 @@ export class WorkflowControl {
       availableAt: executionExpiration,
     });
 
-    const currentEvents = current && isOpenWorkflow(current.status) ? [historyEvent(current.nextEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
-      reason: request.reason ?? 'Workflow reset',
-      identity: request.identity ?? 'history-service',
-    })] : [];
+    const currentEvents = current && isOpenWorkflow(current.status) ? [...currentCloseEvents, historyEvent(
+      current.nextEventId + currentCloseEvents.length,
+      EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
+        reason: request.reason ?? 'Workflow reset',
+        identity: request.identity ?? 'history-service',
+      })] : [];
     const currentCloseTasks = current && isOpenWorkflow(current.status)
       ? await this.host.workflowCloseActivityWorkerCommandTasks(current)
       : [];
@@ -1054,24 +1068,9 @@ export class WorkflowControl {
         throw new RpcError(status.NOT_FOUND, 'workflow execution not found');
       }
     }
-    // As in Temporal (workflow.TerminateWorkflow): a started workflow task is failed with
-    // FORCE_CLOSE_COMMAND in the same batch, before the termination.
-    const events: Uint8Array[] = [];
-    if (historyState(history) === 'started') {
-      const startedTaskEvent = history.filter(data =>
-        historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED).at(-1);
-      if (startedTaskEvent) {
-        events.push(historyEvent(record.nextEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED, 'workflowTaskFailedEventAttributes', {
-          scheduledEventId: Number(eventAttributes(startedTaskEvent, 'workflowTaskStartedEventAttributes')?.scheduledEventId ?? 0),
-          startedEventId: historyEventId(startedTaskEvent),
-          cause: WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND,
-          identity: 'history-service',
-        }));
-      }
-    }
-    const bufferedWorkflowEvents = await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record));
-    const bufferedEventId = record.nextEventId + events.length;
-    events.push(...historyEventsWithIds(bufferedWorkflowEvents, bufferedEventId));
+    const events = forceCloseEvents(
+      history, await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record)), record.nextEventId,
+    );
     events.push(historyEvent(record.nextEventId + events.length, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 'workflowExecutionTerminatedEventAttributes', {
       reason: request.reason ?? '',
       details: request.details,

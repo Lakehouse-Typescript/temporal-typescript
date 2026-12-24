@@ -324,12 +324,19 @@ export function matchingTaskFairnessWeight(value: number): number {
 }
 
 /**
- * Virtual time of one priority's fairness round: the earliest virtual START among the fairness keys with
- * recent state (stored virtual finish less one stride, 1 / weight). New keys use this time when they first
- * receive a turn, while retaining their first stride during the beginning of a round.
+ * Fairness key under which the lease paths store the virtual time of a priority, next to the state of its
+ * keys. It is longer than the 64 bytes a task's own fairness key may have.
+ */
+export const matchingTaskFairnessVirtualTimeKey = `virtual-time:${'-'.repeat(64)}`;
+
+/**
+ * Virtual time of one priority's fairness round: the virtual finish of the task served last, which the
+ * lease paths store. State without it (written by an older version) falls back to the earliest virtual
+ * START among the fairness keys with recent state (stored virtual finish less one stride, 1 / weight).
  */
 export function matchingTaskFairnessVirtualTime(
   candidates: Iterable<{ hasFairnessState: boolean; virtualFinish: number; weight: number }>,
+  storedVirtualTime = 0,
 ): number {
   let virtualTime: number | undefined;
   for (const candidate of candidates) {
@@ -337,20 +344,19 @@ export function matchingTaskFairnessVirtualTime(
     const start = candidate.virtualFinish - 1 / candidate.weight;
     virtualTime = virtualTime === undefined ? start : Math.min(virtualTime, start);
   }
-  return Math.max(0, virtualTime ?? 0);
+  return Math.max(0, storedVirtualTime, virtualTime ?? 0);
 }
 
-/** Give an unserved key a stable first finish while the current round is young. */
+/**
+ * Virtual finish of a key's next task: one stride after its previous one, but never before the virtual
+ * time, so a key that was new or idle joins the current round instead of catching up on earlier ones.
+ */
 export function matchingTaskFairnessFinish(
   activeVirtualTime: number,
-  candidate: { hasFairnessState: boolean; virtualFinish: number; weight: number; initialVirtualFinishOffset: number },
-  fairnessEnabled: boolean,
+  candidate: { virtualFinish: number; weight: number; initialVirtualFinishOffset?: number },
 ): number {
-  const stride = 1 / candidate.weight;
-  if (fairnessEnabled && !candidate.hasFairnessState) {
-    return Math.max(activeVirtualTime, stride) + candidate.initialVirtualFinishOffset;
-  }
-  return Math.max(activeVirtualTime, candidate.virtualFinish) + candidate.initialVirtualFinishOffset + stride;
+  return Math.max(activeVirtualTime, candidate.virtualFinish + 1 / candidate.weight) +
+    (candidate.initialVirtualFinishOffset ?? 0);
 }
 
 export function matchingTaskQueueType(kind: MatchingTaskKind): number {
@@ -487,7 +493,8 @@ export interface MatchingTaskStore {
   listCandidatePage?(query: MatchingTaskCandidatePageQuery): MatchingTaskCandidatePage | Promise<MatchingTaskCandidatePage>;
   listTaskQueueTasks(query: MatchingTaskQueueQuery): MatchingTaskQueueRecord[] | Promise<MatchingTaskQueueRecord[]>;
   leaseTask(options: MatchingTaskLeaseOptions): LeasedTask | undefined | Promise<LeasedTask | undefined>;
-  completeTask(taskId: string): void | Promise<void>;
+  /** Deletes a task; with a task token, only while the task still holds that lease. */
+  completeTask(taskId: string, taskToken?: string): void | Promise<void>;
   releaseTask(taskId: string, taskToken: string): void | Promise<void>;
 }
 

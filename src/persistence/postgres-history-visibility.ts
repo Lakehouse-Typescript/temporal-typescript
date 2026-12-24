@@ -46,7 +46,7 @@ import type {
   WorkflowVisibilityProjectionClaimResult,
   WorkflowVisibilityProjectionOutboxItem,
 } from './store.js';
-import { type WorkflowRow, workflowRecord } from './postgres-history-rows.js';
+import { integerColumnParameter, type WorkflowRow, workflowRecord } from './postgres-history-rows.js';
 import type { PostgresHistoryStoreHost } from './postgres-history-store-host.js';
 import {
   sameVersioningSearchAttributeLimits,
@@ -67,6 +67,7 @@ export function postgresWorkflowFilterSql(
     values.push(value);
     return '$' + values.length;
   };
+  const columnParameter = (value: unknown): string => integerColumnParameter(parameter(value), value);
   const alias = 'executions';
   const searchAttributeTable = archived ? 'archived_workflow_search_attribute_values' : 'workflow_search_attribute_values';
   if (namespaceId !== undefined) predicates.push(alias + '.namespace_id = ' + parameter(namespaceId));
@@ -81,10 +82,10 @@ export function postgresWorkflowFilterSql(
   if (filter.runId !== undefined) predicates.push(alias + '.run_id = ' + parameter(filter.runId));
   if (filter.workflowType !== undefined) predicates.push(alias + '.workflow_type = ' + parameter(filter.workflowType));
   if (filter.taskQueue !== undefined) predicates.push(alias + '.task_queue = ' + parameter(filter.taskQueue));
-  if (filter.startTimeAfter !== undefined) predicates.push(alias + '.start_time >= ' + parameter(filter.startTimeAfter));
-  if (filter.startTimeBefore !== undefined) predicates.push(alias + '.start_time <= ' + parameter(filter.startTimeBefore));
-  if (filter.closeTimeAfter !== undefined) predicates.push(alias + '.close_time >= ' + parameter(filter.closeTimeAfter));
-  if (filter.closeTimeBefore !== undefined) predicates.push(alias + '.close_time <= ' + parameter(filter.closeTimeBefore));
+  if (filter.startTimeAfter !== undefined) predicates.push(alias + '.start_time >= ' + columnParameter(filter.startTimeAfter));
+  if (filter.startTimeBefore !== undefined) predicates.push(alias + '.start_time <= ' + columnParameter(filter.startTimeBefore));
+  if (filter.closeTimeAfter !== undefined) predicates.push(alias + '.close_time >= ' + columnParameter(filter.closeTimeAfter));
+  if (filter.closeTimeBefore !== undefined) predicates.push(alias + '.close_time <= ' + columnParameter(filter.closeTimeBefore));
 
   const directColumns: Record<string, string> = {
     WorkflowId: alias + '.workflow_id',
@@ -126,18 +127,18 @@ export function postgresWorkflowFilterSql(
         operator === '<' || operator === '<=' || operator === '>' || operator === '>=')
         ? postgresOrdinalText(column) : column;
       if (operator === 'BETWEEN') {
-        return comparisonColumn + ' BETWEEN ' + parameter(expression.values[0]) + ' AND ' + parameter(expression.values[1]);
+        return comparisonColumn + ' BETWEEN ' + columnParameter(expression.values[0]) + ' AND ' + columnParameter(expression.values[1]);
       }
       if (operator === 'IN' || operator === 'NOT IN') {
         if (expression.values.length === 0) return operator === 'IN' ? 'FALSE' : 'TRUE';
-        return comparisonColumn + ' ' + operator + ' (' + expression.values.map(parameter).join(', ') + ')';
+        return comparisonColumn + ' ' + operator + ' (' + expression.values.map(columnParameter).join(', ') + ')';
       }
       if (operator === 'STARTS_WITH' || operator === 'NOT STARTS_WITH') {
         const prefix = String(expression.values[0] ?? '');
         const matches = 'left((' + comparisonColumn + ')::text, char_length(' + parameter(prefix) + ')) = ' + parameter(prefix);
         return operator === 'STARTS_WITH' ? matches : '(' + column + ' IS NOT NULL AND NOT (' + matches + '))';
       }
-      const comparison = comparisonColumn + ' ' + operator + ' ' + parameter(expression.values[0]);
+      const comparison = comparisonColumn + ' ' + operator + ' ' + columnParameter(expression.values[0]);
       return operator === '!=' ? '(' + column + ' IS NOT NULL AND ' + comparison + ')' : comparison;
     }
     const base = 'attribute_values.namespace_id = ' + alias + '.namespace_id AND ' +

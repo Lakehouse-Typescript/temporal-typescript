@@ -317,6 +317,49 @@ test('describeMutableState reports the start request ID as the execution\'s crea
   });
 });
 
+test('describeMutableState reports the sticky timeout and the attempt of a retried workflow task', async () => {
+  await withHarness(async harness => {
+    const { driver } = await registerWithDriver(harness, 'orders');
+    const runId = await driver.start('sticky-wf');
+    const describe = async () => (await harness.admin('describeMutableState', {
+      namespace: 'orders', execution: { workflowId: 'sticky-wf', runId },
+    })).databaseMutableState.executionInfo;
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask('sticky-wf-queue'), [], {
+      stickyAttributes: { workerTaskQueue: { name: 'host-1', kind: 2, normalName: 'sticky-wf-queue' }, scheduleToStartTimeout: { seconds: 7 } },
+    });
+    const sticky = await describe();
+    assert.equal(sticky.stickyTaskQueue, 'host-1');
+    assert.equal(Number(sticky.stickyScheduleToStartTimeout.seconds), 7);
+
+    await driver.start('retried-wf');
+    const task = await driver.pollWorkflowTask('retried-wf-queue');
+    await driver.rpc('respondWorkflowTaskFailed', { taskToken: task.taskToken, cause: 23, failure: { message: 'bug' } });
+    assert.equal((await driver.pollWorkflowTask('retried-wf-queue')).attempt, 2);
+    const retried = (await harness.admin('describeMutableState', {
+      namespace: 'orders', execution: { workflowId: 'retried-wf' },
+    })).databaseMutableState.executionInfo;
+    assert.equal(retried.workflowTaskAttempt, 2);
+  });
+});
+
+test('describeMutableState reports the first run\'s execution deadline for a retried run', async () => {
+  await withHarness(async harness => {
+    const { driver } = await registerWithDriver(harness, 'orders');
+    const deadline = async () => timestampMs((await harness.admin('describeMutableState', {
+      namespace: 'orders', execution: { workflowId: 'deadline-wf' },
+    })).databaseMutableState.executionInfo.workflowExecutionExpirationTime);
+    const firstRunId = await driver.start('deadline-wf', {
+      workflowExecutionTimeout: { seconds: 60 }, retryPolicy: { initialInterval: { nanos: 1_000_000 }, maximumAttempts: 2 },
+    });
+    const task = await driver.pollWorkflowTask('deadline-wf-queue');
+    const first = await deadline();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await driver.completeWorkflowTask(task, [command.failWorkflow('boom')]);
+    assert.notEqual((await driver.describe('deadline-wf')).workflowExecutionInfo.execution.runId, firstRunId);
+    assert.equal(await deadline(), first);
+  });
+});
+
 test('describeHistoryHost needs exactly one selector and locates the shard of an execution', async () => {
   await withHarness(async harness => {
     const { driver, namespaceId } = await registerWithDriver(harness, 'orders');

@@ -26,6 +26,7 @@ import {
   matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
+  matchingTaskFairnessVirtualTimeKey,
   matchingTaskFairnessWeight,
   matchingTaskKindsForQueueType,
   matchingTaskQueueType,
@@ -2151,7 +2152,9 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         const weight = fairnessEnabled
           ? matchingTaskFairnessWeight(Number(weightOverrides[fairnessKey] ?? row.fairness_weight ?? 1)) : 1;
         const priorityKey = row.priority_key;
-        fairnessStateKeys.set(JSON.stringify([priorityKey, fairnessKey]), { priorityKey, fairnessKey });
+        for (const stateKey of [fairnessKey, ...(fairnessEnabled ? [matchingTaskFairnessVirtualTimeKey] : [])]) {
+          fairnessStateKeys.set(JSON.stringify([priorityKey, stateKey]), { priorityKey, fairnessKey: stateKey });
+        }
         eligibleRows.push({ row, fairnessKey, leaseMs: Math.max(1_000, decision.leaseMs ?? options.leaseMs), weight });
       }
       const fairnessStates = new Map<string, { virtualFinish: number; updatedAt: number }>();
@@ -2195,9 +2198,11 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
         byPriority.set(priority, group);
       }
       for (const group of byPriority.values()) {
-        const activeVirtualTime = matchingTaskFairnessVirtualTime(group);
+        const stored = fairnessStates.get(JSON.stringify([group[0]!.row.priority_key, matchingTaskFairnessVirtualTimeKey]));
+        const activeVirtualTime = matchingTaskFairnessVirtualTime(group,
+          stored && stored.updatedAt >= fairnessStateNow - 60_000 ? stored.virtualFinish : undefined);
         for (const candidate of group) {
-          candidate.finish = matchingTaskFairnessFinish(activeVirtualTime, candidate, fairnessEnabled);
+          candidate.finish = matchingTaskFairnessFinish(activeVirtualTime, candidate);
         }
       }
       // Ties break on the effective fairness key: with fairness disabled every task shares the key '', so equal
@@ -2296,13 +2301,14 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
           taskId: selected.row.task_id,
         });
         await this.deleteTaskStateIndexes(selected.row);
-        await this.connection.execute(`INSERT INTO ts_matching_task_fairness_state_v2(
-            namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
-          options.namespaceId, options.taskQueue, options.taskQueueType, options.partitionId,
-          selected.row.priority_key, options.queueConfig.fairnessEnabled === true ? selected.row.fairness_key ?? '' : '',
-          selected.finish, BigInt(leaseNow),
-        ]);
+        for (const stateKey of [selected.fairnessKey, ...(fairnessEnabled ? [matchingTaskFairnessVirtualTimeKey] : [])]) {
+          await this.connection.execute(`INSERT INTO ts_matching_task_fairness_state_v2(
+              namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
+            options.namespaceId, options.taskQueue, options.taskQueueType, options.partitionId,
+            selected.row.priority_key, stateKey, selected.finish, BigInt(leaseNow),
+          ]);
+        }
         await this.writeTaskIndexes({ ...selected.row, state: 'leased', task_token: token,
           lease_owner: options.owner, lease_until: BigInt(leaseUntil), attempt });
         if (await this.isNamespaceDeleted(options.namespaceId)) {
@@ -2320,13 +2326,15 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
     }
   }
 
-  async completeTask(taskId: string): Promise<void> {
+  async completeTask(taskId: string, taskToken?: string): Promise<void> {
     this.assertOpen();
     let row = await this.getTaskById(taskId);
     if (!row) return;
     if (!row.deleted) {
+      if (taskToken !== undefined && row.task_token !== taskToken) return;
       const result = await this.connection.execute(`UPDATE ts_matching_tasks_by_id SET deleted = true
-        WHERE task_id = ? IF revision = ?`, [taskId, row.revision], this.connection.conditionalOptions());
+        WHERE task_id = ? IF revision = ?${taskToken === undefined ? '' : ' AND task_token = ?'}`,
+      [taskId, row.revision, ...(taskToken === undefined ? [] : [taskToken])], this.connection.conditionalOptions());
       if (!result.wasApplied()) {
         row = await this.getTaskById(taskId);
         if (!row?.deleted) return;

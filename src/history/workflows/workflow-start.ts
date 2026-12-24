@@ -34,6 +34,7 @@ import {
   historyEventType,
   isOpenWorkflow,
   required,
+  requiredWorkflowType,
   timestampMilliseconds,
   validateNonNegativeProtobufDuration,
   validatePolicyValue,
@@ -53,6 +54,7 @@ import {
   type WorkerDeploymentTarget,
   effectiveWorkflowRunTimeout,
   failureIsRetryable,
+  forceCloseEvents,
   isPositiveProtoDuration,
   normalizeProtoDuration,
   validateTaskPriority,
@@ -81,6 +83,7 @@ export type WorkflowStartsHost = Pick<WorkflowServiceHost,
   | 'workflowSessionBinding' | 'workflowTaskCompletionPagination'
   | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskPollResponse'
   | 'workflowTaskScheduledEvent' | 'workflowUpdateKey' | 'workflowUpdates' | 'workflowVersioningInheritance'
+  | 'workflowWrites'
 >;
 
 /** The StartWorkflowExecutionResponse a start returns. */
@@ -89,7 +92,28 @@ export interface WorkflowStartResponse {
   firstExecutionRunId: string;
   started: boolean;
   status: number;
+  link: Record<string, unknown>;
   eagerWorkflowTask?: Record<string, unknown>;
+}
+
+/** Deduplicates, per run, the start requests that a USE_EXISTING conflict policy attached to it. */
+const startAttachmentRequestType = 'workflow-start-attachment';
+
+/** Rejects the combinations Temporal rejects (validateWorkflowIdReusePolicy), whether or not a run exists. */
+function validateWorkflowIdPolicies(requestedConflictPolicy: unknown, reusePolicy: number): void {
+  const { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } = temporal.api.enums.v1;
+  const conflictPolicy = Number(requestedConflictPolicy ?? WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED);
+  if (conflictPolicy !== WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED &&
+    reusePolicy === WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING) {
+    throw new RpcError(status.INVALID_ARGUMENT, 'Invalid WorkflowIDReusePolicy: ' +
+      'WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy.');
+  }
+  if (conflictPolicy === WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING &&
+    reusePolicy === WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE) {
+    throw new RpcError(status.INVALID_ARGUMENT, 'Invalid WorkflowIDReusePolicy: ' +
+      'WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy ' +
+      'WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING');
+  }
 }
 
 type UpdateWorkflowExecutionRequest = ApiRequest<Temporal.api.workflowservice.v1.IUpdateWorkflowExecutionRequest>;
@@ -293,6 +317,13 @@ export class WorkflowStarts {
         reusePolicies.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING,
       ],
     );
+    // A child's start carries the policies its parent's command set, which Temporal does not check together.
+    if (!parent) validateWorkflowIdPolicies(request.workflowIdConflictPolicy, reusePolicy);
+    const onConflictOptions = request.onConflictOptions;
+    if (onConflictOptions?.attachCompletionCallbacks && !onConflictOptions.attachRequestId) {
+      throw new RpcError(status.INVALID_ARGUMENT,
+        'attaching request ID is required for attaching completion callbacks');
+    }
     const retryPolicy = this.host.workflowRetryPolicyWithDefaults(request.retryPolicy ?? undefined);
     request.searchAttributes = await this.host.mapSearchAttributePayloads(
       namespace.id, request.searchAttributes, 'to-field', 'searchAttributes',
@@ -351,7 +382,7 @@ export class WorkflowStarts {
     const initialSkippedDurationMs = durationMilliseconds(initialSkippedDuration);
     if (namespace.state !== 1) throw new RpcError(status.FAILED_PRECONDITION, `Namespace ${namespace.name} is deprecated`);
     const workflowId = required(request.workflowId, 'workflowId');
-    const workflowType = required(request.workflowType?.name, 'workflowType.name');
+    const workflowType = requiredWorkflowType(request.workflowType, 'workflowType');
     const taskQueue = required(request.taskQueue?.name, 'taskQueue.name');
     const reactivationCandidate = await this.host.validateWorkerDeploymentVersionOverrideAsync(
       namespace.id,
@@ -362,7 +393,7 @@ export class WorkflowStarts {
     const previousRequest = await this.host.asyncStore.getWorkflowByStartRequest(namespace.id, workflowId, requestId);
     // As in Temporal (respondToRetriedRequest), a retried start reports the run it started; a
     // signal-with-start retry signals the running run and reports started=false.
-    if (previousRequest) return this.workflowStartResponse(previousRequest, !initialSignal);
+    if (previousRequest) return this.workflowStartResponse(namespace.name, previousRequest, !initialSignal);
     const runId = randomUUID();
     const wallClockTime = Date.now();
     const testServiceState = this.host.enableTestServiceTimeSkipping
@@ -517,8 +548,12 @@ export class WorkflowStarts {
     try {
       for (let attempt = 0; attempt < 16; attempt += 1) {
         const duplicate = await this.host.asyncStore.getWorkflowByStartRequest(namespace.id, workflowId, requestId);
-        if (duplicate) return this.workflowStartResponse(duplicate, !initialSignal);
+        if (duplicate) return this.workflowStartResponse(namespace.name, duplicate, !initialSignal);
         const current = await this.host.asyncStore.getCurrentWorkflow(namespace.id, workflowId);
+        // As in Temporal, a retried request finds the run it was attached to, even one that has closed since.
+        if (current && onConflictOptions?.attachRequestId && await this.host.asyncStore.hasActivityExecutionRequest(
+          this.host.key(current), startAttachmentRequestType, requestId,
+        )) return this.workflowStartResponse(namespace.name, current, false, { attachedRequestId: requestId });
         if (current && isOpenWorkflow(current.status)) {
           if (conflictPolicy === conflictPolicies.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
             if (initialSignal) {
@@ -540,7 +575,11 @@ export class WorkflowStarts {
                 throw error;
               }
             }
-            return this.workflowStartResponse(current, false);
+            if (onConflictOptions && !await this.attachStartToRunningWorkflow(namespace.name, current, request, requestId)) {
+              continue;
+            }
+            return this.workflowStartResponse(namespace.name, current, false,
+              onConflictOptions?.attachRequestId ? { attachedRequestId: requestId } : {});
           }
           if (!terminateExisting) {
             throw await this.executionAlreadyStartedError(current, `Workflow ${workflowId} is already running`, 'workflow');
@@ -550,39 +589,45 @@ export class WorkflowStarts {
           );
 
           const currentKey = this.host.key(current);
-          const currentHistory = await this.host.asyncStore.listHistory(currentKey);
           this.validateInitialSignal(namespace.name, initialSignal);
-          const terminated = historyEvent(
-            current.nextEventId,
-            EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
-            'workflowExecutionTerminatedEventAttributes',
-            {
-              // As in Temporal (common.TerminateIfRunningReason / TerminateIfRunningDetailsTemplate).
-              reason: 'TerminateIfRunning WorkflowIdReusePolicy',
-              details: {
-                payloads: [{
-                  metadata: { encoding: Buffer.from('json/plain') },
-                  data: Buffer.from(JSON.stringify(`terminated by new runID: ${runId}`)),
-                }],
-              },
-              identity: 'history-service',
-              cause: 0,
-            },
-            startedAt,
-          );
           preRegisterInitialUpdate();
           try {
-            created = await this.host.asyncStore.terminateWorkflowAndStartSuccessor(
-              currentKey,
-              current.nextEventId,
-              [terminated],
-              [
-                ...await this.host.workflowCloseActivityWorkerCommandTasks(current, currentHistory),
-                ...this.host.childCloseTasks(current, currentHistory),
-                ...this.host.parentCloseTasks(current, currentHistory),
-              ],
-              startInput,
-            );
+            // A signal buffered between these reads and the commit would be lost (see WorkflowWriteSerializer).
+            created = await this.host.workflowWrites.run(currentKey, async () => {
+              const currentHistory = await this.host.asyncStore.listHistory(currentKey);
+              const events = forceCloseEvents(
+                currentHistory, await this.host.asyncStore.listBufferedWorkflowEvents(currentKey), current.nextEventId,
+              );
+              events.push(historyEvent(
+                current.nextEventId + events.length,
+                EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+                'workflowExecutionTerminatedEventAttributes',
+                {
+                  // As in Temporal (common.TerminateIfRunningReason / TerminateIfRunningDetailsTemplate).
+                  reason: 'TerminateIfRunning WorkflowIdReusePolicy',
+                  details: {
+                    payloads: [{
+                      metadata: { encoding: Buffer.from('json/plain') },
+                      data: Buffer.from(JSON.stringify(`terminated by new runID: ${runId}`)),
+                    }],
+                  },
+                  identity: 'history-service',
+                  cause: 0,
+                },
+                startedAt,
+              ));
+              return this.host.asyncStore.terminateWorkflowAndStartSuccessor(
+                currentKey,
+                current.nextEventId,
+                events,
+                [
+                  ...await this.host.workflowCloseActivityWorkerCommandTasks(current, currentHistory),
+                  ...this.host.childCloseTasks(current, currentHistory),
+                  ...this.host.parentCloseTasks(current, currentHistory),
+                ],
+                startInput,
+              );
+            });
           } catch (error) {
             if (initialUpdateStorageKey) {
               try {
@@ -627,7 +672,7 @@ export class WorkflowStarts {
             .catch(() => undefined);
           if (duplicate) {
             clearInitialUpdate();
-            return this.workflowStartResponse(duplicate, !initialSignal);
+            return this.workflowStartResponse(namespace.name, duplicate, !initialSignal);
           }
           if (initialUpdateStorageKey) {
             try {
@@ -648,10 +693,54 @@ export class WorkflowStarts {
         parent: Boolean(parent),
         startDelayMs,
       });
-      return this.workflowStartResponse(record, true, eagerWorkflowTask, runId);
+      return this.workflowStartResponse(namespace.name, record, true, {
+        ...(eagerWorkflowTask ? { eagerWorkflowTask } : {}), firstExecutionRunId: runId,
+      });
     } finally {
       businessIdReuseReservation?.release();
     }
+  }
+
+  /**
+   * Applies the onConflictOptions of a USE_EXISTING start to the running workflow. As in Temporal, one
+   * WORKFLOW_EXECUTION_OPTIONS_UPDATED event carries the request ID, completion callbacks and links. Returns false when
+   * the run closed first, so that the start is decided again.
+   */
+  private async attachStartToRunningWorkflow(
+    namespaceName: string,
+    current: WorkflowRecord,
+    request: ApiRequest<Temporal.api.workflowservice.v1.IStartWorkflowExecutionRequest>,
+    requestId: string,
+  ): Promise<boolean> {
+    const { attachRequestId, attachCompletionCallbacks, attachLinks } = request.onConflictOptions ?? {};
+    const completionCallbacks = attachCompletionCallbacks ? request.completionCallbacks ?? [] : [];
+    const links = attachLinks ? request.links ?? [] : [];
+    if (!attachRequestId && links.length === 0) return true;
+    const key = this.host.key(current);
+    return this.host.workflowWrites.run(key, async () => {
+      for (let attempt = 0; attempt < 32; attempt += 1) {
+        const record = await this.host.asyncStore.getWorkflow(key);
+        if (!record || !isOpenWorkflow(record.status)) return false;
+        if (completionCallbacks.length > 0) {
+          this.host.callbacks.validateCompletionCallbacks(
+            completionCallbacks,
+            namespaceName,
+            (await this.host.asyncStore.listCallbackDeliveries(key)).length,
+            this.host.workflowTaskCompletionPaginationConfigProvider.workflowEnabledCallbackKindsForNamespace(namespaceName),
+          );
+        }
+        const event = historyEvent(record.nextEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+          'workflowExecutionOptionsUpdatedEventAttributes', {
+            ...(attachRequestId ? { attachedRequestId: requestId } : {}),
+            ...(completionCallbacks.length > 0 ? { attachedCompletionCallbacks: completionCallbacks } : {}),
+            identity: request.identity ?? '',
+          }, Date.now(), { links });
+        const result = await this.host.asyncStore.appendSignalHistory(key, record.nextEventId, [event], [], undefined,
+          attachRequestId ? { requestType: startAttachmentRequestType, requestId } : undefined);
+        if (result !== 'retry') return true;
+      }
+      throw new RpcError(status.ABORTED, 'Workflow changed while the start request was being attached to it');
+    });
   }
 
   async reserveWorkflowBusinessIdReuse(
@@ -761,20 +850,34 @@ export class WorkflowStarts {
   }
 
   private async workflowStartResponse(
+    namespaceName: string,
     record: WorkflowRecord,
     started: boolean,
-    eagerWorkflowTask?: Record<string, unknown>,
-    knownFirstRunId?: string,
+    options: { eagerWorkflowTask?: Record<string, unknown>; firstExecutionRunId?: string; attachedRequestId?: string } = {},
   ): Promise<WorkflowStartResponse> {
-    const startEvent = knownFirstRunId === undefined
+    const { eagerWorkflowTask, firstExecutionRunId, attachedRequestId } = options;
+    const startEvent = firstExecutionRunId === undefined
       ? await this.host.asyncStore.getHistoryEvent(this.host.key(record), 1)
       : undefined;
     const attributes = startEvent ? eventAttributes(startEvent, 'workflowExecutionStartedEventAttributes') : undefined;
     return {
       runId: record.runId,
-      firstExecutionRunId: knownFirstRunId ?? attributes?.firstExecutionRunId ?? record.runId,
+      firstExecutionRunId: firstExecutionRunId ?? attributes?.firstExecutionRunId ?? record.runId,
       started,
       status: workflowStatus(record.status),
+      // As in Temporal, the link names the event this request wrote, or else the start of the run it found.
+      link: {
+        workflowEvent: {
+          namespace: namespaceName,
+          workflowId: record.workflowId,
+          runId: record.runId,
+          ...(attachedRequestId ? {
+            requestIdRef: {
+              requestId: attachedRequestId, eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+            },
+          } : { eventRef: { eventId: 1, eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED } }),
+        },
+      },
       ...(eagerWorkflowTask ? { eagerWorkflowTask } : {}),
     };
   }
@@ -901,12 +1004,6 @@ export class WorkflowStarts {
       expiration = (firstRun?.startTime ?? record.startTime) + durationMilliseconds(executionTimeout);
     }
 
-    let priority = started?.priority;
-    for (const data of history) {
-      if (historyEventType(data) !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED) continue;
-      const attributes = eventAttributes(data, 'workflowExecutionOptionsUpdatedEventAttributes');
-      if (attributes?.priority !== undefined) priority = attributes.priority;
-    }
     const runId = randomUUID();
     const taskQueue = started?.taskQueue?.name ?? record.taskQueue;
     const workflowType = started?.workflowType?.name ?? record.workflowType;
@@ -958,7 +1055,7 @@ export class WorkflowStarts {
         searchAttributes: workflowSearchAttributesFromHistory(
           history, undefined, maximumSearchAttributeValueSizeBytes, maximumAutoResetPoints,
         ),
-        priority,
+        priority: workflowPriorityFromHistory(history),
         ...versioningEventAttributes,
         workerDeploymentName: this.host.workflowExecutionVersioningInfo(history, record.versioningRevisionNumber, record).deploymentVersion?.deploymentName ?? '',
         header: started?.header,
@@ -967,7 +1064,7 @@ export class WorkflowStarts {
           ? { propagatedNexusSerializationContext: started.propagatedNexusSerializationContext } : {}),
         timeSkippingConfig: timeSkipping.timeSkippingConfig,
         timeSkippingStatePropagation: timeSkipping.timeSkippingStatePropagation,
-      }, workflowStartTime);
+      }, workflowStartTime, { links: firstEvent ? decodeHistoryEvent(firstEvent).links ?? [] : [] });
     const nextRecord: WorkflowRecord = {
       ...key,
       workflowType,
@@ -1116,12 +1213,15 @@ export class WorkflowStarts {
       workerDeploymentName: this.host.workflowExecutionVersioningInfo(history, record.versioningRevisionNumber, record).deploymentVersion?.deploymentName ?? '',
       header: started?.header,
       identity: started?.identity ?? '',
+      priority: workflowPriorityFromHistory(history),
+      // The result of the last successful cron run, which this run inherited.
+      ...(started?.lastCompletionResult ? { lastCompletionResult: started.lastCompletionResult } : {}),
       ...(started?.propagatedNexusSerializationContext
         ? { propagatedNexusSerializationContext: started.propagatedNexusSerializationContext } : {}),
       timeSkippingConfig: timeSkipping.timeSkippingConfig,
       timeSkippingStatePropagation: timeSkipping.timeSkippingStatePropagation,
       ...(sessionInfo?.workerQueue ? { inheritedSessionInfo: sessionInfo } : {}),
-    }, startedAt);
+    }, startedAt, { links: firstEvent ? decodeHistoryEvent(firstEvent).links ?? [] : [] });
     const delayedFirstTask = delay > 0;
     const nextRecord: WorkflowRecord = {
       ...executionKey,
@@ -1212,7 +1312,9 @@ export class WorkflowStarts {
       autoResetLimits.namespaceRetentionMilliseconds,
     );
     const taskQueue = attrs.taskQueue?.name || started?.taskQueue?.name || record.taskQueue;
-    const workflowType = attrs.workflowType?.name || started?.workflowType?.name || record.workflowType;
+    const workflowType = requiredWorkflowType(
+      { name: attrs.workflowType?.name || started?.workflowType?.name || record.workflowType }, 'workflowType',
+    );
     validateIdentifierLength(workflowType, 'WorkflowType', 'workflowType');
     validateIdentifierLength(taskQueue, 'TaskQueue', 'taskQueue');
     const requestedWorkflowRunTimeout = normalizeProtoDuration(attrs.workflowRunTimeout, 'WorkflowRunTimeout');

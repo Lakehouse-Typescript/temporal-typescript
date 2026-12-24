@@ -31,6 +31,7 @@ import {
   workflowStartDelayTask,
   workflowRunTimeoutDeadline,
   standaloneActivityWorkflowType,
+  activityScheduledAt,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 
@@ -469,7 +470,7 @@ export class WorkflowTaskRefresh {
           taskQueue: '',
           scheduledEventId,
           timeoutType: 'activity-schedule-to-close',
-          availableAt: scheduledAt + (record.workflowType === standaloneActivityWorkflowType
+          availableAt: activityScheduledAt(history, scheduledEvent) + (record.workflowType === standaloneActivityWorkflowType
             ? durationMilliseconds(options.startDelay) : 0) + scheduleToCloseMs,
         });
         if (!activityRunning) {

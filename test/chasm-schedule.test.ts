@@ -228,3 +228,70 @@ test('CHASM schedule state validates identity, encoding, and task generation', a
   assert.equal(definition.validate!({ ...context, task: { ...task, transitionCount: task.transitionCount - 1 } }), false);
   assert.equal(definition.validate!({ ...context, task: { ...task, data: new TextEncoder().encode('invalid') } }), false);
 });
+
+test('schedule requests accept timestamps finer than a millisecond', async t => {
+  const { service, namespace, create, coordinator, worker, starts } = harness(t);
+  await create('precise');
+  const trigger = { seconds: Date.UTC(2026, 0, 1) / 1000, nanos: 123_456_789 };
+  await service.patchSchedule({ namespace: namespace.name, scheduleId: 'precise', requestId: 'trigger', patch: {
+    triggerImmediately: { scheduledTime: trigger },
+  } });
+  await service.patchSchedule({ namespace: namespace.name, scheduleId: 'precise', requestId: 'backfill', patch: {
+    backfillRequest: [{ startTime: { seconds: 10, nanos: 1 }, endTime: { seconds: 20, nanos: 999_999_999 } }],
+  } });
+  const record = (await coordinator.get(namespace.id, 'precise'))!;
+  const pending = JSON.parse(record.manualActionsData).pending as Record<string, unknown>[];
+  assert.equal(pending[0]!.scheduledTime, trigger.seconds * 1000 + 123);
+  assert.deepEqual([pending[1]!.startTime, pending[1]!.endTime], [10_000, 20_999]);
+  while (await worker.runOnce(record.nextActionTime!));
+  assert.equal(starts.length, 1);
+
+  const schedule = {
+    spec: { interval: [{ interval: { seconds: 10 } }] },
+    action: { startWorkflow: { workflowId: 'report', workflowType: { name: 'Report' }, taskQueue: { name: 'reports' } } },
+  };
+  await service.createSchedule({ namespace: namespace.name, scheduleId: 'initial', requestId: 'create', schedule, initialPatch: {
+    triggerImmediately: { scheduledTime: trigger },
+  } });
+  assert.deepEqual(await service.listScheduleMatchingTimes({ namespace: namespace.name, scheduleId: 'initial',
+    startTime: { seconds: 9, nanos: 1 }, endTime: { seconds: 20, nanos: 1 },
+  }), { startTime: [{ seconds: 10, nanos: 0 }, { seconds: 20, nanos: 0 }] });
+});
+
+test('a schedule is created with its initial patch or not at all, once per request ID', async t => {
+  const { service, namespace, coordinator, worker, starts } = harness(t);
+  const request = (scheduleId: string, requestId?: string, initialPatch?: object) => ({
+    namespace: namespace.name, scheduleId, ...(requestId === undefined ? {} : { requestId }), ...(initialPatch ? { initialPatch } : {}),
+    schedule: {
+      spec: {},
+      action: { startWorkflow: { workflowId: 'report', workflowType: { name: 'Report' }, taskQueue: { name: 'reports' } } },
+    },
+  });
+  for (const initialPatch of [
+    { backfillRequest: [{ startTime: { seconds: 10 } }] },
+    { backfillRequest: [{ startTime: { seconds: 20 }, endTime: { seconds: 10 } }] },
+    { triggerImmediately: { scheduledTime: { seconds: 1, nanos: -1 } } },
+  ]) {
+    await assert.rejects(service.createSchedule(request('invalid', 'create', initialPatch)), { code: status.INVALID_ARGUMENT });
+    assert.equal(await coordinator.get(namespace.id, 'invalid'), undefined);
+  }
+
+  const first = await service.createSchedule(request('nightly', 'create', { triggerImmediately: {} }));
+  assert.deepEqual(await service.createSchedule(request('nightly', 'create', { triggerImmediately: {} })), first);
+  while (await worker.runOnce((await coordinator.get(namespace.id, 'nightly'))!.nextActionTime ?? Date.now()));
+  assert.equal(starts.length, 1);
+  await service.createSchedule(request('nightly', 'create', { triggerImmediately: {} }));
+  const record = (await coordinator.get(namespace.id, 'nightly'))!;
+  assert.deepEqual([record.nextActionTime, record.actionCount], [null, 1], 'the retried request triggers nothing');
+  for (const requestId of ['another', undefined]) {
+    await assert.rejects(service.createSchedule(request('nightly', requestId)), { code: status.ALREADY_EXISTS });
+  }
+  await service.createSchedule(request('anonymous'));
+  await assert.rejects(service.createSchedule(request('anonymous')), { code: status.ALREADY_EXISTS });
+
+  await service.createSchedule(request('paused', 'create', { pause: 'later' }));
+  const paused = await service.describeSchedule({ namespace: namespace.name, scheduleId: 'paused' }) as {
+    schedule: { state: { paused: boolean; notes: string } };
+  };
+  assert.deepEqual([paused.schedule.state.paused, paused.schedule.state.notes], [true, 'later']);
+});

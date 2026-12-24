@@ -10,6 +10,7 @@ import {
 } from '../history/nexus-circuit-breaker.js';
 import { NexusRetryPolicyProvider, nexusRetryPolicyFromEnvironment } from '../history/nexus-retry-policy.js';
 import { WorkflowTaskCompletionPaginationConfigProvider } from '../history/workflow-task-completion-pagination.js';
+import { EnvironmentConfigError } from '../config/env.js';
 import type { NativeAsyncEventStore } from '../persistence/store.js';
 import { FrontendRateLimiter } from '../transport/frontend-rate-limiter.js';
 import type { PrometheusRpcMetrics } from '../transport/metrics.js';
@@ -40,6 +41,18 @@ export interface NexusSettings {
   nexusCircuitBreaker: NexusDestinationCircuitBreaker | undefined;
 }
 
+/** Loads a settings file and watches it for changes. A file that cannot be loaded at startup is a configuration error. */
+function watchSettingsFile(provider: { watch(filePath: string): void }, setting: string, filePath: string): void {
+  try {
+    provider.watch(filePath);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    // The YAML parser follows its first line with an excerpt of the file.
+    const cause = error.cause instanceof Error ? `: ${error.cause.message.split('\n', 1)[0]}` : '';
+    throw new EnvironmentConfigError(setting, `${setting} cannot be loaded from ${filePath}: ${error.message}${cause}`);
+  }
+}
+
 /**
  * Starts the settings file watchers. The Nexus providers exist only on roles with a History store; the dynamic
  * config file is watched on every role.
@@ -56,19 +69,22 @@ export function startDynamicSettings(
     : undefined;
   if (nexusRetryPolicyProvider) registerCleanup?.(() => nexusRetryPolicyProvider.close());
   const nexusRetryPolicyFile = config.nexus.retryPolicyFile;
-  if (nexusRetryPolicyProvider && nexusRetryPolicyFile) nexusRetryPolicyProvider.watch(nexusRetryPolicyFile);
+  if (nexusRetryPolicyProvider && nexusRetryPolicyFile) {
+    watchSettingsFile(nexusRetryPolicyProvider, 'TEMPORAL_NEXUS_RETRY_POLICY_FILE', nexusRetryPolicyFile);
+  }
   const nexusCircuitBreakerSettingsProvider = asyncStore
     ? new NexusCircuitBreakerSettingsProvider(nexusCircuitBreakerSettingsFromEnvironment())
     : undefined;
   if (nexusCircuitBreakerSettingsProvider) registerCleanup?.(() => nexusCircuitBreakerSettingsProvider.close());
   const dynamicConfigFilePath = config.dynamicConfigFilePath;
   if (dynamicConfigFilePath) {
-    dynamicConfig.provider.watch(dynamicConfigFilePath);
+    watchSettingsFile(dynamicConfig.provider, 'TEMPORAL_DYNAMIC_CONFIG_FILE_PATH', dynamicConfigFilePath);
   }
   dynamicConfig.businessIdReuseLimiter.initializeCacheSettings();
   const nexusCircuitBreakerSettingsFile = config.nexus.circuitBreakerSettingsFile;
   if (nexusCircuitBreakerSettingsProvider && nexusCircuitBreakerSettingsFile) {
-    nexusCircuitBreakerSettingsProvider.watch(nexusCircuitBreakerSettingsFile);
+    watchSettingsFile(nexusCircuitBreakerSettingsProvider, 'TEMPORAL_NEXUS_CIRCUIT_BREAKER_SETTINGS_FILE',
+      nexusCircuitBreakerSettingsFile);
   }
   const nexusCircuitBreaker = nexusCircuitBreakerSettingsProvider
     ? new NexusDestinationCircuitBreaker(

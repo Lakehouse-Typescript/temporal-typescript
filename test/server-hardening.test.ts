@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import {
   launchServer,
+  operatorClient,
   temporaryDataDirectory,
   workflowClient,
   type ServerProcess,
@@ -93,8 +96,28 @@ describe('server process hardening', () => {
     assert.notEqual(other.status, 429, 'other namespaces have their own budget');
   });
 
-  test('answers an in-flight long poll and exits 0 promptly on SIGTERM', async () => {
+  test('answers a request whose target is // without an internal error', async () => {
+    const { hostname, port } = new URL(server!.httpUrl);
+    const socket = connect(Number(port), hostname);
+    socket.end('GET // HTTP/1.1\r\nHost: temporal\r\nConnection: close\r\n\r\n');
+    let reply = '';
+    for await (const chunk of socket) reply += String(chunk);
+    assert.match(reply, /^HTTP\/1\.1 404 /);
+  });
+
+  test('answers an in-flight long poll and exits 0 promptly on SIGTERM, with idle connections open', async () => {
     const client = workflowClient(server!.frontendAddress);
+    // A load balancer or port scanner may open a connection and send nothing, or only part of a request.
+    const sockets: Socket[] = [];
+    for (const [url, bytes] of [
+      [server!.httpUrl, ''], [server!.httpUrl, 'POST /api/v1/namespaces HTTP/1.1\r\nHost:'], [server!.healthUrl, ''], [server!.metricsUrl, ''],
+    ] as const) {
+      const { hostname, port } = new URL(url);
+      const socket = connect(Number(port), hostname);
+      socket.on('error', () => undefined);
+      if (bytes) socket.write(bytes);
+      sockets.push(socket);
+    }
     const startedAt = Date.now();
     const poll = client.call('pollWorkflowTaskQueue', {
       namespace: 'hardening',
@@ -108,6 +131,40 @@ describe('server process hardening', () => {
     assert.ok(!('error' in response), `the poll completes instead of failing: ${String((response as { error?: unknown }).error)}`);
     assert.equal(response.value.taskToken?.length ?? 0, 0, 'an empty poll response tells the worker to poll again');
     assert.equal(await exitCode, 0, server!.output().slice(-2_000));
+    for (const socket of sockets) socket.destroy();
     assert.ok(Date.now() - startedAt < 30_000, 'shutdown does not wait for the 50 s poll timeout');
   });
+});
+
+test('an authorization provider sees the namespace of a request that gives only its ID', async () => {
+  const data = temporaryDataDirectory();
+  const authModule = join(data.path, 'auth.mjs');
+  writeFileSync(authModule, `export const registerAuthorization = registry => registry.register({
+    authenticate: () => ({ namespaceRoles: {} }),
+    authorize: (_claims, target) => target.methodName !== 'deleteNamespace' || target.namespace === 'doomed',
+  });`);
+  let server: ServerProcess | undefined;
+  try {
+    server = await launchServer({
+      dataDirectory: data.path,
+      environment: { ...sqliteEnvironment(data.path), TEMPORAL_AUTH_MODULES: authModule },
+    });
+    const workflows = workflowClient(server.frontendAddress);
+    const operator = operatorClient(server.frontendAddress);
+    const namespaceId = async (namespace: string): Promise<string> => {
+      const { namespaceInfo } = await workflows.call('describeNamespace', { namespace }) as unknown as { namespaceInfo: { id: string } };
+      return namespaceInfo.id;
+    };
+    try {
+      await workflows.call('registerNamespace', { namespace: 'doomed', workflowExecutionRetentionPeriod: { seconds: 86_400 } });
+      await operator.call('deleteNamespace', { namespaceId: await namespaceId('doomed') });
+      await assert.rejects(operator.call('deleteNamespace', { namespaceId: await namespaceId('default') }), /PERMISSION_DENIED/);
+    } finally {
+      workflows.close();
+      operator.close();
+    }
+  } finally {
+    await server?.stop();
+    data.remove();
+  }
 });

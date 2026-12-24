@@ -1,3 +1,4 @@
+import type { temporal as Temporal } from '@temporalio/proto';
 import { temporal } from '../temporal-proto.js';
 import type { ChasmExecutionKey, WorkerDeploymentVersionRecord } from '../domain.js';
 import type { NativeAsyncEventStore, WorkerDeploymentListCursor } from '../persistence/store.js';
@@ -78,8 +79,8 @@ function drainageValues(): typeof temporal.api.enums.v1.VersionDrainageStatus {
   return temporal.api.enums.v1.VersionDrainageStatus;
 }
 
-function decodeInfo(record: WorkerDeploymentVersionRecord): Record<string, any> {
-  return temporal.api.deployment.v1.WorkerDeploymentVersionInfo.decode(record.infoData) as Record<string, any>;
+function decodeInfo(record: WorkerDeploymentVersionRecord): Temporal.api.deployment.v1.IWorkerDeploymentVersionInfo {
+  return temporal.api.deployment.v1.WorkerDeploymentVersionInfo.decode(record.infoData);
 }
 
 function initialState(input: Record<string, unknown>): WorkerDeploymentVersionLifecycleState {
@@ -278,11 +279,12 @@ export class WorkerDeploymentVersionLifecycleService {
       for (;;) {
         const page = await this.store.listWorkerDeploymentsPage(namespace.id, 500, cursor);
         for (const deployment of page.records) {
-          const info = temporal.api.deployment.v1.WorkerDeploymentInfo.decode(deployment.infoData) as Record<string, any>;
-          const routing = (info.routingConfig ?? {}) as Record<string, any>;
-          const currentBuildId = String(routing.currentDeploymentVersion?.buildId ?? '');
-          const rampingBuildId = String(routing.rampingDeploymentVersion?.buildId ?? '');
-          const routingRevision = Number(routing.revisionNumber ?? 1);
+          const info: Temporal.api.deployment.v1.IWorkerDeploymentInfo =
+            temporal.api.deployment.v1.WorkerDeploymentInfo.decode(deployment.infoData);
+          const routing = info.routingConfig;
+          const currentBuildId = routing?.currentDeploymentVersion?.buildId ?? '';
+          const rampingBuildId = routing?.rampingDeploymentVersion?.buildId ?? '';
+          const routingRevision = Number(routing?.revisionNumber ?? 1);
           const versions = await this.store.listWorkerDeploymentVersions(namespace.id, deployment.name);
           for (const version of versions) {
             const versionInfo = decodeInfo(version);

@@ -33,10 +33,13 @@ import {
 } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import { hashPageRequestIdentity } from '../../transport/page-offset-token.js';
+import type { ProtoMessage } from '../../transport/proto-types.js';
 import { boundedPageSize } from '../../transport/page-size.js';
 import {
   durationSeconds,
   historyEventType,
+  isOpenWorkflow,
+  timestampMilliseconds,
   validateProtobufTimestamp,
   visibilityGroupByIndex,
   visibilityOrderByIndex,
@@ -70,9 +73,12 @@ import {
 } from '../workflow-execution-info.js';
 import {
   adminWorkflowExecutionStates,
+  effectiveWorkflowRunTimeout,
   standaloneActivityWorkflowType,
   workflowExecutionListReadConcurrency,
+  workflowPriorityFromHistory,
   workflowRootExecution,
+  workflowRunTimeoutDeadline,
   workflowStartedSerializationContext,
   workflowStatus,
 } from './workflow-service-support.js';
@@ -142,15 +148,18 @@ export class WorkflowVisibility {
     const executionTimeMs = record.executionTime ??
       record.startTime + durationMilliseconds(started?.firstWorkflowTaskBackoff);
     const lastScheduledTime = lastScheduled ? decodeHistoryEvent(lastScheduled).eventTime : undefined;
-    const [pending, pendingNexusOperations, callbacks] = await Promise.all([
+    const [pending, pendingNexusOperations, callbacks, bufferedEvents] = await Promise.all([
       pendingPromise, pendingNexusOperationsPromise, callbacksPromise,
+      isOpenWorkflow(record.status) ? this.host.asyncStore.listBufferedWorkflowEvents(key) : [],
     ]);
+    const requestIdInfos = this.requestIdInfos(record, history, bufferedEvents);
     return {
       executionConfig: {
-        taskQueue: { name: record.taskQueue },
+        taskQueue: { name: record.taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
         workflowExecutionTimeout: started?.workflowExecutionTimeout,
         workflowRunTimeout: started?.workflowRunTimeout,
         defaultWorkflowTaskTimeout: started?.workflowTaskTimeout,
+        userMetadata: startedEvent ? decodeHistoryEvent(startedEvent).userMetadata : undefined,
       },
       workflowExecutionInfo: {
         execution: { workflowId: record.workflowId, runId: record.runId },
@@ -178,6 +187,7 @@ export class WorkflowVisibility {
         ...(autoResetPoints.length ? { autoResetPoints: { points: autoResetPoints } } : {}),
         versioningInfo,
         workerDeploymentName: versioningInfo.deploymentVersion?.deploymentName ?? '',
+        priority: workflowPriorityFromHistory(history),
       },
       pendingActivities: pending,
       pendingChildren: this.host.pendingChildExecutions(history),
@@ -195,13 +205,62 @@ export class WorkflowVisibility {
       },
       callbacks,
       pendingNexusOperations,
-      ...(pauseInfo || propagatedNexusSerializationContext ? {
-        workflowExtendedInfo: {
-          ...(pauseInfo ? { pauseInfo } : {}),
-          ...(propagatedNexusSerializationContext ? { propagatedNexusSerializationContext } : {}),
-        },
-      } : {}),
+      workflowExtendedInfo: {
+        ...this.workflowLifetimeInfo(record, startedEvent),
+        cancelRequested: [...history, ...bufferedEvents]
+          .some(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED),
+        requestIdInfos,
+        ...(pauseInfo ? { pauseInfo } : {}),
+        ...(propagatedNexusSerializationContext ? { propagatedNexusSerializationContext } : {}),
+      },
     };
+  }
+
+  /** When the run started, was reset and will time out. A reset run keeps the start event of the run it was reset from. */
+  private workflowLifetimeInfo(
+    record: WorkflowRecord,
+    startedEvent: Uint8Array | undefined,
+  ): ProtoMessage<Temporal.api.workflow.v1.IWorkflowExecutionExtendedInfo> {
+    const event = startedEvent ? decodeHistoryEvent(startedEvent) : undefined;
+    const started = event?.workflowExecutionStartedEventAttributes;
+    if (!event || !started) return {};
+    const isReset = Boolean(started.originalExecutionRunId) && started.originalExecutionRunId !== record.runId;
+    const executionTimeoutMs = durationMilliseconds(started.workflowExecutionTimeout);
+    const executionExpiration = timestampMilliseconds(started.workflowExecutionExpirationTime) ||
+      (executionTimeoutMs > 0 ? timestampMilliseconds(event.eventTime) + executionTimeoutMs : 0);
+    const runExpiration = workflowRunTimeoutDeadline(
+      record.startTime, effectiveWorkflowRunTimeout(started.workflowRunTimeout, started.workflowExecutionTimeout),
+      isReset ? 0 : durationMilliseconds(started.firstWorkflowTaskBackoff), executionExpiration,
+    );
+    return {
+      originalStartTime: event.eventTime ?? null,
+      ...(isReset ? { lastResetTime: timestamp(record.startTime) } : {}),
+      ...(executionExpiration > 0 ? { executionExpirationTime: timestamp(executionExpiration) } : {}),
+      ...(runExpiration === undefined ? {} : { runExpirationTime: timestamp(runExpiration) }),
+    };
+  }
+
+  /** The start requests this run answers for: the one that created it and those attached to it since. */
+  private requestIdInfos(
+    record: WorkflowRecord,
+    history: readonly Uint8Array[],
+    bufferedEvents: readonly Uint8Array[],
+  ): Record<string, { eventType: number; eventId: number; buffered: boolean }> {
+    const infos = new Map<string, { eventType: number; eventId: number; buffered: boolean }>();
+    // A reset stores its request ID with a prefix (see WorkflowControl.resetWorkflowExecution).
+    const startRequestId = record.startRequestId?.replace(/^reset:/, '');
+    if (startRequestId) {
+      infos.set(startRequestId, { eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, eventId: 1, buffered: false });
+    }
+    for (const [events, buffered] of [[history, false], [bufferedEvents, true]] as const) {
+      for (const data of events) {
+        const eventType = historyEventType(data);
+        if (eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED) continue;
+        const requestId = eventAttributes(data, 'workflowExecutionOptionsUpdatedEventAttributes')?.attachedRequestId;
+        if (requestId) infos.set(requestId, { eventType, eventId: buffered ? 0 : historyEventId(data), buffered });
+      }
+    }
+    return Object.fromEntries(infos);
   }
 
   async pendingNexusOperations(history: Uint8Array[], key: WorkflowKey): Promise<Record<string, unknown>[]> {

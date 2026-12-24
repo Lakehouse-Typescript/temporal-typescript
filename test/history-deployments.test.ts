@@ -19,6 +19,7 @@ import {
   type WorkerVersioningRulesStore,
 } from '../src/history/deployments/worker-versioning-rules-service.js';
 import {
+  computeConfigWithUpdates,
   workerDeploymentInfoData,
   workerDeploymentRoutingConfig,
   workerDeploymentVersionInfoData,
@@ -178,8 +179,8 @@ test('setting the current version requires pollers, checks the conflict token an
   }) as RpcRequest;
   assert.deepEqual(response, { conflictToken: Buffer.from('2'), previousVersion: '' });
   const info = workerDeploymentInfoData(deployments.get('orders')!);
-  assert.equal(info.routingConfig.currentDeploymentVersion.buildId, 'v1');
-  assert.equal(Number(info.routingConfig.revisionNumber), 2);
+  assert.equal(info.routingConfig?.currentDeploymentVersion?.buildId, 'v1');
+  assert.equal(Number(info.routingConfig?.revisionNumber), 2);
   assert.equal(info.lastModifierIdentity, 'operator');
   assert.equal(workerDeploymentVersionInfoData(versions.get('orders\u0000v1')!).status,
     WorkerDeploymentVersionStatus.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT);
@@ -275,4 +276,23 @@ test('versioning rule updates are guarded by the conflict token and keep an unco
 
   const fetched = await service.getWorkerVersioningRules({ namespace: 'default', taskQueue: 'tq' }) as RpcRequest;
   assert.deepEqual(fetched.conflictToken, Buffer.from('1'));
+});
+
+test('compute config updates keep scaling groups named like JavaScript built-ins and leave the built-ins alone', () => {
+  const builtins = [Object.getOwnPropertyNames(Object.prototype).sort(), Object.getOwnPropertyNames(Object).sort()];
+  for (const name of ['__proto__', 'constructor', 'toString']) {
+    // As protobufjs decodes a map: every key, `__proto__` included, is an own property.
+    const updates = Object.fromEntries([[name, {
+      scalingGroup: { provider: { type: 'aws-ecs' } }, updateMask: { paths: ['provider'] },
+    }]]);
+    const config = computeConfigWithUpdates({}, updates, []);
+    assert.deepEqual(Object.entries(config.scalingGroups ?? {}), [[name, { provider: { type: 'aws-ecs' } }]]);
+    const updated = computeConfigWithUpdates(config, Object.fromEntries([[name, {
+      scalingGroup: { provider: { type: 'aws-lambda' } }, updateMask: { paths: ['provider.type'] },
+    }]]), []);
+    assert.deepEqual(Object.entries(updated.scalingGroups ?? {}), [[name, { provider: { type: 'aws-lambda' } }]]);
+    assert.deepEqual(computeConfigWithUpdates(updated, {}, [name]), { scalingGroups: {} });
+  }
+  assert.deepEqual(
+    [Object.getOwnPropertyNames(Object.prototype).sort(), Object.getOwnPropertyNames(Object).sort()], builtins);
 });

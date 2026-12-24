@@ -155,3 +155,22 @@ test('rejects unsupported per-instance settings before startup', async () => {
     config: { TEMPORAL_GRPC_TLS_CERT_FILE: 'certificate.pem' } as TemporalServerConfig,
   }), /Unsupported per-instance setting: TEMPORAL_GRPC_TLS_CERT_FILE/);
 });
+
+test('gRPC TLS variables set after the package was imported apply to the next start', { timeout: 90_000 }, async () => {
+  const { startTemporalServer } = await import('../src/index.js');
+  const directory = temporaryDataDirectory();
+  const config = configuration(await reserveServerAddresses(), directory.path);
+  const previous = process.env.TEMPORAL_GRPC_TLS_CA_FILE;
+  let server: TemporalServer | undefined;
+  try {
+    process.env.TEMPORAL_GRPC_TLS_CA_FILE = join(directory.path, 'missing.pem');
+    await assert.rejects(async () => { server = await startTemporalServer({ config }); }, /TEMPORAL_GRPC_TLS_CA_FILE cannot be read/);
+    delete process.env.TEMPORAL_GRPC_TLS_CA_FILE;
+    server = await startTemporalServer({ config });
+  } finally {
+    if (previous === undefined) delete process.env.TEMPORAL_GRPC_TLS_CA_FILE;
+    else process.env.TEMPORAL_GRPC_TLS_CA_FILE = previous;
+    await server?.close();
+    directory.remove();
+  }
+});

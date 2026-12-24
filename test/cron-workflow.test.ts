@@ -226,3 +226,47 @@ test('invalid Cron Workflows return Temporal validation errors', async () => {
     });
   });
 });
+
+test('retried and cron runs keep the priority, links and last completion result of the run before', async () => {
+  await withDriver('cron-retry-fields', async driver => {
+    const poll = async (taskQueue: string) => {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        await driver.harness.service.processDueTimers();
+        const task = await driver.pollWorkflowTaskOrNone(taskQueue);
+        if (task) return task;
+      }
+      return assert.fail(`no workflow task on ${taskQueue}`);
+    };
+    const started = async (workflowId: string) =>
+      (await driver.history(workflowId))[0]!.workflowExecutionStartedEventAttributes;
+    const retryPolicy = { initialInterval: seconds(0.001), maximumAttempts: 2 };
+
+    const priority = { priorityKey: 1, fairnessKey: 'k' };
+    const links = [{ workflowEvent: { namespace: 'n', workflowId: 'caller', runId: 'r' } }];
+    // An options update that sets no priority must not clear it.
+    const attach = (workflowId: string) => driver.startRaw(workflowId, {
+      workflowIdConflictPolicy: enums.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+      onConflictOptions: { attachRequestId: true },
+    });
+    await driver.start('prioritized', { retryPolicy, priority, links });
+    await attach('prioritized');
+    await driver.completeWorkflowTask(await poll('prioritized-queue'), [command.failWorkflow('boom')]);
+    const retried = await started('prioritized');
+    assert.equal(retried.attempt, 2);
+    assert.deepEqual([retried.priority.priorityKey, retried.priority.fairnessKey], [1, 'k']);
+    assert.equal((await driver.history('prioritized'))[0]!.links[0].workflowEvent.workflowId, 'caller');
+
+    await driver.start('cron', { retryPolicy, cronSchedule: '@every 1s', priority });
+    await attach('cron');
+    await driver.completeWorkflowTask(await poll('cron-queue'), [command.completeWorkflow('R1')]);
+    for (const expectedAttempt of [1, 2, 1]) {
+      const task = await poll('cron-queue');
+      const attributes = await started('cron');
+      assert.equal(attributes.attempt, expectedAttempt);
+      assert.equal(attributes.priority.fairnessKey, 'k');
+      assert.deepEqual(decodePayloads(attributes.lastCompletionResult), ['R1']);
+      await driver.completeWorkflowTask(task, [command.failWorkflow('boom')]);
+    }
+  });
+});

@@ -9,6 +9,7 @@ import {
   authenticateRequest,
   authorizationProviderFromEnvironment,
   authorizeServiceHandlers,
+  defaultAuthorize,
   isJwksUnavailableError,
   isLoopbackUrlHostname,
   type AuthorizationClaims,
@@ -152,6 +153,41 @@ describe('caller-type operator priority', () => {
     for (let index = 0; index < 50; index += 1) getBucket(`ns-${index}`, 10, performance.now());
     assert.ok(capped.namespaceBucketCount <= 5);
   });
+});
+
+test('a request that names its namespace by ID is authorized for the namespace with that ID', async () => {
+  const lookups: string[] = [];
+  const claims: { current: AuthorizationClaims | null } = { current: null };
+  const handlers = authorizeServiceHandlers({}, 'temporal.api.operatorservice.v1.OperatorService', {
+    deleteNamespace: ((_call: unknown, callback: sendUnaryData<unknown>) => callback(null, {})) as never,
+  }, { authenticate: () => claims.current, authorize: defaultAuthorize }, false, {
+    failedAuthenticationLimiter: null,
+    namespaceNameById: id => {
+      lookups.push(id);
+      return Promise.resolve(id === 'orders-id' ? 'orders' : undefined);
+    },
+  });
+  const answer = (caller: AuthorizationClaims | null, request: Record<string, unknown>): Promise<number> => {
+    claims.current = caller;
+    const call = {
+      request, metadata: new Metadata(), cancelled: false,
+      getDeadline: () => Date.now() + 5_000, getPeer: () => '127.0.0.1:1234',
+    };
+    return new Promise(resolve => {
+      (handlers.deleteNamespace as unknown as (c: unknown, cb: sendUnaryData<unknown>) => void)(call,
+        error => resolve((error as RpcError | null)?.code ?? status.OK));
+    });
+  };
+  const ordersAdmin: AuthorizationClaims = { namespaceRoles: { orders: 'admin' } };
+  assert.equal(await answer(ordersAdmin, { namespace: '', namespaceId: 'orders-id' }), status.OK);
+  assert.equal(await answer(ordersAdmin, { namespace: '', namespaceId: 'unknown-id' }), status.PERMISSION_DENIED);
+  assert.equal(await answer({ namespaceRoles: { orders: 'write' } }, { namespaceId: 'orders-id' }), status.PERMISSION_DENIED);
+  assert.equal(await answer({ namespaceRoles: { billing: 'admin' } }, { namespaceId: 'orders-id' }), status.PERMISSION_DENIED);
+  assert.equal(await answer({ namespaceRoles: {}, systemRole: 'admin' }, { namespaceId: 'orders-id' }), status.PERMISSION_DENIED);
+  lookups.length = 0;
+  assert.equal(await answer(null, { namespaceId: 'orders-id' }), status.UNAUTHENTICATED);
+  assert.equal(await answer(ordersAdmin, { namespace: 'billing', namespaceId: 'orders-id' }), status.PERMISSION_DENIED);
+  assert.deepEqual(lookups, [], 'an ID is looked up only for an authenticated caller and when no name is given');
 });
 
 describe('JWT provider against a local JWKS server', () => {

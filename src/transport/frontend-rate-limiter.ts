@@ -8,7 +8,13 @@ import {
 import { temporal } from '../temporal-proto.js';
 import { WorkflowTaskCompletionPaginationConfigProvider } from '../history/workflow-task-completion-pagination.js';
 import { MAX_NODE_TIMER_DELAY_MS } from '../timers.js';
-import { asServiceError, maxTemporalPayloadBytes, RpcError, validateIdentifierLength } from './grpc.js';
+import {
+  asServiceError,
+  maxTemporalPayloadBytes,
+  RpcError,
+  temporalPayloadLimitConfigured,
+  validateIdentifierLength,
+} from './grpc.js';
 import { authenticatedClaimsFromMetadata, isOperatorPrincipal } from './authorization.js';
 
 interface TokenBucket {
@@ -74,7 +80,9 @@ function validateTemporalPayloadSizes(value: unknown, seen = new WeakSet<object>
   }
   const fields = value as Record<string, unknown>;
   const payloadFields = Object.keys(fields);
-  const isPayload = payloadFields.length > 0 && payloadFields.every(field => field === 'data' || field === 'metadata');
+  // A payload decoded from gRPC always has externalPayloads; one built from REST JSON does not.
+  const isPayload = payloadFields.length > 0 && payloadFields.every(field => field === 'data' || field === 'metadata' ||
+    field === 'externalPayloads' && temporalPayloadLimitConfigured);
   if (isPayload && fields.data instanceof Uint8Array &&
     (fields.metadata === undefined || fields.metadata !== null && typeof fields.metadata === 'object')) {
     if (fields.data.byteLength > maxTemporalPayloadBytes) {

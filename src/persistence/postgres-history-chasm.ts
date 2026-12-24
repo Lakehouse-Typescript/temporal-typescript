@@ -44,6 +44,7 @@ import {
   chasmNodeRecord,
   type ChasmTaskRow,
   chasmTaskRecord,
+  integerColumnParameter,
   numberValue,
 } from './postgres-history-rows.js';
 import { postgresOrdinalText } from './postgres-string-order.js';
@@ -758,6 +759,7 @@ export class PostgresChasmStore {
       values.push(value);
       return `$${firstParameterNumber + values.length - 1}`;
     };
+    const columnParameter = (value: unknown): string => integerColumnParameter(parameter(value), value);
     const predicates = [
       `executions.namespace_id = ${parameter(filter.namespaceId)}`,
       `executions.archetype_id = ${parameter(filter.archetypeId)}`,
@@ -765,10 +767,10 @@ export class PostgresChasmStore {
     if (filter.businessId !== undefined) predicates.push(`executions.business_id = ${parameter(filter.businessId)}`);
     if (filter.runId !== undefined) predicates.push(`executions.run_id = ${parameter(filter.runId)}`);
     if (filter.state !== undefined) predicates.push(`executions.state = ${parameter(filter.state)}`);
-    if (filter.startTimeAfter !== undefined) predicates.push(`executions.start_time >= ${parameter(filter.startTimeAfter)}`);
-    if (filter.startTimeBefore !== undefined) predicates.push(`executions.start_time <= ${parameter(filter.startTimeBefore)}`);
-    if (filter.closeTimeAfter !== undefined) predicates.push(`executions.close_time >= ${parameter(filter.closeTimeAfter)}`);
-    if (filter.closeTimeBefore !== undefined) predicates.push(`executions.close_time <= ${parameter(filter.closeTimeBefore)}`);
+    if (filter.startTimeAfter !== undefined) predicates.push(`executions.start_time >= ${columnParameter(filter.startTimeAfter)}`);
+    if (filter.startTimeBefore !== undefined) predicates.push(`executions.start_time <= ${columnParameter(filter.startTimeBefore)}`);
+    if (filter.closeTimeAfter !== undefined) predicates.push(`executions.close_time >= ${columnParameter(filter.closeTimeAfter)}`);
+    if (filter.closeTimeBefore !== undefined) predicates.push(`executions.close_time <= ${columnParameter(filter.closeTimeBefore)}`);
     const directColumns: Record<string, string> = {
       BusinessId: 'executions.business_id',
       RunId: 'executions.run_id',
@@ -794,16 +796,16 @@ export class PostgresChasmStore {
         const comparisonColumn = isKeyword && (operator === 'BETWEEN' ||
           operator === '<' || operator === '<=' || operator === '>' || operator === '>=')
           ? postgresOrdinalText(column) : column;
-        if (operator === 'BETWEEN') return `${comparisonColumn} BETWEEN ${parameter(queryValues[0])} AND ${parameter(queryValues[1])}`;
+        if (operator === 'BETWEEN') return `${comparisonColumn} BETWEEN ${columnParameter(queryValues[0])} AND ${columnParameter(queryValues[1])}`;
         if (operator === 'IN' || operator === 'NOT IN') {
-          return `${column} ${operator} (${queryValues.map(parameter).join(', ')})`;
+          return `${column} ${operator} (${queryValues.map(columnParameter).join(', ')})`;
         }
         if (operator === 'STARTS_WITH' || operator === 'NOT STARTS_WITH') {
           const prefix = String(queryValues[0] ?? '');
           const matches = `left((${column})::text, char_length(${parameter(prefix)})) = ${parameter(prefix)}`;
           return operator === 'STARTS_WITH' ? matches : `(${column} IS NOT NULL AND NOT (${matches}))`;
         }
-        const comparison = `${comparisonColumn} ${operator} ${parameter(queryValues[0])}`;
+        const comparison = `${comparisonColumn} ${operator} ${columnParameter(queryValues[0])}`;
         return operator === '!=' ? `(${column} IS NOT NULL AND ${comparison})` : comparison;
       }
       const base = `attribute_values.namespace_id = executions.namespace_id

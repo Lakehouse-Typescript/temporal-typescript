@@ -391,13 +391,15 @@ test('an external endpoint task without a usable URL fails the operation with a 
 });
 
 test('an external endpoint start request carries the request ID and callback, and a 200 completes the operation', async () => {
+  const disposition = 'attachment; filename="café.txt"';
   const requests: { url: string; headers: Record<string, string | string[] | undefined>; body: string }[] = [];
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on('data', chunk => chunks.push(chunk as Buffer));
     request.on('end', () => {
       requests.push({ url: request.url ?? '', headers: request.headers, body: Buffer.concat(chunks).toString('utf8') });
-      response.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+      response.writeHead(200, { 'content-type': 'application/json', 'content-language': 'fr',
+        'content-disposition': disposition }).end('{"ok":true}');
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -407,7 +409,8 @@ test('an external endpoint start request carries the request ID and callback, an
       startedHistory()[0]!,
       historyEvent(2, EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED, 'nexusOperationScheduledEventAttributes', {
         endpoint: 'endpoint', endpointId: 'endpoint-id', service: 'svc', operation: 'op', requestId: 'request-1',
-        input: { metadata: { encoding: Buffer.from('json/plain') }, data: Buffer.from('{"in":1}') },
+        input: { metadata: { encoding: Buffer.from('unknown/nexus-content'), type: Buffer.from('application/json'),
+          language: Buffer.from('de'), disposition: Buffer.from(disposition) }, data: Buffer.from('{"in":1}') },
       }, Date.now()),
     ];
     const task = leasedTask({ kind: 'nexus-external', taskQueue: '' });
@@ -433,6 +436,8 @@ test('an external endpoint start request carries the request ID and callback, an
     assert.equal(requests[0]!.headers['nexus-request-id'], 'request-1');
     assert.equal(requests[0]!.headers['nexus-callback-token'], nexusCompletionToken(task.taskToken, 'request-1'));
     assert.equal(requests[0]!.headers['content-type'], 'application/json');
+    assert.equal(requests[0]!.headers['content-language'], 'de');
+    assert.equal(requests[0]!.headers['content-disposition'], Buffer.from(disposition).toString('latin1'));
     assert.equal(requests[0]!.body, '{"in":1}');
     assert.deepEqual(circuit.results, ['success:endpoint-id']);
     assert.deepEqual(writes[0]!.events.map(historyEventType), [
@@ -440,6 +445,9 @@ test('an external endpoint start request carries the request ID and callback, an
     ]);
     const completed = eventAttributes(writes[0]!.events[0]!, 'nexusOperationCompletedEventAttributes');
     assert.equal(Buffer.from(completed?.result?.data ?? []).toString('utf8'), '{"ok":true}');
+    assert.equal(Buffer.from(completed?.result?.metadata?.language ?? []).toString('utf8'), 'fr');
+    assert.deepEqual(Buffer.from(completed?.result?.metadata?.disposition ?? []), Buffer.from(disposition, 'latin1'));
+    assert.equal(Buffer.from(completed?.result?.metadata?.encoding ?? []).toString('utf8'), 'unknown/nexus-content');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
@@ -490,5 +498,97 @@ test('a start response that reports an unsuccessful operation records it as fail
     assert.ok(!writes[0]!.newTasks.some(newTask => newTask.kind === 'nexus'), `${label}: no retry is scheduled`);
     assert.equal(nexusOperationClosed(history, 2), true, label);
     assert.deepEqual(circuit.results, ['success:endpoint-id'], `${label}: the endpoint answered, so it counts as up`);
+  }
+});
+
+test('a timed-out Nexus operation records a timeout failure of the timeout that fired', async () => {
+  const TimeoutType = temporal.api.enums.v1.TimeoutType;
+  for (const [timeoutType, field, expected] of [
+    ['nexus-schedule-to-close', 'scheduleToCloseTimeout', TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE],
+    ['nexus-schedule-to-start', 'scheduleToStartTimeout', TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_START],
+    ['nexus-start-to-close', 'startToCloseTimeout', TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE],
+  ] as const) {
+    const history = [startedHistory()[0]!, historyEvent(2, EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+      'nexusOperationScheduledEventAttributes', {
+        endpoint: 'endpoint', endpointId: 'endpoint-id', service: 'svc', operation: 'op', requestId: 'request-1',
+        [field]: { seconds: 1 },
+      }, scheduledAt)];
+    if (timeoutType === 'nexus-start-to-close') {
+      history.push(historyEvent(3, EventType.EVENT_TYPE_NEXUS_OPERATION_STARTED, 'nexusOperationStartedEventAttributes', {
+        scheduledEventId: 2, operationToken: 'token', requestId: 'request-1',
+      }, scheduledAt));
+    }
+    const task = leasedTask({ kind: 'timeout', taskQueue: '', timeoutType });
+    const { store, writes } = fakeStore(history, { tasks: [task] });
+    const { service } = nexusService(store);
+    await service.processNexusTimeout(task, (await store.getWorkflow(key))!, history);
+    const failure = eventAttributes(writes[0]!.events[0]!, 'nexusOperationTimedOutEventAttributes')?.failure;
+    assert.equal(failure?.cause?.message, 'operation timed out', timeoutType);
+    assert.equal(failure?.cause?.timeoutFailureInfo?.timeoutType, expected, timeoutType);
+  }
+});
+
+test('an external start request cannot carry reserved or multi-line headers from the workflow', async () => {
+  const requests: { headers: Record<string, string | string[] | undefined>; body: Buffer }[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', chunk => chunks.push(chunk as Buffer));
+    request.on('end', () => {
+      requests.push({ headers: request.headers, body: Buffer.concat(chunks) });
+      response.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const start = async (attributes: Record<string, unknown>, cancelToken?: string) => {
+      const history = [startedHistory()[0]!, historyEvent(2, EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+        'nexusOperationScheduledEventAttributes', {
+          endpoint: 'endpoint', endpointId: 'endpoint-id', service: 'svc', operation: 'op', requestId: 'request-1', ...attributes,
+        }, Date.now()), ...(cancelToken === undefined ? [] : [
+        historyEvent(3, EventType.EVENT_TYPE_NEXUS_OPERATION_STARTED, 'nexusOperationStartedEventAttributes', {
+          scheduledEventId: 2, operationToken: cancelToken, requestId: 'request-1',
+        }),
+        historyEvent(4, EventType.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED, 'nexusOperationCancelRequestedEventAttributes', {
+          scheduledEventId: 2,
+        }),
+      ])];
+      const task = leasedTask({ kind: cancelToken === undefined ? 'nexus-external' : 'nexus-external-cancel', taskQueue: '' });
+      const { store, writes } = fakeStore(history, { tasks: [task] });
+      (store as Partial<NexusStore>).getNexusEndpoint = async id => ({
+        id, name: 'endpoint', version: 1, createdAt: 0, updatedAt: null,
+        endpointData: temporal.api.nexus.v1.Endpoint.encode({
+          id, spec: { name: 'endpoint', target: { external: { url: `http://127.0.0.1:${port}/` } } },
+        }).finish(),
+      });
+      const { service } = nexusService(store, { nexusExternalAllowedAddresses: ['127.0.0.1:*'] });
+      await service.processExternalNexusTask(task);
+      return writes;
+    };
+    for (const metadata of [{ Length: '1' }, { Encoding: 'gzip' }, { language: 'de\r\nInjected: value' }, { language: 'de\u0001' }]) {
+      const input = {
+        metadata: { encoding: Buffer.from('unknown/nexus-content'), type: Buffer.from('text/plain'),
+          ...Object.fromEntries(Object.entries(metadata).map(([name, value]) => [name, Buffer.from(value)])) },
+        data: Buffer.from('body'),
+      };
+      await start({ input });
+      const { headers, body } = requests.pop()!;
+      const label = JSON.stringify(metadata);
+      assert.equal(headers['content-type'], 'application/x-temporal-payload', label);
+      assert.equal(headers['content-encoding'], undefined, label);
+      assert.equal(headers['content-language'], undefined, label);
+      assert.equal(headers.injected, undefined, label);
+      assert.equal(Buffer.from(temporal.api.common.v1.Payload.decode(body).data).toString(), 'body', label);
+    }
+    // A header the HTTP client refuses can never be sent, so the operation fails instead of being retried.
+    const writes = await start({ nexusHeader: { trace: 'a\u0001b' } });
+    assert.equal(requests.length, 0);
+    const failure = eventAttributes(writes[0]!.events[0]!, 'nexusOperationFailedEventAttributes')?.failure;
+    assert.equal(failure?.cause?.nexusHandlerFailureInfo?.type, 'BAD_REQUEST');
+    const cancelWrites = await start({}, 'a\u0001b');
+    assert.equal(requests.length, 0);
+    assert.equal(historyEventType(cancelWrites[0]!.events[0]!), EventType.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });

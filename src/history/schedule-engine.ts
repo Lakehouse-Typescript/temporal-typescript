@@ -1005,7 +1005,8 @@ export function normalizeScheduleSpec(input: ScheduleSpecMessage | null | undefi
     calendar: [],
     excludeStructuredCalendar: exclusions,
     excludeCalendar: [],
-    timezoneName,
+    // Left empty when unset, so a client can add CRON_TZ to a spec it was described; scheduleTimeZone reads it as UTC.
+    timezoneName: timezoneExplicit ? timezoneName : '',
     timezoneData,
   };
 }

@@ -21,6 +21,7 @@ import {
   matchingTaskFairnessFinish,
   matchingTaskFairnessPassDitherOffset,
   matchingTaskFairnessVirtualTime,
+  matchingTaskFairnessVirtualTimeKey,
   matchingTaskFairnessWeight,
   matchingTaskKindsForQueueType,
   matchingTaskQueueType,
@@ -1449,8 +1450,18 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
           hasFairnessState: boolean;
           initialVirtualFinishOffset: number;
         }>>();
-        const fairnessStateCache = eligible.length > 1
-          ? new Map<string, FairnessRow | undefined>() : undefined;
+        const fairnessStateCache = new Map<string, FairnessRow | undefined>();
+        const recentFairnessState = (partitionId: number, priority: number, fairnessKey: string): FairnessRow | undefined => {
+          const stateKey = JSON.stringify([partitionId, priority, fairnessKey]);
+          if (!fairnessStateCache.has(stateKey)) {
+            fairnessStateCache.set(stateKey, this.db.prepare(`SELECT virtual_finish, updated_at FROM matching_task_fairness_state_v2
+              WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
+                AND priority_key = ? AND fairness_key = ? AND updated_at >= ?`)
+              .get(options.namespaceId, options.taskQueue, taskQueueType, partitionId, priority, fairnessKey, now - 60_000) as
+              FairnessRow | undefined);
+          }
+          return fairnessStateCache.get(stateKey);
+        };
         for (const item of eligible) {
           const priority = item.row.priority_key;
           const group = byPriority.get(priority) ?? [];
@@ -1458,17 +1469,8 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
           const weight = fairnessEnabled
             ? matchingTaskFairnessWeight(Number(weightOverrides[item.row.fairness_key] ?? item.row.fairness_weight))
             : 1;
-          const stateKey = fairnessStateCache ? JSON.stringify([item.row.partition_id, priority, fairnessKey]) : '';
-          let state = fairnessStateCache?.get(stateKey);
-          if (!fairnessStateCache || !fairnessStateCache.has(stateKey)) {
-            state = this.db.prepare(`SELECT virtual_finish, updated_at FROM matching_task_fairness_state_v2
-              WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND partition_id = ?
-                AND priority_key = ? AND fairness_key = ?`)
-              .get(options.namespaceId, options.taskQueue, taskQueueType, item.row.partition_id, priority, fairnessKey) as
-              FairnessRow | undefined;
-            fairnessStateCache?.set(stateKey, state);
-          }
-          const hasFairnessState = Boolean(state && state.updated_at >= now - 60_000);
+          const state = recentFairnessState(item.row.partition_id, priority, fairnessKey);
+          const hasFairnessState = state !== undefined;
           let initialVirtualFinishOffset = 0;
           if (fairnessPassDither && !hasFairnessState) {
             const ditherKey = JSON.stringify([fairnessKey, weight]);
@@ -1477,7 +1479,7 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
             initialDitherOffsets.set(ditherKey, initialVirtualFinishOffset);
           }
           group.push({ row: item.row, fairnessKey, leaseMs: Math.max(1_000, item.leaseMs), weight,
-            virtualFinish: hasFairnessState ? state!.virtual_finish : 0, hasFairnessState,
+            virtualFinish: state?.virtual_finish ?? 0, hasFairnessState,
             initialVirtualFinishOffset });
           byPriority.set(priority, group);
         }
@@ -1485,9 +1487,11 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
         const priorities = [...byPriority.keys()].sort((left, right) => left - right);
         for (const priority of priorities) {
           const groups = byPriority.get(priority)!;
-          const activeVirtualTime = matchingTaskFairnessVirtualTime(groups);
+          const storedVirtualTime = fairnessEnabled ? Math.max(...groups.map(item => recentFairnessState(
+            item.row.partition_id, priority, matchingTaskFairnessVirtualTimeKey)?.virtual_finish ?? 0)) : 0;
+          const activeVirtualTime = matchingTaskFairnessVirtualTime(groups, storedVirtualTime);
           const scored = groups.map(item => ({ ...item,
-            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item, fairnessEnabled) }))
+            virtualFinish: matchingTaskFairnessFinish(activeVirtualTime, item) }))
             .sort((left, right) => left.virtualFinish - right.virtualFinish ||
               compareStringsOrdinal(left.fairnessKey, right.fairnessKey) ||
               left.row.created_at - right.row.created_at || compareStringsOrdinal(left.row.id, right.row.id));
@@ -1525,13 +1529,15 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
           .run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
             selected.row.priority_key, selected.fairnessKey, now, now - 60_000);
       } else {
-        this.db.prepare(`INSERT INTO matching_task_fairness_state_v2(
+        const saveFairnessState = this.db.prepare(`INSERT INTO matching_task_fairness_state_v2(
             namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key, virtual_finish, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(namespace_id, task_queue, task_queue_type, partition_id, priority_key, fairness_key)
-          DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`)
-          .run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
-            selected.row.priority_key, selected.fairnessKey, selected.virtualFinish, now);
+          DO UPDATE SET virtual_finish = excluded.virtual_finish, updated_at = excluded.updated_at`);
+        for (const fairnessKey of [selected.fairnessKey, ...(fairnessEnabled ? [matchingTaskFairnessVirtualTimeKey] : [])]) {
+          saveFairnessState.run(options.namespaceId, options.taskQueue, taskQueueType, selected.row.partition_id,
+            selected.row.priority_key, fairnessKey, selected.virtualFinish, now);
+        }
       }
 
       const token = parseChasmActivityTaskId(selected.row.id)
@@ -1564,13 +1570,14 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
     return changedQueue;
   }
 
-  completeTask(taskId: string): void {
+  completeTask(taskId: string, taskToken?: string): void {
     const changedQueue = this.db.transaction(() => {
       const task = this.db.prepare(`SELECT *, CAST(task_pass AS TEXT) AS task_pass_text
         FROM matching_tasks WHERE id = ?`).get(taskId) as MatchingTaskRow | undefined;
-      if (task) this.advanceSubqueueAck(task);
+      if (!task || (taskToken !== undefined && task.task_token !== taskToken)) return undefined;
+      this.advanceSubqueueAck(task);
       this.db.prepare('DELETE FROM matching_tasks WHERE id = ?').run(taskId);
-      return task ? { namespaceId: task.poll_namespace_id, taskQueue: task.task_queue } : undefined;
+      return { namespaceId: task.poll_namespace_id, taskQueue: task.task_queue };
     })();
     if (changedQueue) this.taskQueueChanges.notify(changedQueue.namespaceId, changedQueue.taskQueue);
   }

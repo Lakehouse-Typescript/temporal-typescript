@@ -19,6 +19,10 @@ before(async () => {
       });
       if (request.url === '/redirect') response.writeHead(302, { Location: 'http://169.254.169.254/' }).end();
       else if (request.url === '/empty') response.writeHead(204).end();
+      else if (request.url === '/headers') response.end(JSON.stringify([
+        Buffer.from(request.headers['content-disposition'] ?? '', 'latin1').toString('hex'),
+        Buffer.from(request.headers['content-language'] ?? '', 'latin1').toString('hex'),
+      ]));
       else response.writeHead(200, { 'Content-Type': 'text/plain', 'X-Multi': ['a', 'b'] }).end('pong');
     });
   });
@@ -65,6 +69,14 @@ test('redirects are returned, not followed, and null-body statuses have no body'
   const empty = await fetchPublicDestination(`http://127.0.0.1:${port}/empty`, post(), options);
   assert.equal(empty.status, 204);
   assert.equal(empty.body, null);
+});
+
+test('HTTP header bytes survive requests with a body', async () => {
+  const response = await fetchPublicDestination(`http://127.0.0.1:${port}/headers`, {
+    method: 'POST', body: Buffer.from('body'),
+    headers: new Headers({ 'content-disposition': 'caf\u00c3\u00a9', 'content-language': 'caf\u00e9' }),
+  }, { allowedExactHosts: ['127.0.0.1'] });
+  assert.deepEqual(await response.json(), ['636166c3a9', '636166e9']);
 });
 
 test('a DNS failure is transient; a timeout aborts the request', async () => {

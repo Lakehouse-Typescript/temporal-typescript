@@ -159,7 +159,7 @@ test('a workflow task that is not completed within its start-to-close timeout ti
   });
 });
 
-test('a transient workflow task timeout keeps buffered signals for the next successful attempt', async () => {
+test('a transient workflow task timeout hands its buffered signals to the next workflow task', async () => {
   await withDriver('wft-retry-timeout', async driver => {
     await driver.start('retried', { taskQueue: 'retry-queue', workflowTaskTimeout: seconds(1) });
     const first = await driver.pollWorkflowTask('retry-queue');
@@ -175,23 +175,25 @@ test('a transient workflow task timeout keeps buffered signals for the next succ
     await sleep(1_100);
     await driver.harness.service.processDueTimers();
 
-    const eventsBeforeRetryCompletes = await driver.history('retried');
-    assert.deepEqual(eventNames(eventsBeforeRetryCompletes), [
+    // As in Temporal, the signal is written and a new, normal task follows it.
+    const flushed = [
       'WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_FAILED',
-      'WORKFLOW_TASK_SCHEDULED',
-    ]);
+      'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_TIMED_OUT',
+      'WORKFLOW_EXECUTION_SIGNALED', 'WORKFLOW_TASK_SCHEDULED',
+    ];
+    assert.deepEqual(eventNames(await driver.history('retried')), flushed);
     const next = await driver.pollWorkflowTaskOrNone('retry-queue');
     assert.ok(next, 'the workflow is not left without a workflow task');
-    assert.equal(Number(next.attempt), 3);
+    assert.equal(Number(next.attempt), 1);
+    assert.deepEqual(eventNames(next.history.events), [...flushed, 'WORKFLOW_TASK_STARTED']);
     await driver.completeWorkflowTask(next, [command.startTimer('retry-complete', 3_600)]);
 
     const eventsAfterRetry = await driver.history('retried');
     assert.deepEqual(eventNames(eventsAfterRetry), [
-      'WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_FAILED',
-      'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED', 'TIMER_STARTED',
-      'WORKFLOW_EXECUTION_SIGNALED', 'WORKFLOW_TASK_SCHEDULED',
+      ...flushed, 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED', 'TIMER_STARTED',
     ]);
-    assert.equal(eventsAfterRetry[8]!.workflowExecutionSignaledEventAttributes.signalName, 'nudge');
+    assert.deepEqual(eventsAfterRetry.map(event => Number(event.eventId)), eventsAfterRetry.map((_, index) => index + 1));
+    assert.equal(eventsAfterRetry[7]!.workflowExecutionSignaledEventAttributes.signalName, 'nudge');
   });
 });
 

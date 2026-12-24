@@ -74,6 +74,8 @@ import {
   truncateWorkflowFailure,
   workflowPayloadSizeExceedsLimit,
   WorkflowActivityHistoryIndex,
+  type WorkflowActivityCancellationState,
+  closedActivityScheduledEventIds,
   type WorkerDeploymentTarget,
 } from './workflow-service-support.js';
 import {
@@ -384,14 +386,17 @@ export class WorkflowTaskCompletion {
   /**
    * A speculative task whose workflow received new input while it ran is dropped instead of completed (none of its
    * events were written), and a normal workflow task is scheduled for the input unless one is already pending in
-   * history or queued. The worker gets an empty response.
+   * history or queued. That task delivers the updates again.
+   *
+   * The worker gets NOT_FOUND, as from Temporal when it has lost a speculative task: its cached workflow has already
+   * run the updates, so it must evict that state and replay. A successful response would leave it ahead of history.
    */
   private async discardSpeculativeTaskOvertakenByInput(
     token: string,
     speculativeTask: LeasedTask,
     record: WorkflowRecord,
     currentHistory: readonly Uint8Array[],
-  ): Promise<unknown> {
+  ): Promise<never> {
     if (!this.host.takeSpeculativeWorkflowTask(token, speculativeTask)) {
       throw new RpcError(status.NOT_FOUND, 'Workflow task token is unknown or expired');
     }
@@ -406,7 +411,7 @@ export class WorkflowTaskCompletion {
         scheduledEventId,
       }]);
     }
-    return {};
+    throw new RpcError(status.NOT_FOUND, 'Workflow task not found: new workflow input arrived while it ran');
   }
 
   /**
@@ -528,21 +533,8 @@ export class WorkflowTaskCompletion {
       // As in Temporal, the worker is told to replay with the new events.
       throw await this.failTaskWithUnhandledCommand(ctx, rollback);
     }
-    const cancelledTimerIds = new Set(ctx.commands.flatMap(command =>
-      command.commandType === CommandType.COMMAND_TYPE_CANCEL_TIMER &&
-        command.cancelTimerCommandAttributes?.timerId
-        ? [String(command.cancelTimerCommandAttributes.timerId)]
-        : []));
-    const bufferedEventsToAppend: Uint8Array[] = [];
-    for (const event of ctx.bufferedWorkflowEvents) {
-      if (historyEventType(event) === EventType.EVENT_TYPE_TIMER_FIRED) {
-        const timerId = String(decodeHistoryEvent(event).timerFiredEventAttributes?.timerId ?? '');
-        if (cancelledTimerIds.has(timerId)) continue;
-      }
-      bufferedEventsToAppend.push(event);
-    }
     draft.events.push(...historyEventsWithIds(
-      bufferedEventsToAppend, ctx.completionEventIdBase + draft.events.length,
+      this.undeliveredBufferedEvents(ctx), ctx.completionEventIdBase + draft.events.length,
     ));
     const followUp = await this.scheduleFollowUpTasks(ctx, draft, applied);
     const stickyTaskQueueUpdate = this.completionStickyTaskQueueUpdate(ctx, draft, applied.finalStatus);
@@ -697,13 +689,18 @@ export class WorkflowTaskCompletion {
     const isActivityIdPending = (activityId: string): boolean => {
       return getActivityHistoryIndex().has(activityId);
     };
-    const getActivityCancellationState = async (scheduledEventId: number) => {
+    let bufferedActivityCloses: Set<number> | undefined;
+    const getActivityCancellationState = async (scheduledEventId: number): Promise<WorkflowActivityCancellationState> => {
       const index = getActivityHistoryIndex();
       if (!index.hasScheduledEvent(scheduledEventId)) {
         return { scheduled: false, cancelRequested: false, pending: false, isRunning: false };
       }
       if (index.hasCancelRequest(scheduledEventId)) {
         return { scheduled: true, cancelRequested: true, pending: false, isRunning: false };
+      }
+      bufferedActivityCloses ??= closedActivityScheduledEventIds(ctx.bufferedWorkflowEvents);
+      if (bufferedActivityCloses.has(scheduledEventId)) {
+        return { scheduled: true, cancelRequested: false, pending: false, isRunning: false, closeBuffered: true };
       }
       const key = this.host.key(record);
       const pause = await this.host.asyncStore.getActivityPause(key, scheduledEventId);
@@ -918,6 +915,21 @@ export class WorkflowTaskCompletion {
   }
 
   /**
+   * The buffered events the completion appends. As in Temporal (checkAndClearTimerFiredEvent), a buffered firing of a
+   * timer that the worker cancels in this completion is dropped: the timer counts as cancelled.
+   */
+  private undeliveredBufferedEvents(ctx: WorkflowTaskCompletionContext): Uint8Array[] {
+    if (ctx.bufferedWorkflowEvents.length === 0) return [];
+    const cancelledTimerIds = new Set(ctx.commands.flatMap(command =>
+      command.commandType === CommandType.COMMAND_TYPE_CANCEL_TIMER &&
+        command.cancelTimerCommandAttributes?.timerId
+        ? [String(command.cancelTimerCommandAttributes.timerId)]
+        : []));
+    return ctx.bufferedWorkflowEvents.filter(event => historyEventType(event) !== EventType.EVENT_TYPE_TIMER_FIRED ||
+      !cancelledTimerIds.has(String(decodeHistoryEvent(event).timerFiredEventAttributes?.timerId ?? '')));
+  }
+
+  /**
    * Whether a normal (not speculative) task's completion closes the workflow although input the worker never saw
    * arrived after the task started. As in Temporal, such a close is rejected.
    */
@@ -926,7 +938,7 @@ export class WorkflowTaskCompletion {
     finalStatus: WorkflowStatus | undefined,
   ): boolean {
     if (ctx.speculativeTask || !finalStatus) return false;
-    return ctx.bufferedWorkflowEvents.length > 0 || this.inputArrivedAfterTaskStarted(ctx, ctx.currentHistory);
+    return this.undeliveredBufferedEvents(ctx).length > 0 || workflowShouldWakeAfter(ctx.currentHistory, ctx.startedEventId);
   }
 
   /** Whether the history has a wake-up event (a signal, say) after the task started. */
@@ -997,12 +1009,13 @@ export class WorkflowTaskCompletion {
       await this.scheduleNextWorkflowTask(ctx, draft, completionStickyRecord);
     }
 
-    if (finalStatus === 'continued-as-new') {
-      draft.newTasks.push(...this.host.parentCloseTasks(record, currentHistory));
-    } else if (finalStatus && !applied.successorWorkflow) {
-      draft.newTasks.push(...this.host.childCloseTasks(record, currentHistory), ...this.host.parentCloseTasks(record, currentHistory));
-    }
     if (finalStatus) {
+      // The parent close policy applies to this run's children whenever it closes. This workflow's own parent hears
+      // only from the last run: a continued, retried or cron run reports through its successor.
+      if (finalStatus !== 'continued-as-new' && !applied.successorWorkflow) {
+        draft.newTasks.push(...this.host.childCloseTasks(record, currentHistory));
+      }
+      draft.newTasks.push(...this.host.parentCloseTasks(record, currentHistory));
       draft.newTasks.push(...await this.host.workflowCloseActivityWorkerCommandTasks(record, currentHistory));
     }
     return { workflowWakeAfterStartedTask, updateWakeAfterStartedTask, enqueueSpeculativeFollowUp };
@@ -1436,14 +1449,21 @@ export class WorkflowTaskCompletion {
     const bufferedWorkflowEvents = await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record));
     const startedEventId = task.startedEventId ?? record.nextEventId - 1;
     const transientStartedEventId = Number(task.startedEventId ?? task.scheduledEventId + 1);
-    const transientUnmaterialized = task.attempt > 1 && task.transientHistory?.length === 2 &&
+    const transientAttempt = task.attempt > 1 && task.transientHistory?.length === 2 &&
       !history.some(data => historyEventId(data) === transientStartedEventId &&
         historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED);
+    // A failed transient attempt leaves no trace in history and is retried. As in Temporal, input buffered behind it is
+    // written and handed to a new, normal task; otherwise no attempt would ever see that input, and every attempt to
+    // close the workflow would be rejected because of it. Unlike Temporal, the attempt's own events are written before
+    // the input: the stores keep a started transient attempt's event IDs reserved, so events can only follow it.
+    const transientHistory = transientAttempt && bufferedWorkflowEvents.length > 0 ? task.transientHistory ?? [] : [];
+    const retryTransientAttempt = transientAttempt && transientHistory.length === 0;
+    const failedEventId = transientHistory.length > 0 ? transientStartedEventId + 1 : record.nextEventId;
     const sessionInfo = this.host.workflowSessionBinding(record, history);
     const clearStickyTaskQueue = Boolean(record.stickyTaskQueue && !sessionInfo);
     const resetWorkflowTaskAttempt = resetWorkflowTaskAttemptCauses.has(Number(request.cause ?? 0));
     const taskQueue = sessionInfo?.workerQueue ? String(sessionInfo.workerQueue) : record.taskQueue;
-    const events = transientUnmaterialized ? [] : [historyEvent(record.nextEventId,
+    const events = retryTransientAttempt ? [] : [...transientHistory, historyEvent(failedEventId,
       EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED, 'workflowTaskFailedEventAttributes', {
         scheduledEventId: task.scheduledEventId,
         startedEventId,
@@ -1453,23 +1473,21 @@ export class WorkflowTaskCompletion {
         binaryChecksum: request.binaryChecksum ?? '',
         workerVersion: request.workerVersion,
       })];
-    if (!transientUnmaterialized) {
-      events.push(...historyEventsWithIds(bufferedWorkflowEvents, record.nextEventId + events.length));
-    }
+    events.push(...historyEventsWithIds(bufferedWorkflowEvents, failedEventId + 1));
     const tasks: NewTask[] = [];
     // As in Temporal, buffered events that arrived while the task ran make the next task a normal
     // attempt-1 task with its own WORKFLOW_TASK_SCHEDULED rather than a transient retry.
-    const newInputArrived = !transientUnmaterialized && record.status === 'running' &&
+    const newInputArrived = !retryTransientAttempt && record.status === 'running' &&
       (bufferedWorkflowEvents.length > 0 || workflowShouldWakeAfter(history, startedEventId));
     let nextScheduledEventId = record.nextEventId + 1;
     if (newInputArrived) {
-      nextScheduledEventId = record.nextEventId + events.length;
+      nextScheduledEventId = failedEventId + 1 + bufferedWorkflowEvents.length;
       events.push(await this.host.workflowTaskScheduledEvent(nextScheduledEventId,
         clearStickyTaskQueue ? { ...record, stickyTaskQueue: '' } : record, 1,
         this.host.workflowTaskTimeoutFromHistory(history)));
     }
     if (record.status === 'running') {
-      const scheduledEventId = transientUnmaterialized ? task.scheduledEventId : nextScheduledEventId;
+      const scheduledEventId = retryTransientAttempt ? task.scheduledEventId : nextScheduledEventId;
       // Leasing counts an attempt, so the retry is stored with the attempt that just failed and is
       // delivered as the next one. (A reset retry keeps its existing transient attempt-2 shape.)
       tasks.push({ ...this.host.key(record), kind: 'workflow', taskQueue, scheduledEventId,
@@ -1501,8 +1519,8 @@ export class WorkflowTaskCompletion {
       stickyTaskQueueUpdate: clearStickyTaskQueue ? null : undefined,
       reportedProblemsUpdate,
       workflowTaskAttemptsSinceLastSuccessUpdate: attemptsSinceLastSuccess,
-      expectedBufferedWorkflowEvents: transientUnmaterialized ? undefined : bufferedWorkflowEvents,
-      clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0 && !transientUnmaterialized,
+      expectedBufferedWorkflowEvents: bufferedWorkflowEvents,
+      clearBufferedWorkflowEvents: bufferedWorkflowEvents.length > 0,
     });
     if (!saved) throw new RpcError(status.NOT_FOUND, 'Workflow task token was completed by another worker');
     this.host.workflowTaskCompletionPagination.clearWorkflowTask(task);

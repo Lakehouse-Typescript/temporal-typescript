@@ -34,13 +34,14 @@ export async function ensurePostgresColumns(
   }
 }
 
-function statementTimeoutMsFromEnvironment(): number {
-  const configured = process.env.TEMPORAL_POSTGRES_STATEMENT_TIMEOUT_MS;
+/** A timeout setting of 30 seconds by default, where 0 means no limit. */
+function timeoutMsFromEnvironment(
+  setting: 'TEMPORAL_POSTGRES_STATEMENT_TIMEOUT_MS' | 'TEMPORAL_POSTGRES_CONNECT_TIMEOUT_MS',
+): number {
+  const configured = process.env[setting];
   if (configured === undefined || configured.trim() === '') return 30_000;
   const parsed = Number(configured);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new Error('TEMPORAL_POSTGRES_STATEMENT_TIMEOUT_MS must be a non-negative integer');
-  }
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`${setting} must be a non-negative integer`);
   return parsed;
 }
 
@@ -64,12 +65,18 @@ export function createPostgresPool(options: PostgresPoolOptions): Pool {
   if (!Number.isSafeInteger(options.maxConnections) || options.maxConnections < 1) {
     throw new Error('PostgreSQL pool size must be a positive safe integer');
   }
-  const statementTimeoutMs = options.statementTimeoutMs ?? statementTimeoutMsFromEnvironment();
+  const statementTimeoutMs = options.statementTimeoutMs ?? timeoutMsFromEnvironment('TEMPORAL_POSTGRES_STATEMENT_TIMEOUT_MS');
   if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs < 0) {
     throw new Error('PostgreSQL statement timeout must be a non-negative integer');
   }
+  const connectionTimeoutMillis = timeoutMsFromEnvironment('TEMPORAL_POSTGRES_CONNECT_TIMEOUT_MS');
   const pool = new Pool({
-    Client: ParameterNormalizingClient,
+    // Set for each client: given to the pool, it would also limit how long a query waits for a busy connection.
+    Client: class extends ParameterNormalizingClient {
+      constructor(config?: pg.ClientConfig) {
+        super({ ...config, connectionTimeoutMillis });
+      }
+    },
     connectionString: options.connectionString,
     max: options.maxConnections,
     application_name: options.applicationName,

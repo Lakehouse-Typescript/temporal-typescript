@@ -5,7 +5,9 @@ import { isIP } from 'node:net';
 import { temporalProtoRoot } from '../temporal-proto.js';
 import { MAX_NODE_TIMER_DELAY_MS } from '../timers.js';
 import { RpcError, asServiceError, reportUnexpectedError } from './grpc.js';
+import { connectionNominatedHeaderNames, isHopByHopHeader } from './http-headers.js';
 import { isInternalOnlyMetadataKey } from './ingress-metadata.js';
+import { isRawJsonNumber, parseJsonKeepingNumbers, plainJsonNumber } from './json-numbers.js';
 import type { PrometheusRpcMetrics } from './metrics.js';
 import { closeHttpRequestAfterResponse, drainOrCloseRejectedHttpRequest } from './http-request-lifecycle.js';
 import { ConcurrencyLimiter } from './concurrency-limiter.js';
@@ -93,10 +95,18 @@ export interface HttpGatewayOptions {
 
 const googleHttpRuleName = '(google.api.http)';
 const supportedVerbs = ['get', 'put', 'post', 'delete', 'patch'] as const;
-const base64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/** Decodes base64 as protobuf JSON reads it: the standard or the URL-safe alphabet, with or without padding. */
+function decodeBase64(value: unknown): Buffer | undefined {
+  if (typeof value !== 'string' || !/^(?:[A-Za-z0-9+/]*|[A-Za-z0-9_-]*)={0,2}$/.test(value)) return undefined;
+  const digits = value.replace(/=+$/, '').length;
+  if (digits % 4 === 1 || digits < value.length && value.length % 4 !== 0) return undefined;
+  return Buffer.from(value, 'base64');
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array);
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array) &&
+    !isRawJsonNumber(value);
 }
 
 const maxHttpJsonNestingDepth = 256;
@@ -147,7 +157,8 @@ function normalizeIntegerText(value: string): string {
   return negative && digits !== '0' ? `-${digits}` : digits;
 }
 
-function enumNumber(field: ProtoFieldReflection, value: unknown): number {
+function enumNumber(field: ProtoFieldReflection, json: unknown): number {
+  const value = plainJsonNumber(json);
   const enumType = isEnum(field.resolvedType) ? field.resolvedType : undefined;
   let numericValue: number;
   if (typeof value === 'number' && Number.isInteger(value)) {
@@ -172,7 +183,8 @@ function enumNumber(field: ProtoFieldReflection, value: unknown): number {
   return numericValue;
 }
 
-function integerJsonValue(type: string, value: unknown, field: string): number | string {
+function integerJsonValue(type: string, json: unknown, field: string): number | string {
+  const value = plainJsonNumber(json);
   if (typeof value !== 'number' && typeof value !== 'string') {
     throw new RpcError(status.INVALID_ARGUMENT, `${field} must be an integer`);
   }
@@ -197,14 +209,16 @@ function integerJsonValue(type: string, value: unknown, field: string): number |
   return wide ? integer.toString() : Number(integer);
 }
 
-function integerJsonComponent(value: unknown): number | undefined {
+function integerJsonComponent(json: unknown): number | undefined {
+  const value = plainJsonNumber(json);
   if (typeof value === 'number') return Number.isSafeInteger(value) ? value : undefined;
   if (typeof value !== 'string' || !/^-?\d+$/.test(value)) return undefined;
   const integer = Number(value);
   return Number.isSafeInteger(integer) ? integer : undefined;
 }
 
-function floatingJsonValue(value: unknown, field: string): number {
+function floatingJsonValue(json: unknown, field: string): number {
+  const value = plainJsonNumber(json);
   if (value === 'NaN') return Number.NaN;
   if (value === 'Infinity') return Number.POSITIVE_INFINITY;
   if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
@@ -226,7 +240,7 @@ function floatingJsonOutput(value: unknown): unknown {
 }
 
 function timestampFromJson(value: unknown): Record<string, number> {
-  if (!isRecord(value) || typeof value.seconds !== 'string' && typeof value.seconds !== 'number') {
+  if (!isRecord(value) || typeof value.seconds !== 'string' && typeof plainJsonNumber(value.seconds) !== 'number') {
     if (typeof value !== 'string') throw new RpcError(status.INVALID_ARGUMENT, 'Timestamp must be an RFC 3339 string');
     const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
     if (!match) throw new RpcError(status.INVALID_ARGUMENT, 'Timestamp must be an RFC 3339 string');
@@ -326,10 +340,9 @@ function fromWellKnownJson(type: ProtoMessageReflection, value: unknown): unknow
   const wrapper = /google\.protobuf\.(Double|Float|Int64|UInt64|Int32|UInt32|Bool|String|Bytes)Value$/.test(type.fullName);
   if (wrapper) {
     if (type.fullName.endsWith('.BytesValue')) {
-      if (typeof value !== 'string' || !base64Pattern.test(value)) {
-        throw new RpcError(status.INVALID_ARGUMENT, 'BytesValue must be base64 encoded');
-      }
-      return { value: Buffer.from(value, 'base64') };
+      const bytes = decodeBase64(value);
+      if (!bytes) throw new RpcError(status.INVALID_ARGUMENT, 'BytesValue must be base64 encoded');
+      return { value: bytes };
     }
     if (type.fullName.endsWith('.BoolValue')) {
       if (value !== true && value !== false && value !== 'true' && value !== 'false') {
@@ -379,7 +392,8 @@ function fromWellKnownJson(type: ProtoMessageReflection, value: unknown): unknow
   return undefined;
 }
 
-function valueFromJson(value: unknown): Record<string, unknown> {
+function valueFromJson(json: unknown): Record<string, unknown> {
+  const value = plainJsonNumber(json);
   if (value === null) return { nullValue: 0 };
   if (typeof value === 'boolean') return { boolValue: value };
   if (typeof value === 'number') return { numberValue: value };
@@ -448,10 +462,9 @@ function fromFieldJson(field: ProtoFieldReflection, value: unknown, payloadShort
   if (isEnum(field.resolvedType)) return enumNumber(field, value);
   if (field.type === 'bytes') {
     if (value instanceof Uint8Array) return value;
-    if (typeof value !== 'string' || !base64Pattern.test(value)) {
-      throw new RpcError(status.INVALID_ARGUMENT, `${field.name} must be base64 encoded`);
-    }
-    return Buffer.from(value, 'base64');
+    const bytes = decodeBase64(value);
+    if (!bytes) throw new RpcError(status.INVALID_ARGUMENT, `${field.name} must be base64 encoded`);
+    return bytes;
   }
   if (field.resolvedType && 'fields' in field.resolvedType) {
     const payloadType = temporalPayloadType(field.resolvedType);
@@ -481,6 +494,13 @@ function fromFieldJson(field: ProtoFieldReflection, value: unknown, payloadShort
   return value;
 }
 
+/** In protobuf JSON null leaves a field unset, except in a `Value`. Payload shorthand also gives null a meaning. */
+function nullIsValue(field: ProtoFieldReflection, payloadShorthand: boolean): boolean {
+  if (field.rule === 'repeated' || field.keyType || !field.resolvedType || !('fields' in field.resolvedType)) return false;
+  return isWellKnown(field.resolvedType, 'Value') ||
+    payloadShorthand && temporalPayloadType(field.resolvedType) !== undefined;
+}
+
 function fromProtoJson(
   type: ProtoMessageReflection,
   value: Record<string, unknown>,
@@ -490,6 +510,7 @@ function fromProtoJson(
   for (const [key, item] of Object.entries(value)) {
     const field = findField(type, key);
     if (!field) throw new RpcError(status.INVALID_ARGUMENT, `Unknown field ${key} for ${type.fullName}`);
+    if (item === null && !nullIsValue(field, payloadShorthand)) continue;
     output[field.name] = fromFieldJson(field, item, payloadShorthand);
   }
   return output;
@@ -639,7 +660,9 @@ function payloadToJson(value: unknown): { handled: boolean; value?: unknown } {
   const data = bytes(value.data);
   if (!data) return { handled: false };
   let decoded: unknown;
-  try { decoded = JSON.parse(data.toString('utf8')) as unknown; } catch {
+  try { decoded = parseJsonKeepingNumbers(data.toString('utf8')); } catch (error) {
+    // Nested too deeply to read with its numbers intact: return the protobuf payload object instead of the shorthand.
+    if (error instanceof RangeError) return { handled: false };
     throw new RpcError(status.INTERNAL, 'Response payload contains invalid JSON');
   }
   if (encoding === 'json/protobuf') {
@@ -837,26 +860,45 @@ function setBodyPath(target: Record<string, unknown>, type: ProtoMessageReflecti
   assignPathValue(target, type, path, value);
 }
 
-function requestMetadata(request: IncomingMessage): Metadata {
+/**
+ * The request's headers as gRPC call metadata. Headers about the HTTP connection itself are left out: HTTP/2 forbids
+ * them, and sending one to the History service makes the gRPC client drop its shared connection. A value with
+ * characters gRPC metadata cannot carry, such as an accented city name added by a proxy, is left out too.
+ */
+export function httpRequestMetadata(
+  request: IncomingMessage,
+  options: { skipInvalidBinary?: boolean } = {},
+): Metadata {
   const metadata = new Metadata();
+  const connectionHeaders = connectionNominatedHeaderNames([['connection', request.headers.connection ?? '']]);
   for (const [rawName, rawValue] of Object.entries(request.headers)) {
     const name = rawName.toLowerCase();
     if (!/^[0-9a-z_.-]+$/.test(name) || name.startsWith('grpc-') || name === 'content-type' ||
-      name === 'content-length' || name === 'host' || name === 'connection' || name === 'transfer-encoding' ||
-      isInternalOnlyMetadataKey(name)) continue;
+      isHopByHopHeader(name) || connectionHeaders.has(name) || isInternalOnlyMetadataKey(name)) continue;
     const values = Array.isArray(rawValue) ? rawValue : rawValue === undefined ? [] : [rawValue];
     for (const value of values) {
       if (name.endsWith('-bin')) {
-        if (typeof value !== 'string' || !base64Pattern.test(value)) {
+        const bytes = decodeBase64(value);
+        if (bytes) metadata.add(name, bytes);
+        else if (!options.skipInvalidBinary) {
           throw new RpcError(status.INVALID_ARGUMENT, `Binary metadata ${name} must be base64 encoded`);
         }
-        metadata.add(name, Buffer.from(value, 'base64'));
-      } else {
+      } else if (/^[ -~]*$/.test(value)) {
         metadata.add(name, value);
       }
     }
   }
   return metadata;
+}
+
+/** The URL of a request, or undefined when its target is malformed. A target such as `//x` is a path, not a host. */
+export function httpRequestUrl(request: IncomingMessage): URL | undefined {
+  const target = request.url ?? '/';
+  try {
+    return target.startsWith('/') ? new URL(`http://localhost${target}`) : new URL(target, 'http://localhost');
+  } catch {
+    return undefined;
+  }
 }
 
 interface ParsedIpAddress {
@@ -1028,7 +1070,8 @@ function httpStatusForGrpc(code: number): number {
     case status.NOT_FOUND: return 404;
     case status.ALREADY_EXISTS:
     case status.ABORTED: return 409;
-    case status.FAILED_PRECONDITION: return 400;
+    case status.FAILED_PRECONDITION:
+    case status.OUT_OF_RANGE: return 400;
     case status.RESOURCE_EXHAUSTED: return 429;
     case status.CANCELLED: return 499;
     case status.DEADLINE_EXCEEDED: return 504;
@@ -1107,8 +1150,9 @@ async function readJsonBody(
   }
   let value: unknown;
   try {
-    value = JSON.parse(requestText) as unknown;
-  } catch {
+    value = parseJsonKeepingNumbers(requestText, assertHttpJsonNestingDepth);
+  } catch (error) {
+    if (error instanceof RpcError) throw error;
     throw new RpcError(status.INVALID_ARGUMENT, 'Request body is not valid JSON');
   }
   if (!isRecord(value)) throw new RpcError(status.INVALID_ARGUMENT, 'Request body must be a JSON object');
@@ -1226,7 +1270,8 @@ export class TemporalHttpGateway {
   }
 
   async handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
-    const url = new URL(request.url ?? '/', 'http://localhost');
+    const url = httpRequestUrl(request);
+    if (!url) throw new RpcError(status.INVALID_ARGUMENT, 'Request URL is not valid');
     const pathMatches = this.routes.filter(route => route.expression.test(url.pathname));
     if (pathMatches.length === 0) return false;
     const requestMethod = String(request.method ?? '').toUpperCase();
@@ -1353,7 +1398,8 @@ export class TemporalHttpGateway {
       const parseJsonParameter = (item: unknown): unknown => {
         if (typeof item !== 'string' || !field.resolvedType || !('fields' in field.resolvedType) ||
           queryMessageUsesScalarJson(field.resolvedType)) return item;
-        try { return JSON.parse(item) as unknown; } catch {
+        try { return parseJsonKeepingNumbers(item, assertHttpJsonNestingDepth); } catch (error) {
+          if (error instanceof RpcError) throw error;
           throw new RpcError(status.INVALID_ARGUMENT, `Query parameter ${key} must contain JSON`);
         }
       };
@@ -1362,7 +1408,8 @@ export class TemporalHttpGateway {
         if (field.type === 'bool') parsed = (parsed as unknown[]).map(item => parseHttpBoolean(item, field.name));
       } else if (field.keyType) {
         if (typeof parsed === 'string') {
-          try { parsed = JSON.parse(parsed) as unknown; } catch {
+          try { parsed = parseJsonKeepingNumbers(parsed, assertHttpJsonNestingDepth); } catch (error) {
+            if (error instanceof RpcError) throw error;
             throw new RpcError(status.INVALID_ARGUMENT, `Query parameter ${key} must contain a JSON object`);
           }
         }
@@ -1389,7 +1436,7 @@ export class TemporalHttpGateway {
     assertHttpJsonNestingDepth(rawRequest);
     const payloadShorthand = !String(request.headers['content-type'] ?? '').toLowerCase().includes('no-payload-shorthand');
     const typedRequest = fromProtoJson(route.method.resolvedRequestType, rawRequest, payloadShorthand);
-    const metadata = requestMetadata(request);
+    const metadata = httpRequestMetadata(request);
     const remoteAddress = request.socket.remoteAddress;
     const remotePort = request.socket.remotePort;
     Object.assign(call, {

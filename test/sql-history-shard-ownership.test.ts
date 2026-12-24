@@ -6,7 +6,7 @@ import { createMySqlPool } from '../src/persistence/mysql.js';
 import { MySqlPgCompatiblePool } from '../src/persistence/mysql-pg-compat.js';
 import { createPostgresPool } from '../src/persistence/postgres.js';
 import { PostgresHistoryShardCoordinator } from '../src/persistence/postgres-history-shards.js';
-import { freshDatabase, sqlTestOptions, type SqlBackend } from './sql-test-databases.js';
+import { freshDatabase, losingCommitAfter, sqlTestOptions, type SqlBackend } from './sql-test-databases.js';
 
 for (const backend of ['postgres', 'mysql'] as const satisfies readonly SqlBackend[]) {
   test(`${backend}: ownership checks read one lease and handle stale ranges`, sqlTestOptions(backend), async t => {
@@ -52,6 +52,28 @@ for (const backend of ['postgres', 'mysql'] as const satisfies readonly SqlBacke
       } finally {
         await pool.end();
       }
+    }
+  });
+
+  test(`${backend}: a host registration with an unknown outcome is released on close`, sqlTestOptions(backend), async t => {
+    const database = await freshDatabase(t, backend);
+    const pool = backend === 'postgres'
+      ? createPostgresPool({ connectionString: database.url, maxConnections: 4, applicationName: 'unknown-registration-test' })
+      : new MySqlPgCompatiblePool(await createMySqlPool({ connectionString: database.url, maxConnections: 4 }),
+        { applicationName: 'unknown-registration-test' }) as unknown as Pool;
+    const coordinator = new PostgresHistoryShardCoordinator(losingCommitAfter(pool, 'INSERT INTO history_hosts'), {
+      historyShardCount: 4, ownerId: 'unknown-owner', serviceAddress: '127.0.0.1:7001', leaseMs: 60_000,
+    });
+    const hostLease = async (): Promise<number> => Number((await pool.query<{ lease_until: number | string }>(
+      'SELECT lease_until FROM history_hosts WHERE owner_id = $1', ['unknown-owner'])).rows[0]!.lease_until);
+    try {
+      await assert.rejects(coordinator.start(), /the answer to COMMIT was lost/);
+      assert.ok(await hostLease() > Date.now());
+      await coordinator.close();
+      assert.equal(await hostLease(), 0);
+    } finally {
+      try { await coordinator.close(); }
+      finally { await pool.end(); }
     }
   });
 

@@ -284,9 +284,20 @@ test('the TypeScript SDK completes synchronous and workflow-backed Nexus operati
         assert.equal(failure.details.state, state);
         assert.ok(failure.cause.details[state === 'canceled' ? 'canceledFailureInfo' : 'applicationFailureInfo']);
       }
-      for (const name of ['Grace', 'Lin']) {
+      for (const [owner, callerId, name] of [[client, 'nexus-greeting-async', 'Grace'], [caller, 'cross-namespace', 'Lin']]) {
         const id = `nexus-backing-${name}`;
-        await Worker.runReplayHistory({ workflowBundle }, await client.workflow.getHandle(id).fetchHistory(), id);
+        const history = await client.workflow.getHandle(id).fetchHistory();
+        await Worker.runReplayHistory({ workflowBundle }, history, id);
+        // The SDK converts the links between the two histories, so each side names the other's event.
+        const callerHistory = await owner.workflow.getHandle(callerId).fetchHistory();
+        const scheduled = callerHistory.events.find(event => event.nexusOperationScheduledEventAttributes);
+        const started = callerHistory.events.find(event => event.nexusOperationStartedEventAttributes);
+        const linked = events => events.flatMap(event => event.links ?? []).map(({ workflowEvent }) =>
+          [workflowEvent.namespace, workflowEvent.workflowId, Number(workflowEvent.eventRef.eventId)]);
+        assert.deepEqual(linked([started]), [['default', id, 1]]);
+        const startEvent = history.events[0];
+        const callbackLinks = startEvent.workflowExecutionStartedEventAttributes.completionCallbacks;
+        assert.deepEqual(linked([startEvent, ...callbackLinks])[0], [owner.options.namespace, callerId, Number(scheduled.eventId)]);
       }
       for (const [owner, name] of [[client, 'local'], [caller, 'cross']]) {
         const id = `cancel-nexus-${name}`;

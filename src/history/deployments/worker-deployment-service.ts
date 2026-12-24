@@ -38,6 +38,9 @@ import {
   workerDeploymentInfoData,
   workerDeploymentBuildIdFromRequest,
   workerDeploymentVersionFromLegacyString,
+  type WorkerDeploymentInfo,
+  type WorkerDeploymentVersionInfo,
+  type WorkerDeploymentVersionSummary,
   validateWorkerDeploymentBuildId,
   validateWorkerDeploymentName,
   workerDeploymentPollerGroups,
@@ -314,7 +317,7 @@ export class WorkerDeploymentService {
       throw new RpcError(status.NOT_FOUND, `Worker Deployment ${deploymentName} was not found`);
     }
     const now = Date.now();
-    const info: Record<string, any> = {
+    const info: WorkerDeploymentVersionInfo = {
       version: workerDeploymentVersionString(deploymentName, buildId),
       deploymentName,
       deploymentVersion: { deploymentName, buildId },
@@ -358,7 +361,7 @@ export class WorkerDeploymentService {
 
   private async reconcileWorkerDeploymentVersionLifecycle(
     record: WorkerDeploymentVersionRecord,
-    deploymentInfo: Record<string, any>,
+    deploymentInfo: WorkerDeploymentInfo,
   ): Promise<void> {
     if (!this.workerDeploymentVersionLifecycle) return;
     const info = workerDeploymentVersionInfoData(record);
@@ -384,7 +387,7 @@ export class WorkerDeploymentService {
     );
   }
 
-  async workerDeploymentVersionInfoAsync(record: WorkerDeploymentVersionRecord): Promise<Record<string, any>> {
+  async workerDeploymentVersionInfoAsync(record: WorkerDeploymentVersionRecord): Promise<WorkerDeploymentVersionInfo> {
     const [deployment, pollers] = await Promise.all([
       this.deps.store.getWorkerDeployment(record.namespaceId, record.deploymentName),
       this.deps.store.listWorkerDeploymentPollers(record.namespaceId, record.deploymentName, record.buildId),
@@ -433,13 +436,15 @@ export class WorkerDeploymentService {
     };
   }
 
-  private async workerDeploymentVersionSummaryAsync(record: WorkerDeploymentVersionRecord): Promise<Record<string, any>> {
+  private async workerDeploymentVersionSummaryAsync(
+    record: WorkerDeploymentVersionRecord,
+  ): Promise<WorkerDeploymentVersionSummary> {
     const info = await this.workerDeploymentVersionInfoAsync(record);
     return {
-      version: info.version,
-      status: info.status,
-      deploymentVersion: info.deploymentVersion,
-      createTime: info.createTime,
+      version: info.version ?? null,
+      status: info.status ?? null,
+      deploymentVersion: info.deploymentVersion ?? null,
+      createTime: info.createTime ?? null,
       drainageStatus: info.drainageInfo?.status ?? temporal.api.enums.v1.VersionDrainageStatus.VERSION_DRAINAGE_STATUS_UNSPECIFIED,
       ...(info.drainageInfo ? { drainageInfo: info.drainageInfo } : {}),
       ...(info.currentSinceTime ? { currentSinceTime: info.currentSinceTime } : {}),
@@ -448,11 +453,10 @@ export class WorkerDeploymentService {
       ...(info.lastCurrentTime ? { lastCurrentTime: info.lastCurrentTime } : {}),
       ...(info.lastDeactivationTime ? { lastDeactivationTime: info.lastDeactivationTime } : {}),
       ...(info.computeConfig ? { computeConfig: info.computeConfig } : {}),
-      ...(info.computeStatus ? { computeStatus: info.computeStatus } : {}),
     };
   }
 
-  private async workerDeploymentInfoAsync(record: WorkerDeploymentRecord): Promise<Record<string, any>> {
+  private async workerDeploymentInfoAsync(record: WorkerDeploymentRecord): Promise<WorkerDeploymentInfo> {
     const info = workerDeploymentInfoData(record);
     const versions = await this.deps.store.listWorkerDeploymentVersions(record.namespaceId, record.name);
     const versionSummaries = await mapLimit(versions, version => this.workerDeploymentVersionSummaryAsync(version));
@@ -573,7 +577,7 @@ export class WorkerDeploymentService {
     }
     const deployments = await mapLimit(records, async record => {
       const info = await this.workerDeploymentInfoAsync(record);
-      const summaries = info.versionSummaries as Record<string, any>[];
+      const summaries = info.versionSummaries ?? [];
       const latestVersionSummary = summaries[0];
       return {
         name: record.name,
@@ -601,7 +605,7 @@ export class WorkerDeploymentService {
 
   private async commitWorkerDeploymentInfoAsync(
     record: WorkerDeploymentRecord,
-    info: Record<string, any>,
+    info: WorkerDeploymentInfo,
   ): Promise<WorkerDeploymentRecord> {
     const updated: WorkerDeploymentRecord = {
       ...record,
@@ -918,10 +922,11 @@ export class WorkerDeploymentService {
     const { deploymentName, buildId } = workerDeploymentVersionKey(request);
     const record = await this.getWorkerDeploymentVersionAsync(namespace.id, deploymentName, buildId);
     const info = workerDeploymentVersionInfoData(record);
-    const entries = { ...((info.metadata?.entries ?? {}) as Record<string, any>) };
-    for (const [key, value] of Object.entries(request.upsertEntries ?? {})) entries[key] = value;
-    for (const key of (request.removeEntries ?? []) as string[]) delete entries[key];
-    info.metadata = { entries };
+    const entries = new Map([
+      ...Object.entries(info.metadata?.entries ?? {}), ...Object.entries(request.upsertEntries ?? {}),
+    ]);
+    for (const key of request.removeEntries ?? []) entries.delete(key);
+    info.metadata = { entries: Object.fromEntries(entries) };
     await this.deps.store.updateWorkerDeploymentVersion({ ...record, infoData: encodeMessage(temporal.api.deployment.v1.WorkerDeploymentVersionInfo, info) });
     return {};
   }
@@ -1041,11 +1046,11 @@ export class WorkerDeploymentService {
     const record = await this.getWorkerDeploymentVersionAsync(namespace.id, deploymentName, buildId);
     const info = workerDeploymentVersionInfoData(record);
     const computeConfig = computeConfigWithUpdates(
-      (info.computeConfig ?? {}) as Record<string, any>,
-      (request.computeConfigScalingGroups ?? {}) as Record<string, any>,
-      (request.removeComputeConfigScalingGroups ?? []) as string[],
+      info.computeConfig ?? {},
+      request.computeConfigScalingGroups ?? {},
+      request.removeComputeConfigScalingGroups ?? [],
     );
-    await this.deps.validateWorkerComputeConfig(computeConfig, {
+    await this.deps.validateWorkerComputeConfig({ ...computeConfig }, {
       namespaceId: namespace.id,
       namespaceName: namespace.name,
       deploymentName,
@@ -1061,10 +1066,10 @@ export class WorkerDeploymentService {
     const { deploymentName, buildId } = workerDeploymentVersionKey(request);
     const existing = await this.deps.store.getWorkerDeploymentVersion(namespace.id, deploymentName, buildId);
     const original = existing ? workerDeploymentVersionInfoData(existing).computeConfig ?? {} : {};
-    const computeConfig = computeConfigWithUpdates(original as Record<string, any>,
-      (request.computeConfigScalingGroups ?? {}) as Record<string, any>,
-      (request.removeComputeConfigScalingGroups ?? []) as string[]);
-    await this.deps.validateWorkerComputeConfig(computeConfig, {
+    const computeConfig = computeConfigWithUpdates(original,
+      request.computeConfigScalingGroups ?? {},
+      request.removeComputeConfigScalingGroups ?? []);
+    await this.deps.validateWorkerComputeConfig({ ...computeConfig }, {
       namespaceId: namespace.id,
       namespaceName: namespace.name,
       deploymentName,

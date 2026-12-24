@@ -431,6 +431,37 @@ for (const backend of matchingStoreBackends) {
         { changed: false, added: false }, 'a completed task is not revived by its old snapshot');
     });
 
+    test('completing a task by its token leaves a newer lease or a newer version of the task alone', async t => {
+      const { store } = await open(t, backend);
+      const namespaceId = randomUUID();
+      const partitionId = 2;
+      const id = taskIdInPartition(`fenced-${backend}`, partitionId);
+      const snapshot = taskSnapshot(namespaceId, 'fenced', { id });
+      await store.applySnapshot(snapshot);
+      await store.getTaskQueuePartitionOwners(namespaceId, 'fenced', ACTIVITY);
+      const lease = async () => {
+        const leased = await store.leaseTask(leaseOptions(namespaceId, 'fenced', partitionId));
+        assert.equal(leased?.id, id);
+        return leased!.taskToken;
+      };
+      const first = await lease();
+      await store.releaseTask(id, first);
+      const second = await lease();
+      await store.completeTask(id, first);
+      await store.releaseTask(id, second);
+      assert.deepEqual(await candidateIds(store, namespaceId, 'fenced', partitionId), [id], 'the newer lease survives');
+
+      const third = await lease();
+      await store.releaseTask(id, third);
+      assert.equal((await store.applySnapshot({ ...snapshot, revision: 2, attempt: 2 })).changed, true);
+      await store.completeTask(id, third);
+      assert.deepEqual(await candidateIds(store, namespaceId, 'fenced', partitionId), [id], 'the newer version survives');
+
+      await store.completeTask(id, await lease());
+      assert.equal(await store.leaseTask(leaseOptions(namespaceId, 'fenced', partitionId)), undefined);
+      assert.deepEqual(await store.applySnapshot({ ...snapshot, revision: 2, attempt: 2 }), { changed: false, added: false });
+    });
+
     test('leasing honours eligibility decisions, per-task lease durations and the concurrency limit', async t => {
       const { store } = await open(t, backend);
       const namespaceId = randomUUID();
@@ -586,6 +617,33 @@ for (const backend of matchingStoreBackends) {
       await store.getTaskQueuePartitionOwners(namespaceId, 'weights', ACTIVITY);
       const leased = await drainLeases(store, leaseOptions(namespaceId, 'weights', partitionId, { queueConfig: { fairnessEnabled: true } }));
       assert.deepEqual(leased, [heavy[0], heavy[1], light], 'weight 4 finishes two tasks (0.25, 0.5) before weight 1 (1.0)');
+    });
+
+    test('a fairness key that returns after others were served gets its share, not a catch-up burst', async t => {
+      const { store } = await open(t, backend);
+      const namespaceId = randomUUID();
+      const keyOf = new Map<string, string>();
+      const add = async (key: string, count: number) => {
+        for (let index = 0; index < count; index += 1) {
+          const id = taskIdInPartition(`return-${key}-${keyOf.size}-${backend}`, 0);
+          await store.applySnapshot(taskSnapshot(namespaceId, 'return', {
+            id, fairnessKey: key, createdAt: Date.now() - 10_000 + keyOf.size,
+          }));
+          keyOf.set(id, key);
+        }
+      };
+      const serve = async (count: number) => (await drainLeases(store, leaseOptions(namespaceId, 'return', 0,
+        { queueConfig: { fairnessEnabled: true }, leaseMs: 600_000 }), count)).map(id => keyOf.get(id)!);
+      await store.getTaskQueuePartitionOwners(namespaceId, 'return', ACTIVITY);
+      await add('busy', 1);
+      await add('idle', 1);
+      assert.deepEqual(await serve(2), ['busy', 'idle']);
+      await add('busy', 20);
+      assert.equal((await serve(12)).length, 12);
+      await add('idle', 10);
+      const served = await serve(10);
+      const share = served.filter(key => key === 'idle').length;
+      assert.ok(share >= 5 && share <= 6, `the returning key took ${share} of 10 turns: ${served.join(' ')}`);
     });
 
     test('continuously backlogged keys receive their weighted share', async t => {

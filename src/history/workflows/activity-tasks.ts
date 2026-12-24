@@ -896,9 +896,7 @@ export class ActivityTasks {
       const attemptForRetry = resetAttemptCount ? 1
         : Math.max(1, Number(executionState?.attempt ?? pendingActivity.attempt ?? 1));
       const lastAttemptCompleteTime = Date.now();
-      const scheduleTime = scheduledEvent
-        ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime)
-        : record.startTime;
+      const scheduleTime = activityHistoryIndex.scheduledAt(scheduledEventId) ?? record.startTime;
       const scheduleToCloseTimeout = durationMilliseconds(options?.scheduleToCloseTimeout);
       const retryExpirationTime = scheduleToCloseTimeout > 0 ? scheduleTime + scheduleToCloseTimeout : undefined;
       const retryPlan = normalizedFailure
@@ -1055,7 +1053,7 @@ export class ActivityTasks {
             attempt: attemptForRetry,
             triggerAttempt: attemptForRetry,
           });
-          retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, scheduledEventId, scheduledEvent,
+          retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, scheduledEventId, scheduleTime,
             options?.scheduleToCloseTimeout, options?.startDelay));
           const saved = await this.host.asyncStore.appendSignalHistory(
             key,
@@ -1334,9 +1332,7 @@ export class ActivityTasks {
     );
     const attemptForRetry = resetAttemptCount ? 1 : Math.max(1, executionState?.attempt ?? task.attempt);
     const cancelRequested = activityHistoryIndex.hasCancelRequest(task.scheduledEventId);
-    const scheduleTime = scheduledEvent
-      ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime)
-      : record.startTime;
+    const scheduleTime = activityHistoryIndex.scheduledAt(task.scheduledEventId) ?? record.startTime;
     const scheduleToCloseTimeout = durationMilliseconds(options?.scheduleToCloseTimeout);
     const retryExpirationTime = scheduleToCloseTimeout > 0 ? scheduleTime + scheduleToCloseTimeout : undefined;
     const lastAttemptCompleteTime = Date.now();
@@ -1429,7 +1425,7 @@ export class ActivityTasks {
         availableAt: retryAvailableAt + scheduleToStartMs,
         attempt: attemptForRetry, triggerAttempt: attemptForRetry,
       });
-      retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, task.scheduledEventId, scheduledEvent,
+      retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, task.scheduledEventId, scheduleTime,
         options?.scheduleToCloseTimeout, options?.startDelay));
       // Replacing the activity's timeout tasks fences a timeout of this attempt that is being processed
       // concurrently: it can no longer schedule a second retry or overwrite this failure (see the file header).

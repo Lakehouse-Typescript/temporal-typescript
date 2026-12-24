@@ -1,6 +1,6 @@
 const hopByHopHeaders = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer',
-  'transfer-encoding', 'upgrade', 'host', 'content-length',
+  'transfer-encoding', 'upgrade', 'http2-settings', 'host', 'content-length',
 ]);
 
 /** True for headers that describe one HTTP connection and must not be forwarded to another. */

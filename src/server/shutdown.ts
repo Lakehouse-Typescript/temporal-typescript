@@ -4,6 +4,7 @@
  * remaining work is forced to stop and clients and stores get up to five additional seconds to close.
  */
 import type { Server as HttpServer } from 'node:http';
+import type { Socket } from 'node:net';
 import type { Server } from '@grpc/grpc-js';
 import type { TemporalServerVersionChecker } from '../history/server-version-checker.js';
 import type { NexusCircuitBreakerSettingsProvider } from '../history/nexus-circuit-breaker.js';
@@ -72,14 +73,32 @@ function closeGrpcServer(enabled: boolean, target: Server): Promise<void> {
   });
 }
 
-function closeHttpServer(enabled: boolean, target: HttpServer): Promise<void> {
-  return new Promise(resolve => {
-    if (!enabled || !target.listening) {
+/**
+ * Returns a function that closes `target` once its requests in progress are answered. Call it before the server
+ * listens: Node counts a connection that has not sent a complete request as active, so closeIdleConnections() leaves
+ * it open, and closing it takes a record of the server's connections.
+ */
+export function httpServerCloser(target: HttpServer): () => Promise<void> {
+  const sockets = new Set<Socket>();
+  let activeRequests = 0;
+  target.on('connection', (socket: Socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  target.on('request', (_request, response) => {
+    activeRequests += 1;
+    response.once('close', () => { activeRequests -= 1; });
+  });
+  return () => new Promise(resolve => {
+    if (!target.listening) {
       resolve();
       return;
     }
     // Keep-alive sockets that go idle after close() starts would otherwise hold the listener open.
-    const idleSweep = setInterval(() => target.closeIdleConnections(), 100);
+    const idleSweep = setInterval(() => {
+      target.closeIdleConnections();
+      if (activeRequests === 0) for (const socket of sockets) socket.destroy();
+    }, 100);
     target.close(() => {
       clearInterval(idleSweep);
       resolve();
@@ -94,6 +113,11 @@ export function createShutdown(deps: ShutdownDependencies): () => Promise<void> 
   const { config, lifecycle, grpc, httpServers, backgroundWork, clients, stores } = deps;
   const { roles, shutdownTimeoutMs } = config;
   const { servers, longPollDrainer, matchingLongPollDrainer } = grpc;
+  const closeHttpServer = {
+    callback: httpServerCloser(httpServers.callback),
+    health: httpServerCloser(httpServers.health),
+    metrics: httpServerCloser(httpServers.metrics),
+  };
 
   let shutdownStepFailed = false;
   /** Runs one shutdown step, logging (not propagating) failures so later steps still release their resources. */
@@ -183,15 +207,15 @@ export function createShutdown(deps: ShutdownDependencies): () => Promise<void> 
       await Promise.all([
         closeGrpcServer(roles.runsFrontend, servers.frontend),
         closeGrpcServer(roles.runsInternalHistoryApi, servers.historyApi),
-        closeHttpServer(roles.runsHttpIngress, httpServers.callback),
+        closeHttpServer.callback(),
       ]);
       // Admin calls can use Matching, which in turn uses History.
       await closeGrpcServer(roles.runsAdminService, servers.admin);
       await closeGrpcServer(roles.runsMatching, servers.matching);
       await closeGrpcServer(roles.runsHistoryService, servers.history);
       await Promise.all([
-        closeHttpServer(roles.runsServiceHealth, httpServers.health),
-        closeHttpServer(true, httpServers.metrics),
+        closeHttpServer.health(),
+        closeHttpServer.metrics(),
       ]);
       await waitForBackgroundRuns(lifecycle);
       await closeClientsAndStores();

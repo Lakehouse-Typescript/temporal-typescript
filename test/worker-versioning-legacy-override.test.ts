@@ -9,7 +9,10 @@ import { test } from 'node:test';
 import type { WorkflowRecord } from '../src/domain.js';
 import { EventType, historyEvent } from '../src/history/events.js';
 import { WorkerVersioningDispatch, type WorkerVersioningDispatchHost } from '../src/history/workflows/worker-versioning.js';
-import { workflowVersioningSearchAttributesFromHistory } from '../src/history/workflow-versioning-search-attributes.js';
+import {
+  workflowVersioningSearchAttributesFromHistory,
+  workflowVersioningSearchAttributesFromStartedTask,
+} from '../src/history/workflow-versioning-search-attributes.js';
 import { temporal } from '../src/temporal-proto.js';
 
 const { VersioningBehavior } = temporal.api.enums.v1;
@@ -59,4 +62,25 @@ test('each form of a pinned override gives the same versioning search attributes
     assert.equal(attributes.TemporalWorkerDeploymentVersion, 'orders:b7', form);
     assert.equal(attributes.TemporalWorkflowVersioningBehavior, 'Pinned', form);
   }
+});
+
+// A deployment name cannot contain '.' or ':', but a build ID can: in 'orders.1.2.3' the build ID is '1.2.3'.
+test('a pinned version string with a dotted build ID names the whole build ID', async () => {
+  const override = { behavior: VersioningBehavior.VERSIONING_BEHAVIOR_PINNED, pinnedVersion: 'orders.1.2.3' };
+  const target = await dispatch.workflowDeploymentTargetAsync('ns', workflow, startedWith(override), 'workflow',
+    'orders', temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW);
+  assert.deepEqual(target, { deploymentName: 'orders', buildId: '1.2.3' });
+  const attributes = workflowVersioningSearchAttributesFromHistory(startedWith(override));
+  assert.equal(attributes.TemporalWorkerDeployment, 'orders');
+  assert.equal(attributes.TemporalWorkerDeploymentVersion, 'orders:1.2.3');
+});
+
+test('a stored version search attribute with a dotted build ID is read back unchanged', () => {
+  const started = historyEvent(3, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED, 'workflowTaskStartedEventAttributes', {
+    scheduledEventId: 2, workerVersion: { buildId: '1.2.3', useVersioning: true },
+  });
+  const attributes = workflowVersioningSearchAttributesFromStartedTask(started, [], {
+    TemporalWorkerDeploymentVersion: 'orders:1.2.3', TemporalWorkflowVersioningBehavior: 'Pinned',
+  });
+  assert.ok(attributes.BuildIds?.includes('pinned:orders:1.2.3'), JSON.stringify(attributes));
 });

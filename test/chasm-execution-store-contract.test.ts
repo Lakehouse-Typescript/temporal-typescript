@@ -692,6 +692,8 @@ for (const backend of backends) {
       assert.deepEqual(await businessIds(h, { ...filter, state: 'running' }, 10, 0), ['list-5', 'list-3', 'list-1']);
       assert.deepEqual(await businessIds(h, { ...filter, startTimeAfter: BASE + 200, startTimeBefore: BASE + 400 }, 10, 0),
         ['list-4', 'list-3', 'list-2'], 'start time bounds are inclusive');
+      assert.deepEqual(await businessIds(h, { ...filter, startTimeAfter: BASE + 200.5, startTimeBefore: BASE + 400.5 }, 10, 0),
+        ['list-4', 'list-3'], 'bounds may lie between two milliseconds');
       assert.deepEqual(await businessIds(h, { ...filter, closeTimeBefore: BASE + 250 }, 10, 0), ['list-2', 'list-0']);
       assert.deepEqual(await businessIds(h, { ...filter, closeTimeAfter: BASE + 450 }, 10, 0), ['list-6', 'list-4']);
       assert.deepEqual(await businessIds(h, { ...filter, businessId: 'list-3' }, 10, 0), ['list-3']);
@@ -718,6 +720,9 @@ for (const backend of backends) {
         ...filter, visibilityQuery: { kind: 'and', left: atLeastFour, right: { kind: 'not', expression: red } },
       }, 10, 0), ['list-5', 'list-4']);
       assert.equal(await h.store.countChasmExecutions({ ...filter, visibilityQuery: red }), 3);
+      const startedAfter: VisibilityQueryExpression = { kind: 'predicate', attributeName: 'StartTime',
+        attributeType: IndexedValueType.INDEXED_VALUE_TYPE_DATETIME, operator: '>', values: [BASE + 400.5] };
+      assert.deepEqual(await businessIds(h, { ...filter, visibilityQuery: startedAfter }, 10, 0), ['list-6', 'list-5']);
 
       await assert.rejects(h.store.listChasmExecutions(filter, 0, 0), /page size or offset is invalid/);
       await assert.rejects(h.store.listChasmExecutions(filter, 10, -1), /page size or offset is invalid/);
