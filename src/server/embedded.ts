@@ -42,7 +42,11 @@ const configurableSettings = [
 /** Per-instance overrides for listener, persistence, and server settings. */
 export type TemporalServerConfig = {
   readonly [Key in (typeof configurableSettings)[number]]?: string | undefined |
-    (Key extends `${string}_PORT` ? number : Key extends 'TEMPORAL_SHUTDOWN_TIMEOUT' ? { readonly milliseconds: number } : never);
+    (Key extends `${string}_PORT` ? number
+      : Key extends 'TEMPORAL_SHUTDOWN_TIMEOUT' ? { readonly milliseconds: number }
+      : Key extends 'TEMPORAL_METRICS_ENABLED' | 'TEMPORAL_VERSION_CHECK_DISABLED' ? boolean
+      : Key extends 'TEMPORAL_MATCHING_TARGETS' | 'TEMPORAL_CHASM_MODULES' ? readonly string[]
+      : never);
 };
 
 /** Normalize embedded inputs before passing them to the same validators as CLI settings. */
@@ -54,9 +58,17 @@ export function serverEnvironment(config: TemporalServerConfig): Record<string, 
     }
     if (typeof value === 'string' || value === undefined) {
       settings[key] = value;
+    } else if ((key === 'TEMPORAL_METRICS_ENABLED' || key === 'TEMPORAL_VERSION_CHECK_DISABLED') && typeof value === 'boolean') {
+      settings[key] = String(value);
+    } else if ((key === 'TEMPORAL_MATCHING_TARGETS' || key === 'TEMPORAL_CHASM_MODULES') && Array.isArray(value)) {
+      if ((key === 'TEMPORAL_MATCHING_TARGETS' && value.length === 0) ||
+          Array.from(value).some(item => typeof item !== 'string' || !item.trim() || item.includes(','))) {
+        throw new TypeError(`Invalid per-instance setting: ${key}`);
+      }
+      settings[key] = value.map(item => item.trim()).join(',');
     } else if (key.endsWith('_PORT') && typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535) {
       settings[key] = String(value);
-    } else if (key === 'TEMPORAL_SHUTDOWN_TIMEOUT' && value && typeof value === 'object' &&
+    } else if (key === 'TEMPORAL_SHUTDOWN_TIMEOUT' && value && typeof value === 'object' && 'milliseconds' in value &&
         Number.isSafeInteger(value.milliseconds) && value.milliseconds >= 1_000 && value.milliseconds <= 600_000) {
       settings[key] = `${value.milliseconds}ms`;
     } else {

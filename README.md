@@ -78,6 +78,11 @@ ports from 1 through 65,535 and a shutdown duration from 1,000 through
 600,000 milliseconds. These values become `"7243"` and `"30000ms"` in the
 instance's configuration. CLI-style strings work in the same object.
 
+For embedded instances, pass booleans for `TEMPORAL_METRICS_ENABLED` and
+`TEMPORAL_VERSION_CHECK_DISABLED`. Supply `TEMPORAL_MATCHING_TARGETS` as
+a list such as `["a:7235", "b:7235"]` and `TEMPORAL_CHASM_MODULES` as an array
+of module paths. The server trims each entry and joins them with commas.
+
 ## Documentation
 
 | Document | Contents |

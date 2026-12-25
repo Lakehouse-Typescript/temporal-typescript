@@ -190,3 +190,20 @@ test('embedded listener ports and durations use the CLI representation', () => {
     assert.throws(() => serverEnvironment({ TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds } }), TypeError);
   }
 });
+
+test('embedded switches and lists preserve CLI semantics', () => {
+  assert.deepEqual(serverEnvironment({
+    TEMPORAL_METRICS_ENABLED: false,
+    TEMPORAL_VERSION_CHECK_DISABLED: true,
+    TEMPORAL_MATCHING_TARGETS: [' a:7235 ', 'b:7235'],
+    TEMPORAL_CHASM_MODULES: [],
+  }), {
+    TEMPORAL_METRICS_ENABLED: 'false',
+    TEMPORAL_VERSION_CHECK_DISABLED: 'true',
+    TEMPORAL_MATCHING_TARGETS: 'a:7235,b:7235',
+    TEMPORAL_CHASM_MODULES: '',
+  });
+  for (const targets of [[], [' '], ['a:1,b:2']]) {
+    assert.throws(() => serverEnvironment({ TEMPORAL_MATCHING_TARGETS: targets }), TypeError);
+  }
+});
