@@ -149,6 +149,7 @@ const matchingCandidateCursorCleanupIntervalMs = 60_000;
 const permanentStartFailureLimit = 3;
 const permanentStartFailureCacheMaxSize = 10_000;
 const maxSpeculativeWorkflowTasks = 100_000;
+const speculativeWorkflowTaskRetryMs = 250;
 const speculativeWorkflowTaskCleanupIntervalMs = 1_000;
 if (!Number.isSafeInteger(pollRecheckIntervalMs) || pollRecheckIntervalMs < 100 || pollRecheckIntervalMs > 30_000) {
   throw new Error('TEMPORAL_MATCHING_POLL_RECHECK_MS must be an integer between 100 and 30000');
@@ -810,7 +811,7 @@ export class TemporalMatchingRpcService {
   private readonly speculativeWorkflowTasksByQueue = new Map<string, Set<string>>();
   private readonly speculativeWorkflowTaskOrder = new Map<string, bigint>();
   private readonly speculativeWorkflowTaskPollsInFlight = new Set<string>();
-  private readonly speculativeWorkflowTaskLastPollAt = new Map<string, number>();
+  private readonly speculativeWorkflowTaskRetries = new Map<string, NodeJS.Timeout>();
   private speculativeWorkflowTaskOrderSequence = 0n;
   private nextSpeculativeWorkflowTaskCleanupAt: number | undefined;
   private nextSpeculativeWorkflowTaskOverflowWarningAt: number | undefined;
@@ -1059,7 +1060,11 @@ export class TemporalMatchingRpcService {
     const task: SpeculativeWorkflowTask = { namespaceId, taskQueue, workflowId, runId, createdAt, attempt };
     const key = this.speculativeWorkflowTaskKey(task);
     const previous = this.speculativeWorkflowTasks.get(key);
-    if (previous && (previous.namespaceId !== namespaceId || previous.taskQueue !== taskQueue)) {
+    if (previous && previous.taskQueue === taskQueue && previous.createdAt === createdAt && previous.attempt === attempt) {
+      return {};
+    }
+    this.clearSpeculativeWorkflowTaskRetry(key);
+    if (previous && previous.taskQueue !== taskQueue) {
       this.removeSpeculativeWorkflowTaskQueueIndex(key, previous);
     }
     this.speculativeWorkflowTasks.set(key, task);
@@ -1371,15 +1376,18 @@ export class TemporalMatchingRpcService {
           }
           continue;
         }
-        const activePollerPartitions = pollerPartitionId === undefined
-          ? undefined
-          : new Set(await this.taskStore.getTaskQueuePollerPartitions(namespaceId, taskQueue, taskQueueType));
         const ownedPartitionsByQueue = new Map<string, Set<number>>();
         await Promise.all(pollTaskQueues.map(async candidateTaskQueue => {
+          // Queue versions were captured before this check, so an arrival racing it wakes the poll.
+          if (this.taskStore.hasReadyTasks &&
+            !await this.taskStore.hasReadyTasks(namespaceId, candidateTaskQueue, taskQueueType)) return;
           ownedPartitionsByQueue.set(candidateTaskQueue, new Set(await this.ownedTaskQueuePartitions(
             namespaceId, candidateTaskQueue, taskQueueType,
           )));
         }));
+        const activePollerPartitions = pollerPartitionId === undefined || !ownedPartitionsByQueue.size
+          ? undefined
+          : new Set(await this.taskStore.getTaskQueuePollerPartitions(namespaceId, taskQueue, taskQueueType));
         const candidateScanRequests: Array<{
           taskQueue: string;
           kind: MatchingTaskKind;
@@ -1596,30 +1604,33 @@ export class TemporalMatchingRpcService {
           const speculativeTask = this.speculativeWorkflowTaskFor(namespaceId, pollTaskQueues);
           if (speculativeTask) {
             const key = this.speculativeWorkflowTaskKey(speculativeTask);
-            const lastPollAt = this.speculativeWorkflowTaskLastPollAt.get(key);
-            if (!this.speculativeWorkflowTaskPollsInFlight.has(key) &&
-              (lastPollAt === undefined || monotonicNow() - lastPollAt >= 250)) {
-              this.speculativeWorkflowTaskPollsInFlight.add(key);
-              try {
-                const response = await this.history.pollSpeculativeWorkflowTask(
-                  namespaceId,
-                  speculativeTask.taskQueue,
-                  pollRequest,
-                  { workflowId: speculativeTask.workflowId, runId: speculativeTask.runId },
-                );
-                if (Buffer.from(response.taskToken ?? new Uint8Array()).byteLength > 0) {
-                  this.removeSpeculativeWorkflowTask(key);
-                  return await deliverStartedTask(toMatchingWorkflowTaskQueueResponse(response), () => scalingDecision(true, false));
-                }
-              } catch (error) {
-                const code = Number((error as { code?: unknown } | null)?.code);
-                if (code !== status.UNAVAILABLE && code !== status.DEADLINE_EXCEEDED) throw error;
-              } finally {
-                this.speculativeWorkflowTaskPollsInFlight.delete(key);
-                if (this.speculativeWorkflowTasks.has(key)) {
-                  this.speculativeWorkflowTaskLastPollAt.set(key, monotonicNow());
-                }
-                else this.speculativeWorkflowTaskLastPollAt.delete(key);
+            this.speculativeWorkflowTaskPollsInFlight.add(key);
+            try {
+              const response = await this.history.pollSpeculativeWorkflowTask(
+                namespaceId,
+                speculativeTask.taskQueue,
+                pollRequest,
+                { workflowId: speculativeTask.workflowId, runId: speculativeTask.runId },
+              );
+              if (Buffer.from(response.taskToken ?? new Uint8Array()).byteLength > 0) {
+                if (this.speculativeWorkflowTasks.get(key) === speculativeTask) this.removeSpeculativeWorkflowTask(key);
+                return await deliverStartedTask(toMatchingWorkflowTaskQueueResponse(response), () => scalingDecision(true, false));
+              }
+            } catch (error) {
+              const code = Number((error as { code?: unknown } | null)?.code);
+              if (code !== status.UNAVAILABLE && code !== status.DEADLINE_EXCEEDED) throw error;
+            } finally {
+              this.speculativeWorkflowTaskPollsInFlight.delete(key);
+              const pending = this.speculativeWorkflowTasks.get(key);
+              if (pending === speculativeTask) {
+                const retry = setTimeout(() => {
+                  this.speculativeWorkflowTaskRetries.delete(key);
+                  this.wakePollWaiters(this.taskQueueWakeKey(namespaceId, pending.taskQueue));
+                }, speculativeWorkflowTaskRetryMs);
+                this.speculativeWorkflowTaskRetries.set(key, retry.unref());
+              } else if (pending) {
+                // A new attempt arrived for this execution while History was answering the previous poll.
+                this.wakePollWaiters(this.taskQueueWakeKey(namespaceId, pending.taskQueue));
               }
             }
           }
@@ -1901,6 +1912,8 @@ export class TemporalMatchingRpcService {
           this.removeSpeculativeWorkflowTask(key);
           continue;
         }
+        // Selection and wake-up must agree. An immediate wake here can starve the in-flight History RPC.
+        if (this.speculativeWorkflowTaskPollsInFlight.has(key) || this.speculativeWorkflowTaskRetries.has(key)) continue;
         const order = this.speculativeWorkflowTaskOrder.get(key);
         if (order !== undefined && (selectedOrder === undefined || order < selectedOrder)) {
           selected = task;
@@ -1923,12 +1936,20 @@ export class TemporalMatchingRpcService {
     }
   }
 
+  private clearSpeculativeWorkflowTaskRetry(key: string): void {
+    const retry = this.speculativeWorkflowTaskRetries.get(key);
+    if (retry) {
+      clearTimeout(retry);
+      this.speculativeWorkflowTaskRetries.delete(key);
+    }
+  }
+
   private removeSpeculativeWorkflowTask(key: string): void {
     const task = this.speculativeWorkflowTasks.get(key);
     if (!task) return;
     this.speculativeWorkflowTasks.delete(key);
     this.speculativeWorkflowTaskOrder.delete(key);
-    this.speculativeWorkflowTaskLastPollAt.delete(key);
+    this.clearSpeculativeWorkflowTaskRetry(key);
     this.removeSpeculativeWorkflowTaskQueueIndex(key, task);
   }
 

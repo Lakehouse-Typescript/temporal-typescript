@@ -318,3 +318,57 @@ test('fairness probes reach an eligible task behind an ineligible key head', asy
   }
   assert.ok(polledEligible, 'polls reach the eligible task');
 });
+
+test('idle workflow polls skip candidate pages and still observe tasks arriving before sleep', async t => {
+  const store = new SQLiteMatchingTaskStore(':memory:', 16);
+  t.after(() => store.close());
+  const namespaceId = 'idle';
+  const taskQueue = 'queue';
+  store.applySnapshot(matchingTaskSnapshot(namespaceId, taskQueue, { id: 'unrelated-activity' }));
+  const pages = t.mock.method(store, 'listCandidatePage');
+  const wait = store.waitForTaskQueueChange.bind(store);
+  let idleReads: number | undefined;
+  store.waitForTaskQueueChange = (...args) => {
+    idleReads = pages.mock.callCount();
+    store.applySnapshot(matchingTaskSnapshot(namespaceId, taskQueue, { id: 'new-workflow', kind: 'workflow' }));
+    return wait(...args);
+  };
+  const history = {
+    prepareMatchingPoll: async () => ({ namespaceName: 'ns', queueConfig: {} }),
+    evaluateMatchingTaskCandidates: async () => ({
+      decisions: new Map([['new-workflow', { eligible: true }]]), queueConfig: {},
+    }),
+    recordWorkflowTaskStarted: async () => ({ taskToken: Buffer.from([1]) }),
+  } as unknown as TemporalHistoryClient;
+  const service = new TemporalMatchingRpcService(asyncifyMatchingTaskStore(store), history, 2_000) as unknown as {
+    poll(request: Record<string, unknown>, kind: 'workflow', cancelled: () => boolean): Promise<{ taskToken?: Uint8Array }>;
+  };
+  const response = await service.poll({
+    namespaceId, pollerId: 'poller', pollRequest: { identity: 'worker', taskQueue: { name: taskQueue } },
+  }, 'workflow', () => false);
+  assert.equal(response.taskToken?.length, 1);
+  assert.equal(idleReads, 0);
+  assert.ok(pages.mock.callCount() > 0);
+});
+
+test('SQLite readiness includes due tasks and expired leases for the requested queue type', t => {
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const store = new SQLiteMatchingTaskStore(':memory:', 16);
+  t.after(() => store.close());
+  const namespaceId = 'ready';
+  const taskQueue = 'queue';
+  const taskQueueType = temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY;
+  const ready = () => store.hasReadyTasks(namespaceId, taskQueue, taskQueueType);
+  store.applySnapshot(matchingTaskSnapshot(namespaceId, taskQueue, { id: 'delayed', availableAt: now + 100 }));
+  assert.equal(ready(), false);
+  now += 100;
+  assert.equal(ready(), true);
+  assert.equal(store.hasReadyTasks(namespaceId, 'other', taskQueueType), false);
+  const leased = store.leaseTask({ namespaceId, taskQueue, taskQueueType, kind: 'activity', owner: 'worker',
+    leaseMs: 30_000, queueConfig: {}, eligible: () => ({ eligible: true }) });
+  assert.ok(leased);
+  assert.equal(ready(), false);
+  now = leased.leaseUntil;
+  assert.equal(ready(), true);
+});

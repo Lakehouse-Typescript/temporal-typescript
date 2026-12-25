@@ -862,10 +862,9 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
 
   getTaskQueuePollerPartitions(namespaceId: string, taskQueue: string, taskQueueType: number): number[] {
     const now = Date.now();
-    this.db.prepare('DELETE FROM matching_task_pollers WHERE history_until <= ?').run(now);
     const rows = this.db.prepare(`SELECT DISTINCT partition_id FROM matching_task_pollers
-      WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND lease_until > ?
-      ORDER BY partition_id`).all(namespaceId, taskQueue, taskQueueType, now) as Array<{ partition_id: number }>;
+      WHERE namespace_id = ? AND task_queue = ? AND task_queue_type = ? AND lease_until > ? AND history_until > ?
+      ORDER BY partition_id`).all(namespaceId, taskQueue, taskQueueType, now, now) as Array<{ partition_id: number }>;
     return rows.map(row => row.partition_id);
   }
 
@@ -1256,6 +1255,19 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
       ...(partitionId === undefined ? {} : { partitionId }),
       ...(partitionIds === undefined ? {} : { partitionIds }),
     }).candidates;
+  }
+
+  hasReadyTasks(namespaceId: string, taskQueue: string, taskQueueType: number): boolean {
+    const kinds = matchingTaskKindsForQueueType(taskQueueType);
+    if (!kinds.length) return false;
+    const now = Date.now();
+    const queue = `poll_namespace_id = ? AND task_queue = ? AND task_kind IN (${kinds.map(() => '?').join(', ')})`;
+    // Separate branches let SQLite seek by available_at and lease_until, respectively.
+    return this.db.prepare(`SELECT 1 FROM matching_tasks WHERE ${queue} AND state = 'queued' AND available_at <= ?
+      UNION ALL
+      SELECT 1 FROM matching_tasks INDEXED BY matching_tasks_lease
+        WHERE ${queue} AND state = 'leased' AND lease_until <= ? AND available_at <= ?
+      LIMIT 1`).get(namespaceId, taskQueue, ...kinds, now, namespaceId, taskQueue, ...kinds, now, now) !== undefined;
   }
 
   listCandidatePage(query: MatchingTaskCandidatePageQuery): MatchingTaskCandidatePage {

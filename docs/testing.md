@@ -78,6 +78,21 @@ The [Optional integrations workflow](../.github/workflows/integrations.yml) runs
 
 ## Benchmarks
 
+### Workflow updates with multiple workers
+
+Start the server with `npm run dev`. In another terminal, use Python 3.11 or newer to run the same counter workflow with two and four independent Python SDK workers.
+
+```sh
+python3 -m venv /tmp/temporal-bench
+/tmp/temporal-bench/bin/python -m pip install temporalio
+/tmp/temporal-bench/bin/python bench/workflow-updates.py --workers 2 --health-url http://127.0.0.1:7260/healthz
+/tmp/temporal-bench/bin/python bench/workflow-updates.py --workers 4 --health-url http://127.0.0.1:7260/healthz
+```
+
+Each run uses a fresh task queue, verifies all 20 sequential update results and the final balance, and reports median, p95 and maximum latency in milliseconds. The optional readiness probe starts 10 ms after each update begins. Check `health_errors` alongside the latency percentiles. Use `--updates` to change the sample size and `--target host:port` to compare servers, including a Temporal CLI dev server. Supply `--health-url` for targets that expose HTTP readiness.
+
+### Workflow throughput and history scaling
+
 `npm run bench -- [workflows] [concurrency]` runs `bench/workflow-throughput.ts` against an in-process service on in-memory SQLite. It reports:
 
 - **Throughput**: workflows per second for a workflow that schedules one activity and completes, driven by concurrent pollers over gRPC, with p50 and p99 workflow-task completion latency.

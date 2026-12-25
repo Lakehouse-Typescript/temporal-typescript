@@ -492,6 +492,8 @@ export interface MatchingTaskStore {
     partitionId?: number,
     partitionIds?: readonly number[],
   ): LeasedTask[] | Promise<LeasedTask[]>;
+  /** A cheap negative result skips partition discovery and candidate reads for this poll iteration. */
+  hasReadyTasks?(namespaceId: string, taskQueue: string, taskQueueType: number): boolean | Promise<boolean>;
   listCandidatePage?(query: MatchingTaskCandidatePageQuery): MatchingTaskCandidatePage | Promise<MatchingTaskCandidatePage>;
   listTaskQueueTasks(query: MatchingTaskQueueQuery): MatchingTaskQueueRecord[] | Promise<MatchingTaskQueueRecord[]>;
   leaseTask(options: MatchingTaskLeaseOptions): LeasedTask | undefined | Promise<LeasedTask | undefined>;

@@ -10,6 +10,7 @@ import type { LeasedTask } from '../src/domain.js';
 import { matchingTaskIdInPartition, matchingTaskSnapshot, openMatchingStore } from './support/matching-store-backends.js';
 
 interface ServiceInternals {
+  addSpeculativeWorkflowTask(request: Record<string, unknown>): void;
   poll(request: Record<string, any>, kind: string, cancelled: () => boolean): Promise<Record<string, any>>;
   dispatchNexusTask(request: Record<string, any>, cancelled: () => boolean): Promise<Record<string, any>>;
   respondNexusTaskDispatch(request: Record<string, any>): Record<string, never>;
@@ -80,6 +81,104 @@ function workflowPoll(identity = 'worker-1'): Record<string, any> {
     pollRequest: { identity, taskQueue: { name: 'queue', kind: 1 } },
   };
 }
+
+function enqueueUpdate(service: ServiceInternals, workflowId: string): void {
+  service.addSpeculativeWorkflowTask({
+    namespaceId: 'namespace-id', taskQueue: 'queue', workflowExecution: { workflowId, runId: 'run' },
+  });
+}
+
+test('competing pollers yield to History while a speculative task is in flight', async () => {
+  const { store, raw } = fakeStore([]);
+  let scans = 0;
+  raw.getTaskQueueChangeVersion = async () => ++scans;
+  let starts = 0;
+  const service = new TemporalMatchingRpcService(store, fakeHistory({
+    pollSpeculativeWorkflowTask: async () => {
+      starts++;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return { taskToken: Buffer.from([1]) };
+    },
+  }), 1_000) as unknown as ServiceInternals;
+  enqueueUpdate(service, 'first');
+  // Bound a broken poll loop even if it starves the setImmediate above.
+  const cancelled = () => scans > 10;
+  const first = service.poll(workflowPoll(), 'workflow', cancelled);
+  const second = service.poll(workflowPoll(), 'workflow', cancelled);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(scans, 2);
+  enqueueUpdate(service, 'second');
+  const responses = await Promise.all([first, second]);
+  assert.equal(starts, 2);
+  assert.ok(responses.every(response => response.taskToken?.length === 1));
+});
+
+test('pollers skip a busy execution and retry an empty speculative response after the cooldown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, raw } = fakeStore([]);
+  let scans = 0;
+  raw.getTaskQueueChangeVersion = async () => ++scans;
+  const starts: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const service = new TemporalMatchingRpcService(store, fakeHistory({
+    pollSpeculativeWorkflowTask: async (_ns: string, _queue: string, _request: unknown, execution: { workflowId: string }) => {
+      starts.push(execution.workflowId);
+      if (starts.length === 1) {
+        await pending;
+        return {};
+      }
+      return { taskToken: Buffer.from([starts.length]) };
+    },
+  }), 2_000) as unknown as ServiceInternals;
+  enqueueUpdate(service, 'first');
+  enqueueUpdate(service, 'second');
+  const poll = () => service.poll(workflowPoll(), 'workflow', () => scans > 10);
+  const first = poll();
+  const second = poll();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ['first', 'second']);
+  enqueueUpdate(service, 'third');
+  release();
+  assert.deepEqual(Buffer.from((await second).taskToken), Buffer.from([2]));
+  assert.deepEqual(Buffer.from((await first).taskToken), Buffer.from([3]));
+  const retry = poll();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(249);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ['first', 'second', 'third']);
+  assert.equal(scans, 4);
+  t.mock.timers.tick(1);
+  assert.deepEqual(Buffer.from((await retry).taskToken), Buffer.from([4]));
+  assert.deepEqual(starts, ['first', 'second', 'third', 'first']);
+});
+
+test('a new speculative attempt survives the previous attempt completing in History', async () => {
+  const { store } = fakeStore([]);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let starts = 0;
+  const service = new TemporalMatchingRpcService(store, fakeHistory({
+    pollSpeculativeWorkflowTask: async () => {
+      const attempt = ++starts;
+      if (attempt === 1) await pending;
+      return { taskToken: Buffer.from([attempt]) };
+    },
+  }), 1_000) as unknown as ServiceInternals;
+  enqueueUpdate(service, 'counter');
+  const first = service.poll(workflowPoll(), 'workflow', () => false);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(starts, 1);
+  service.addSpeculativeWorkflowTask({
+    namespaceId: 'namespace-id', taskQueue: 'queue', workflowExecution: { workflowId: 'counter', runId: 'run' }, attempt: 2,
+  });
+  const second = service.poll(workflowPoll(), 'workflow', () => false);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(starts, 1);
+  release();
+  assert.deepEqual(Buffer.from((await first).taskToken), Buffer.from([1]));
+  assert.deepEqual(Buffer.from((await second).taskToken), Buffer.from([2]));
+});
 
 test('a task started after the poll was cancelled is redelivered to the next poll of the same worker', async () => {
   const { store, calls } = fakeStore([leasedTask('task-1')]);
