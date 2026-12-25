@@ -107,6 +107,7 @@ export interface GrpcServices {
   healthServices: GrpcHealthService[];
   /** True while this process owns at least one History shard. */
   historyReady: () => Promise<boolean>;
+  matchingReady: () => Promise<boolean>;
 }
 
 /** Creates the gRPC servers and registers the services and health checks this role serves. */
@@ -282,5 +283,6 @@ export function registerGrpcServices(deps: GrpcServiceDependencies): GrpcService
     matchingLongPollDrainer,
     healthServices: grpcHealthServices,
     historyReady,
+    matchingReady,
   };
 }

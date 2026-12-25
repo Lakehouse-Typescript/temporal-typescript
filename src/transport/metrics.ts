@@ -301,6 +301,7 @@ export class PrometheusRpcMetrics {
   private workerDeploymentOneTimeOverridesFulfilled = 0;
   private taskQueueUserDataReplicationDropped = 0;
   private readonly startedAtSeconds = Date.now() / 1000;
+  private matchingBacklogAgeSeconds?: number;
   private backgroundQueueSnapshotAtSeconds = 0;
   private backgroundQueueSnapshotFailures = 0;
   private historyShardsOwned: number | undefined;
@@ -427,7 +428,8 @@ export class PrometheusRpcMetrics {
     };
   }
 
-  recordBackgroundQueueSnapshot(depths: Readonly<Record<string, number | undefined>>, updatedAtMs = Date.now()): void {
+  recordBackgroundQueueSnapshot(depths: Readonly<Record<string, number | undefined>>, updatedAtMs = Date.now(), matchingAgeMs?: number): void {
+    if (matchingAgeMs !== undefined) this.matchingBacklogAgeSeconds = Math.max(0, matchingAgeMs) / 1000;
     for (const [queue, depth] of Object.entries(depths)) {
       if (depth === undefined || !Number.isFinite(depth)) continue;
       this.backgroundQueueDepths.set(queue, Math.max(0, Math.floor(depth)));
@@ -897,6 +899,13 @@ export class PrometheusRpcMetrics {
     for (const [queue, depth] of [...this.backgroundQueueDepths.entries()].sort(([left], [right]) =>
       compareStringsOrdinal(left, right))) {
       lines.push(`temporal_background_queue_depth{queue="${escapeLabel(queue)}"} ${depth}`);
+    }
+    if (this.matchingBacklogAgeSeconds !== undefined) {
+      lines.push(
+        '# HELP temporal_matching_backlog_age_seconds Age since creation of the oldest ready Matching task.',
+        '# TYPE temporal_matching_backlog_age_seconds gauge',
+        `temporal_matching_backlog_age_seconds ${labelValue(this.matchingBacklogAgeSeconds)}`,
+      );
     }
     lines.push(
       '# HELP temporal_background_queue_snapshot_timestamp_seconds Unix timestamp of the last successful background queue snapshot.',

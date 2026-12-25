@@ -126,7 +126,7 @@ export async function startTemporalServer(options: TemporalServerOptions = {}): 
     });
     const lifecycle = createServerLifecycle();
     const healthServer = createHealthServer({
-      config, lifecycle, asyncStore, matchingTaskQueue, historyClient, historyReady: grpc.historyReady,
+      config, lifecycle, historyReady: grpc.historyReady, matchingReady: grpc.matchingReady,
     });
 
     shutdown = createShutdown({

@@ -1172,6 +1172,10 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
   }
 
   async getQueueDepth(now: number): Promise<number> {
+    return (await this.getQueueBacklogStats(now)).approximateBacklogCount;
+  }
+
+  async getQueueBacklogStats(now: number) {
     this.assertOpen();
     const ids = new Set<string>();
     for (let bucket = 0; bucket < matchingBucketCount; bucket += 1) {
@@ -1182,14 +1186,17 @@ export class CassandraMatchingTaskStore implements AsyncMatchingTaskStore {
       for (const row of [...queued, ...expired]) if (typeof row.task_id === 'string') ids.add(row.task_id);
     }
     let depth = 0;
+    let oldest = now;
     await forEachConcurrent([...ids], 32, async id => {
       const row = await this.getTaskById(id);
       if (!row || row.deleted || row.available_at === null) return;
       if (row.state === 'queued' && row.available_at <= BigInt(now)) depth += 1;
       else if (row.state === 'leased' && row.lease_until !== null && row.lease_until <= BigInt(now) &&
         row.available_at <= BigInt(now)) depth += 1;
+      else return;
+      if (row.created_at !== null) oldest = Math.min(oldest, Number(row.created_at));
     });
-    return depth;
+    return { approximateBacklogCount: depth, approximateBacklogAgeMs: now - oldest };
   }
 
   async getTaskQueueUserDataReplicationOutboxDepth(now: number): Promise<number> {

@@ -1,5 +1,7 @@
 # Temporal TypeScript Service
 
+Node.js `^22.14.0 || >=23.6.0` · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
 
 [Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
@@ -95,3 +97,6 @@ npm run bench            # throughput and history-length benchmark
 ```
 
 `npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL. See [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on the minimum supported Node.js version and current 22 and 24 releases, with the coverage threshold and an `npm audit` of runtime dependencies on 24. The [Optional integrations workflow](.github/workflows/integrations.yml) runs PostgreSQL and MySQL database checks on demand and runs Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication on a schedule or on demand. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
+
+[lh-pkg]: https://www.npmjs.com/package/temporal-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

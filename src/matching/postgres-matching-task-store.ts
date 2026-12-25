@@ -524,11 +524,18 @@ export class PostgresMatchingTaskStore implements AsyncMatchingTaskStore {
   }
 
   async getQueueDepth(now: number): Promise<number> {
-    const result = await this.pool.query<{ count: string | number }>(`SELECT
-      (SELECT COUNT(*) FROM matching_tasks WHERE state = 'queued' AND available_at <= $1) +
-      (SELECT COUNT(*) FROM matching_tasks WHERE state = 'leased' AND lease_until <= $1
-        AND available_at <= $1) AS count`, [now]);
-    return Number(result.rows[0]?.count ?? 0);
+    return (await this.getQueueBacklogStats(now)).approximateBacklogCount;
+  }
+
+  async getQueueBacklogStats(now: number) {
+    const result = await this.pool.query<{ count: string | number; oldest: string | number | null }>(`SELECT COUNT(*) AS count, MIN(created_at) AS oldest
+      FROM matching_tasks WHERE available_at <= $1
+        AND (state = 'queued' OR (state = 'leased' AND lease_until <= $1))`, [now]);
+    const row = result.rows[0];
+    return {
+      approximateBacklogCount: Number(row?.count ?? 0),
+      approximateBacklogAgeMs: Math.max(0, now - Number(row?.oldest ?? now)),
+    };
   }
 
   async getTaskQueueUserDataReplicationOutboxDepth(now: number): Promise<number> {

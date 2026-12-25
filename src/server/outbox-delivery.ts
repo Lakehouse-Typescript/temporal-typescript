@@ -306,9 +306,16 @@ export function createOutboxDrains(deps: OutboxDeliveryDependencies): OutboxDrai
     if (!matchingClient) return result;
     const historyStore = asyncStore;
     if (!historyStore || !await historyStore.hasOwnedHistoryShards()) return result;
+    // A recovery batch can contain 50 tasks from one namespace. Share the lookup only within this drain.
+    const namespaces = new Map<string, ReturnType<typeof historyStore.getNamespaceById>>();
     const resetBadBinaryWorkflowTask = async (snapshot: MatchingTaskSnapshot): Promise<boolean> => {
       if (!historyClient || snapshot.kind !== 'workflow' || snapshot.state !== 'queued') return false;
-      const namespace = await historyStore.getNamespaceById(snapshot.namespaceId);
+      let lookup = namespaces.get(snapshot.namespaceId);
+      if (!lookup) {
+        lookup = historyStore.getNamespaceById(snapshot.namespaceId);
+        namespaces.set(snapshot.namespaceId, lookup);
+      }
+      const namespace = await lookup;
       if (!namespace || Object.keys(namespace.badBinaries ?? {}).length === 0) return false;
       const candidate = {
         ...snapshot,

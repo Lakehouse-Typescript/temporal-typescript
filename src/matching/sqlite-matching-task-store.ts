@@ -539,11 +539,17 @@ export class SQLiteMatchingTaskStore implements MatchingTaskStore {
   }
 
   getQueueDepth(now: number): number {
-    const result = this.db.prepare(`SELECT
-      (SELECT COUNT(*) FROM matching_tasks WHERE state = 'queued' AND available_at <= ?) +
-      (SELECT COUNT(*) FROM matching_tasks WHERE state = 'leased' AND lease_until <= ?
-        AND available_at <= ?) AS count`).get(now, now, now) as { count: number };
-    return result.count;
+    return (this.getQueueBacklogStats(now)).approximateBacklogCount;
+  }
+
+  getQueueBacklogStats(now: number) {
+    const row = this.db.prepare(`SELECT COUNT(*) AS count, MIN(created_at) AS oldest
+      FROM matching_tasks WHERE available_at <= ?
+        AND (state = 'queued' OR (state = 'leased' AND lease_until <= ?))`).get(now, now) as { count: string | number; oldest: string | number | null };
+    return {
+      approximateBacklogCount: Number(row?.count ?? 0),
+      approximateBacklogAgeMs: Math.max(0, now - Number(row?.oldest ?? now)),
+    };
   }
 
   getTaskQueueUserDataReplicationOutboxDepth(now: number): number {

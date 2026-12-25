@@ -4,10 +4,56 @@
 
 | Endpoint | Default | Meaning |
 | --- | --- | --- |
-| `GET /healthz` on `TEMPORAL_HEALTH_PORT` | `0.0.0.0:7260` | `200 {"status":"SERVING"}` when the process can serve its role. A History host reports serving once it owns at least one History shard, so a host that just started, or that lost every shard, reports `NOT_SERVING` |
-| `GET /healthz` on `TEMPORAL_MATCHING_HEALTH_PORT` | `0.0.0.0:7261` | Matching readiness |
+| `GET /healthz` on `TEMPORAL_HEALTH_PORT` | `127.0.0.1:7260` | `200 {"status":"SERVING"}` when the process can serve its role. A History host reports serving once it owns at least one History shard, so a host that just started, or that lost every shard, reports `NOT_SERVING` |
+| `GET /healthz` on `TEMPORAL_MATCHING_HEALTH_PORT` | `127.0.0.1:7261` | Matching storage and the History service are ready |
+| gRPC `grpc.health.v1.Health/Check` on the API frontend | `127.0.0.1:7233` | Set `service` to `temporal.api.workflowservice.v1.WorkflowService` to check the route to History |
 
-Use `/healthz` as the readiness probe. For liveness, prefer a long timeout or a TCP check: a History host can be alive but `NOT_SERVING` for one shard-lease period (`TEMPORAL_HISTORY_SHARD_LEASE_MS`, default 15 s) while it takes over shards.
+A listener log means the socket is open. In a split deployment, start History first,
+then Matching and the other roles. Probe each role at its own address. The API role
+uses the gRPC probe. Give liveness checks time for at least one shard lease
+(`TEMPORAL_HISTORY_SHARD_LEASE_MS`, default 15 s) during ownership transfers.
+
+### Start a worker during recovery
+
+Copy [wait-for-frontend.mjs](wait-for-frontend.mjs) beside the worker. It calls
+`GetSystemInfo` with a deadline and retries transient failures with jitter for up
+to one minute. Authentication and configuration errors reach the caller immediately.
+
+```js
+import { Connection } from '@temporalio/client';
+import { NativeConnection, Worker } from '@temporalio/worker';
+import { waitForFrontend } from './wait-for-frontend.mjs';
+
+const address = process.env.TEMPORAL_ADDRESS ?? '127.0.0.1:7233';
+await waitForFrontend(Connection, { address });
+const connection = await NativeConnection.connect({ address });
+try {
+  const worker = await Worker.create({
+    connection, taskQueue: 'orders', activities: { greet: async name => `Hello ${name}` },
+  });
+  await worker.run();
+} finally {
+  await connection.close();
+}
+```
+
+Keep a running worker alive through a brief outage so the SDK can reconnect.
+Use a supervisor with backoff to restart the process if startup or the run loop
+exits with an error. A successful probe describes that moment in time.
+
+### Observe a backlog
+
+Follow `temporal_matching_backlog_age_seconds` with
+`temporal_background_queue_depth{queue="matching_tasks"}` and
+`temporal_background_queue_snapshot_timestamp_seconds`. Age starts at creation
+of the oldest eligible task. Future tasks and active leases join the measurement
+when they become eligible. An empty queue reports zero. Compare this with the
+History host's Matching outbox depth to locate the wait before or after dispatch.
+
+From a checkout, run `BENCH_THROUGHPUT_ONLY=1 npm run bench -- 128 8` for
+128 single-activity workflows at concurrency eight. It reports completed workflows
+per second and the median and p99 time from the activity completion reply to receipt
+of the next workflow task, including polling and transport.
 
 ## Recover an Activity after a payment succeeds
 

@@ -748,6 +748,12 @@ for (const backend of matchingStoreBackends) {
       assert.equal(lease?.id, leased);
 
       const at = Date.now();
+      assert.deepEqual(await store.getQueueBacklogStats?.(at), {
+        approximateBacklogCount: 1, approximateBacklogAgeMs: at - (now - 4_000),
+      });
+      assert.deepEqual(await store.getQueueBacklogStats?.(at + 20_000), {
+        approximateBacklogCount: 2, approximateBacklogAgeMs: at + 20_000 - (now - 7_000),
+      });
       assert.equal(await store.getQueueDepth(at), 1, 'only the ready task');
       assert.equal(await store.getQueueDepth(at + 20_000), 2, 'the lease has expired by then');
       assert.equal(await store.getQueueDepth(at + 120_000), 3, 'the future task is available by then');

@@ -402,6 +402,8 @@ export interface MatchingTaskStore {
   close(): void | Promise<void>;
   healthCheck(): void | Promise<void>;
   getQueueDepth(now: number): number | Promise<number>;
+  /** Age from creation of the oldest task eligible for dispatch, including expired leases. */
+  getQueueBacklogStats?(now: number): MatchingTaskQueuePartitionBacklogStats | Promise<MatchingTaskQueuePartitionBacklogStats>;
   getTaskQueueUserDataReplicationOutboxDepth(now: number): number | Promise<number>;
   needsBootstrap(): boolean | Promise<boolean>;
   completeBootstrap(): void | Promise<void>;

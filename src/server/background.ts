@@ -100,9 +100,8 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       const historyDepths = asyncStore
         ? await asyncStore.getBackgroundQueueDepths(snapshotAt)
         : {};
-      const matchingDepth = matchingTaskQueue
-        ? await matchingTaskQueue.getQueueDepth(snapshotAt)
-        : undefined;
+      const backlog = await matchingTaskQueue?.getQueueBacklogStats?.(snapshotAt);
+      const matchingDepth = backlog?.approximateBacklogCount ?? await matchingTaskQueue?.getQueueDepth(snapshotAt);
       const taskQueueUserDataReplicationDepth = matchingTaskQueue
         ? await matchingTaskQueue.getTaskQueueUserDataReplicationOutboxDepth(snapshotAt)
         : undefined;
@@ -120,7 +119,7 @@ export function startBackgroundProcessors(deps: BackgroundProcessorDependencies)
       if (taskQueueUserDataReplicationDepth !== undefined) {
         depths.task_queue_user_data_replication_outbox = taskQueueUserDataReplicationDepth;
       }
-      prometheusMetrics.recordBackgroundQueueSnapshot(depths, snapshotAt);
+      prometheusMetrics.recordBackgroundQueueSnapshot(depths, snapshotAt, backlog?.approximateBacklogAgeMs);
       if (ownedHistoryShards) prometheusMetrics.recordHistoryShardsOwned(ownedHistoryShards.length);
     }).catch(error => {
       prometheusMetrics.recordBackgroundQueueSnapshotFailure();

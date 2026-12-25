@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { waitForFrontend } from '../../docs/wait-for-frontend.mjs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -51,6 +52,7 @@ for (const backend of availableBackends()) {
         logger: new DefaultLogger('ERROR'),
       });
       const connect = async () => {
+        await waitForFrontend(Connection, { address: addresses.frontendAddress });
         native = await NativeConnection.connect({ address: addresses.frontendAddress });
         connection = await Connection.connect({ address: addresses.frontendAddress });
         worker = await Worker.create({

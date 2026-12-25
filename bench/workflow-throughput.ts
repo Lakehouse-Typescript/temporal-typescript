@@ -224,7 +224,7 @@ async function pollTask(
   throw new Error(`Timed out waiting for ${method} on ${taskQueue}`);
 }
 
-async function runWorkflow(harness: BenchTarget, id: string, latencies: number[]): Promise<void> {
+async function runWorkflow(harness: BenchTarget, id: string, latencies: number[], followUps: number[]): Promise<void> {
   const queue = `queue-${id}`;
   await harness.rpc('startWorkflowExecution', {
     namespace, workflowId: id, workflowType: { name: 'bench' }, taskQueue: { name: queue }, requestId: id, identity: 'bench',
@@ -248,7 +248,9 @@ async function runWorkflow(harness: BenchTarget, id: string, latencies: number[]
   await harness.rpc('respondActivityTaskCompleted', {
     namespace, taskToken: activity.taskToken, identity: 'bench-worker', result: { payloads: [] },
   });
+  const completed = performance.now();
   const second = await poll(queue, 'pollWorkflowTaskQueue');
+  followUps.push(performance.now() - completed);
   started = performance.now();
   await harness.rpc('respondWorkflowTaskCompleted', {
     namespace, taskToken: second.taskToken, identity: 'bench-worker',
@@ -262,18 +264,21 @@ async function runWorkflow(harness: BenchTarget, id: string, latencies: number[]
 
 async function throughput(harness: BenchTarget, workflows: number, concurrency: number): Promise<void> {
   const latencies: number[] = [];
+  const followUps: number[] = [];
   let next = 0;
   const started = performance.now();
   await Promise.all(Array.from({ length: concurrency }, async () => {
     while (next < workflows) {
       const index = next++;
-      await runWorkflow(harness, `wf-${index}`, latencies);
+      await runWorkflow(harness, `wf-${index}`, latencies, followUps);
     }
   }));
   const seconds = (performance.now() - started) / 1000;
   console.log(`throughput: ${workflows} workflows in ${seconds.toFixed(2)}s = ${(workflows / seconds).toFixed(1)} workflows/s ` +
     `(concurrency ${concurrency}); workflow task completion p50 ${percentile(latencies, 0.5).toFixed(1)}ms ` +
     `p99 ${percentile(latencies, 0.99).toFixed(1)}ms`);
+  console.log(`activity completion reply to next workflow task: p50 ${percentile(followUps, 0.5).toFixed(1)}ms ` +
+    `p99 ${percentile(followUps, 0.99).toFixed(1)}ms`);
 }
 
 async function historyScaling(harness: BenchTarget, checkpoints: number[]): Promise<void> {

@@ -14,20 +14,23 @@
       "default": "./dist/index.js"
     }
   },
-  "description": "A Temporal-compatible workflow server with durable history and task delivery.",
+  "description": "Run a Temporal-compatible workflow server in TypeScript with durable history and task delivery.",
   "license": "Apache-2.0",
   "keywords": [
     "temporal",
     "workflow",
     "durable-execution",
-    "server"
+    "server",
+    "typescript",
+    "workflow-engine",
+    "grpc"
   ],
   "bin": {
     "temporal-typescript": "bin/temporal-typescript.js"
   },
   "files": [
     "bin/",
-    "dist/",
+    "dist/", "!dist/**/*.map",
     "docs/",
     "README.md",
     "CHANGELOG.md",
@@ -53,7 +56,7 @@
     "test:integrations": "node --import tsx --test --test-concurrency=1 test/e2e.test.ts test/distributed-deployment-e2e.test.ts test/external-visibility-live.test.ts",
     "test:sdk": "node --import tsx --test --test-force-exit --test-concurrency=1 test/sdk/*.test.mjs",
     "start": "node dist/server.js",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false --inlineSources false"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",
@@ -93,7 +96,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/temporal-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/temporal-typescript/issues"
   },

@@ -114,3 +114,28 @@ test('a snapshot Matching rejects as invalid is retired with its error instead o
   assert.match(undeliverable[0]![1], /namespaceId is required/);
   assert.equal(errors.length, 1, 'logged once');
 });
+
+test('workflow delivery shares namespace reads within a batch and refreshes them on the next claim', async () => {
+  const items = Array.from({ length: 50 }, (_, i) => {
+    const item = outboxItem(i);
+    return { ...item, snapshot: { ...item.snapshot, kind: 'workflow', namespaceId: i % 2 ? 'a' : 'b' } };
+  });
+  const reads: string[] = [];
+  const drains = createOutboxDrains({
+    config: { cluster: { name: 'active' } },
+    historyClient: {},
+    asyncStore: {
+      hasOwnedHistoryShards: async () => true,
+      claimMatchingTaskOutbox: async () => items,
+      completeMatchingTaskOutbox: async () => {},
+      retryMatchingTaskOutbox: async () => {},
+      getNamespaceById: async (id: string) => { reads.push(id); return {}; },
+    },
+    matchingClient: { syncTaskQueueTask: async () => {} },
+  } as unknown as OutboxDeliveryDependencies);
+  for (let i = 1; i <= 2; i++) {
+    assert.deepEqual(await drains.drainMatchingTaskOutbox(), { processed: 50, failures: 0 });
+    assert.equal(reads.filter(id => id === 'a').length, i);
+    assert.equal(reads.filter(id => id === 'b').length, i);
+  }
+});
