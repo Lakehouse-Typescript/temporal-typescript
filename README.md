@@ -70,6 +70,14 @@ The end-to-end suite (`test/e2e.test.ts`) starts the real server process and dri
 - Visibility queries support up to 16,384 characters and 4,096 tokens, keeping query planning bounded across storage backends.
 - Cross-namespace workflow commands are disabled by default and can be enabled with the global dynamic setting documented in [dynamic configuration](docs/dynamic-config.md).
 
+## Configure an embedded server
+
+`startTemporalServer({ config: { TEMPORAL_HTTP_PORT: 7243,
+TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds: 30000 } } })` accepts numeric
+ports from 1 through 65,535 and a shutdown duration from 1,000 through
+600,000 milliseconds. These values become `"7243"` and `"30000ms"` in the
+instance's configuration. CLI-style strings work in the same object.
+
 ## Documentation
 
 | Document | Contents |

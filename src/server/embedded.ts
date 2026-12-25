@@ -40,7 +40,31 @@ const configurableSettings = [
 ] as const;
 
 /** Per-instance overrides for listener, persistence, and server settings. */
-export type TemporalServerConfig = Readonly<Partial<Record<(typeof configurableSettings)[number], string | undefined>>>;
+export type TemporalServerConfig = {
+  readonly [Key in (typeof configurableSettings)[number]]?: string | undefined |
+    (Key extends `${string}_PORT` ? number : Key extends 'TEMPORAL_SHUTDOWN_TIMEOUT' ? { readonly milliseconds: number } : never);
+};
+
+/** Normalize embedded inputs before passing them to the same validators as CLI settings. */
+export function serverEnvironment(config: TemporalServerConfig): Record<string, string | undefined> {
+  const settings: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(config)) {
+    if (!(configurableSettings as readonly string[]).includes(key)) {
+      throw new TypeError(`Unsupported per-instance setting: ${key}`);
+    }
+    if (typeof value === 'string' || value === undefined) {
+      settings[key] = value;
+    } else if (key.endsWith('_PORT') && typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535) {
+      settings[key] = String(value);
+    } else if (key === 'TEMPORAL_SHUTDOWN_TIMEOUT' && value && typeof value === 'object' &&
+        Number.isSafeInteger(value.milliseconds) && value.milliseconds >= 1_000 && value.milliseconds <= 600_000) {
+      settings[key] = `${value.milliseconds}ms`;
+    } else {
+      throw new TypeError(`Invalid per-instance setting: ${key}`);
+    }
+  }
+  return settings;
+}
 
 export interface TemporalServerOptions {
   /** Server configuration overrides, using the same names as the CLI environment variables. */
@@ -53,12 +77,7 @@ export interface TemporalServer {
 }
 
 export async function startTemporalServer(options: TemporalServerOptions = {}): Promise<TemporalServer> {
-  for (const key of Object.keys(options.config ?? {})) {
-    if (!(configurableSettings as readonly string[]).includes(key)) {
-      throw new TypeError(`Unsupported per-instance setting: ${key}`);
-    }
-  }
-  const environment = { ...process.env, ...options.config };
+  const environment = { ...process.env, ...serverEnvironment(options.config ?? {}) };
   const resources = new StartupResources();
   let shutdown: (() => Promise<void>) | undefined;
   try {

@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { nexusCallbackUrl } from '../src/history/nexus/nexus-http.js';
+import { serverEnvironment } from '../src/server/embedded.js';
 import { parseServerConfig } from '../src/server/config.js';
 import {
   reserveServerAddresses,
@@ -28,7 +29,8 @@ function configuration(addresses: ServerAddresses, directory: string): TemporalS
     TEMPORAL_HISTORY_SERVICE_TARGET: addresses.historyServiceAddress,
     TEMPORAL_ADMIN_ADDRESS: addresses.adminAddress,
     TEMPORAL_HTTP_HOST: '127.0.0.1',
-    TEMPORAL_HTTP_PORT: port(addresses.httpAddress),
+    TEMPORAL_HTTP_PORT: Number(port(addresses.httpAddress)),
+    TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds: 30_000 },
     TEMPORAL_HEALTH_HOST: '127.0.0.1',
     TEMPORAL_HEALTH_PORT: port(addresses.healthAddress),
     TEMPORAL_METRICS_HOST: '127.0.0.1',
@@ -82,8 +84,8 @@ test('imports and runs independent servers without changing process state', { ti
     await firstClient.call('describeNamespace', { namespace: 'only-first' });
     await assert.rejects(secondClient.call('describeNamespace', { namespace: 'only-first' }));
 
-    const firstNexus = parseServerConfig(firstConfig).nexus.callbackUrl;
-    const secondNexus = parseServerConfig(secondConfig).nexus.callbackUrl;
+    const firstNexus = parseServerConfig(serverEnvironment(firstConfig)).nexus.callbackUrl;
+    const secondNexus = parseServerConfig(serverEnvironment(secondConfig)).nexus.callbackUrl;
     assert.equal(nexusCallbackUrl('default', firstNexus),
       `http://${firstAddresses.httpAddress}/namespaces/default/nexus/callback`);
     assert.equal(nexusCallbackUrl('default', secondNexus),
@@ -172,5 +174,19 @@ test('gRPC TLS variables set after the package was imported apply to the next st
     else process.env.TEMPORAL_GRPC_TLS_CA_FILE = previous;
     await server?.close();
     directory.remove();
+  }
+});
+
+test('embedded listener ports and durations use the CLI representation', () => {
+  assert.deepEqual(serverEnvironment({
+    TEMPORAL_HTTP_PORT: 8080,
+    TEMPORAL_METRICS_PORT: '9090',
+    TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds: 2_500 },
+  }), { TEMPORAL_HTTP_PORT: '8080', TEMPORAL_METRICS_PORT: '9090', TEMPORAL_SHUTDOWN_TIMEOUT: '2500ms' });
+  for (const value of [NaN, 0, 1.5, 65_536]) {
+    assert.throws(() => serverEnvironment({ TEMPORAL_HTTP_PORT: value }), TypeError);
+  }
+  for (const milliseconds of [999, 1_000.1, 600_001]) {
+    assert.throws(() => serverEnvironment({ TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds } }), TypeError);
   }
 });
