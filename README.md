@@ -7,7 +7,7 @@ A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator AP
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
 
-> **v0.3.0.** This release supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
+Temporal supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
