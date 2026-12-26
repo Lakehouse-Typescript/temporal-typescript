@@ -36,6 +36,7 @@ import {
   type NewTask,
   type TaskStateRecord,
   type WorkflowRecord,
+  ActivityTimeoutConflictError,
   HistoryShardOwnershipLostError,
   WorkflowHistoryConflictError,
   type MatchingTaskKind,
@@ -528,9 +529,20 @@ export class CassandraPrimaryTaskLifecycle {
       const leasedTask = await this.host.getLeasedHistoryTask(currentLease);
       const lookup = leasedTask?.lookup;
       if (!leasedTask || !lookup || (lookup.namespaceId !== taskKey.namespaceId || lookup.workflowId !== taskKey.workflowId ||
-        lookup.runId !== taskKey.runId) || (taskKeyDiffers && lookup.taskKind !== 'child-close') ||
-        !await this.host.getWorkflow(key)) return false;
+        lookup.runId !== taskKey.runId) || (taskKeyDiffers && lookup.taskKind !== 'child-close')) return false;
       const workflow = await this.host.getWorkflow(key);
+      if (!workflow) return false;
+      const check = options.activityTimeoutCheck;
+      if (check) {
+        if (lookup.scheduledEventId === undefined) return false;
+        if (check.kind === 'unstarted') {
+          const state = await this.host.getActivityExecutionState(key, lookup.scheduledEventId);
+          if (state?.state === 'started') throw new ActivityTimeoutConflictError();
+        } else {
+          const heartbeat = await this.host.activityMetadata.getActivityHeartbeat(key, lookup.scheduledEventId);
+          if (heartbeat?.updatedAt !== check.updatedAt) throw new ActivityTimeoutConflictError();
+        }
+      }
       const invalidations = invalidateTasks === undefined
         ? [] : Array.isArray(invalidateTasks) ? [...invalidateTasks] : [invalidateTasks];
       if (replaceActivityTimeoutsForScheduledEventId !== undefined) {
@@ -554,7 +566,7 @@ export class CassandraPrimaryTaskLifecycle {
       const activityResetStateStatements = this.activityResetStateStatements(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
         ...(lookup.taskKind === 'timeout' && lookup.timeoutType === 'workflow-task' &&
-          workflow?.transientWorkflowTask?.startedEventId === lookup.triggerEventId ? { transientWorkflowTaskHistory: null } : {}),
+          workflow.transientWorkflowTask?.startedEventId === lookup.triggerEventId ? { transientWorkflowTaskHistory: null } : {}),
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
         ...(stickyTaskQueueUpdate === undefined ? {} : { stickyTaskQueueUpdate }),
         ...(versioningRevisionNumber === undefined ? {} : { versioningRevisionNumber }),

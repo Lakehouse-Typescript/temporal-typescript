@@ -153,10 +153,12 @@ async function withActivityTimeoutRace(
   let competing: (() => Promise<unknown>) | undefined;
   const harness = await startInProcessService(interposeOnce(
     'completeTaskAndAppendHistory', args => args[0] === timeoutToken, () => competing!()));
+  const now = Date.now;
   try {
     const { runId, namespaceId } = await startWorkflowWithActivity(harness, namespace, activity);
     const activityTask = options.pollFirst === false ? {} : await pollActivity(harness, namespace, 'activity-worker');
-    await waitPastOneSecondTimeout();
+    // Advance past the first deadline without sleeping through every race.
+    Date.now = () => now() + 1_200;
     const dueTimeouts = leaseDueTimeouts(harness, namespaceId);
     const timeout = dueTimeouts.find(task => task.timeoutType === timeoutType);
     assert.ok(timeout, `the ${timeoutType} timeout is due`);
@@ -175,6 +177,7 @@ async function withActivityTimeoutRace(
     assert.deepEqual(logged.errors, [], 'the lost race is not logged as an error');
     await check(race, logged);
   } finally {
+    Date.now = now;
     await harness.close();
   }
 }
@@ -241,6 +244,55 @@ test('two timeouts of the same attempt processed concurrently schedule the next 
     assert.equal(state?.lastFailure?.message, 'activity StartToClose timeout', 'the first timeout to commit wins');
   });
 });
+
+test('a worker start committed before the schedule-to-start timeout keeps its token', async () => {
+  await withActivityTimeoutRace('start-vs-schedule-to-start', {
+    scheduleToStartTimeout: { seconds: 1 }, startToCloseTimeout: { seconds: 60 },
+  }, 'activity-schedule-to-start', async race => {
+    race.activityTask = await pollActivity(race.harness, race.namespace, 'late-worker');
+    assert.equal(race.activityTask.attempt, 1);
+  }, async ({ harness, namespace, runId, activityTask }) => {
+    assert.deepEqual(timeoutTypes(openActivityTasks(harness, runId)), ['activity-schedule-to-close', 'activity-start-to-close']);
+    await harness.rpc('respondActivityTaskCompleted', { namespace, taskToken: activityTask.taskToken });
+    assert.deepEqual((await historyEventTypes(harness, namespace, runId)).slice(-3), [
+      EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED, EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+      EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+    ]);
+  }, { pollFirst: false });
+});
+
+test('a schedule-to-close timeout includes the worker start that committed first', async () => {
+  await withActivityTimeoutRace('start-vs-schedule-to-close', {
+    scheduleToCloseTimeout: { seconds: 1 },
+  }, 'activity-schedule-to-close', async ({ harness, namespace }) => {
+    const activityTask = await pollActivity(harness, namespace, 'late-worker');
+    assert.equal(activityTask.attempt, 1);
+  }, async ({ harness, namespace, runId }) => {
+    const result = await harness.rpc('getWorkflowExecutionHistory', { namespace, execution: { workflowId, runId } });
+    const events = result.history.events as RpcResponse[];
+    assert.equal(events[5]!.activityTaskStartedEventAttributes?.identity, 'late-worker');
+    assert.equal(Number(events[6]!.activityTaskTimedOutEventAttributes.startedEventId), 6);
+    assert.deepEqual(openActivityTasks(harness, runId), []);
+  }, { pollFirst: false });
+});
+
+for (const maximumAttempts of [1, 2]) {
+  test(`a heartbeat committed before timeout moves the deadline with maximumAttempts=${maximumAttempts}`, async () => {
+    await withActivityTimeoutRace(`renew-vs-heartbeat-${maximumAttempts}`, {
+      startToCloseTimeout: { seconds: 60 }, heartbeatTimeout: { seconds: 1 }, retryPolicy: { maximumAttempts },
+    }, 'activity-heartbeat', ({ harness, namespace, activityTask }) =>
+      harness.rpc('recordActivityTaskHeartbeat', { namespace, taskToken: activityTask.taskToken }),
+    async ({ harness, namespace, runId, namespaceId, activityTask }) => {
+      const key = { namespaceId, workflowId, runId };
+      const heartbeat = harness.store.getActivityHeartbeat(key, activityScheduledEventId)!;
+      const deadlines = openActivityTasks(harness, runId).filter(task => task.timeout_type === 'activity-heartbeat');
+      assert.deepEqual(deadlines.map(task => task.available_at), [heartbeat.updatedAt + 1_000]);
+      assert.equal(activityState(harness, namespaceId, runId)?.attempt, 1);
+      await harness.rpc('respondActivityTaskCompleted', { namespace, taskToken: activityTask.taskToken });
+      assert.deepEqual(openActivityTasks(harness, runId), []);
+    });
+  });
+}
 
 test('a schedule-to-start timeout processed while the attempt starts and fails does not time the activity out', async () => {
   await withActivityTimeoutRace('start-and-fail-vs-schedule-to-start', {

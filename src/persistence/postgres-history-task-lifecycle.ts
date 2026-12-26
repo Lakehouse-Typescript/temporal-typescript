@@ -29,6 +29,7 @@ import {
   type WorkflowRecord,
   type TaskStartInfo,
   type TaskStateRecord,
+  ActivityTimeoutConflictError,
   HistoryShardOwnershipLostError,
   WorkflowBufferedEventsConflictError,
 } from '../domain.js';
@@ -815,6 +816,17 @@ export class PostgresTaskLifecycleStore {
       if (!task || task.namespace_id !== taskKey.namespaceId ||
         task.workflow_id !== taskKey.workflowId || task.run_id !== taskKey.runId ||
         task.task_kind !== taskInfo.task_kind || task.query_id !== taskInfo.query_id) return false;
+      const check = options.activityTimeoutCheck;
+      if (check?.kind === 'unstarted' && (await this.host.getActivityExecutionStateInsideTransaction(
+        client, key, Number(task.scheduled_event_id),
+      ))?.state === 'started') throw new ActivityTimeoutConflictError();
+      if (check?.kind === 'heartbeat') {
+        const result = await client.query<{ updated_at: string | number }>(`SELECT updated_at FROM activity_heartbeats
+          WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 AND scheduled_event_id = $4`,
+        [key.namespaceId, key.workflowId, key.runId, task.scheduled_event_id]);
+        const row = result.rows[0];
+        if ((row ? Number(row.updated_at) : undefined) !== check.updatedAt) throw new ActivityTimeoutConflictError();
+      }
       if (expectedBufferedWorkflowEvents !== undefined) {
         await client.query(`SELECT 1 FROM workflow_executions
           WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,

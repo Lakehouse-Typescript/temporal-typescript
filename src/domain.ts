@@ -596,6 +596,14 @@ export { UndeliverableMatchingSnapshotError } from './error-definitions.js';
 
 export { WorkflowHistoryConflictError } from './error-definitions.js';
 
+/** @internal A worker started or renewed the activity before its timeout could commit. */
+export class ActivityTimeoutConflictError extends Error {
+  constructor() {
+    super('Activity changed while its timeout was being committed');
+    this.name = 'ActivityTimeoutConflictError';
+  }
+}
+
 export class WorkflowBufferedEventsConflictError extends WorkflowHistoryConflictError {
   constructor(expectedCount: number, actualCount: number) {
     super(expectedCount, actualCount);

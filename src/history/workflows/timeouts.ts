@@ -16,7 +16,8 @@
  */
 import type { temporal as Temporal } from '@temporalio/proto';
 import { temporal } from '../../temporal-proto.js';
-import { WorkflowBufferedEventsConflictError } from '../../domain.js';
+import { ActivityTimeoutConflictError, WorkflowBufferedEventsConflictError } from '../../domain.js';
+import type { CompleteTaskOptions } from '../../persistence/store.js';
 import type {
   ActivityExecutionStateRecord,
   ActivityPauseRecord,
@@ -116,7 +117,8 @@ export class TimeoutProcessor {
       try {
         return await this.processTimeoutTaskOnce(task);
       } catch (error) {
-        if (!(error instanceof WorkflowBufferedEventsConflictError) || attempt >= 3) throw error;
+        if (attempt >= 3 || !(error instanceof WorkflowBufferedEventsConflictError ||
+          error instanceof ActivityTimeoutConflictError)) throw error;
       }
     }
   }
@@ -555,25 +557,14 @@ export class TimeoutProcessor {
       }
     }
 
-    if (task.timeoutType === 'activity-heartbeat' && task.workerHeartbeatLeaseTimeoutMs === undefined) {
-      const heartbeatTimeoutMs = durationMilliseconds(options.heartbeatTimeout);
-      if (heartbeatTimeoutMs <= 0 || !attemptStarted) {
-        await this.host.asyncStore.completeTask(task.taskToken);
-        return;
-      }
-      const deadline = Math.max(startedAt, heartbeat?.updatedAt ?? 0) + heartbeatTimeoutMs;
-      if (deadline > Date.now()) {
-        if (!await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, [], {
-          newTasks: [{
-            ...this.host.key(record), kind: 'timeout', taskQueue: '',
-            scheduledEventId: task.scheduledEventId,
-            ...(task.triggerEventId !== undefined ? { triggerEventId: task.triggerEventId } : {}),
-            timeoutType: 'activity-heartbeat',
-            availableAt: deadline,
-            attempt: createdAttempt, triggerAttempt: createdAttempt,
-          }],
-        })) timeoutLostRace(task, 'deferring the heartbeat timeout to its deadline');
-        return;
+    // Deferred starts and heartbeats leave both the event ID and the timeout lease unchanged.
+    // Recheck the relevant activity field at commit so a competing worker write wins.
+    let activityTimeoutCheck: CompleteTaskOptions['activityTimeoutCheck'];
+    if (task.workerHeartbeatLeaseTimeoutMs === undefined) {
+      if (task.timeoutType === 'activity-heartbeat') {
+        activityTimeoutCheck = { kind: 'heartbeat', updatedAt: heartbeat?.updatedAt };
+      } else if (!attemptStarted) {
+        activityTimeoutCheck = { kind: 'unstarted' };
       }
     }
 
@@ -669,6 +660,7 @@ export class TimeoutProcessor {
             pendingReset, record.nextEventId, true);
           const retryTasks = resetPlan.tasks;
           const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, [], {
+            activityTimeoutCheck,
             newTasks: retryTasks,
             invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },
             queryCompletions: [],
@@ -734,6 +726,7 @@ export class TimeoutProcessor {
       // or another timeout for the same attempt that commits later finds its task gone, and one that committed
       // first already completed this task, so this commit reports `false`.
       const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, [], {
+        activityTimeoutCheck,
         newTasks: retryTasks,
         status: standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
         invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },
@@ -767,6 +760,7 @@ export class TimeoutProcessor {
         ? { kind: 'activity' as const, scheduledEventId: task.scheduledEventId, startedEventId: 0 }
         : latestStarted ? { kind: 'activity' as const, scheduledEventId: task.scheduledEventId, startedEventId } : undefined;
     const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, events, {
+      activityTimeoutCheck,
       newTasks: tasks,
       status: standalone ? 'timed-out' : undefined,
       invalidateTasks: invalidation,
