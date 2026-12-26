@@ -231,6 +231,13 @@ export interface WorkflowActivityCancellationState {
   executionState?: ActivityExecutionStateRecord | undefined;
 }
 
+function isActivityOutcomeType(type: number): boolean {
+  return type === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED ||
+    type === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
+    type === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT ||
+    type === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED;
+}
+
 /** Incrementally indexes scheduled activities, attempts, outcomes, and cancellation state for a workflow history. */
 export class WorkflowActivityHistoryIndex {
   private readonly activityIdByScheduledEventId = new Map<number, string>();
@@ -456,10 +463,7 @@ export class WorkflowActivityHistoryIndex {
       this.appendEntry(scheduledEventId, { kind: 'cancel-requested', data });
       return;
     }
-    if (eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED &&
-      eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED &&
-      eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT &&
-      eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED) return;
+    if (!isActivityOutcomeType(eventType)) return;
     const attrs = activityOutcomeAttributes(data);
     const scheduledEventId = Number(attrs?.scheduledEventId ?? 0);
     const startedEventId = Number(attrs?.startedEventId ?? 0);
@@ -534,6 +538,7 @@ export function activityScheduledAt(history: readonly Uint8Array[], scheduledEve
 export function closedActivityScheduledEventIds(events: readonly Uint8Array[]): Set<number> {
   const closed = new Set<number>();
   for (const data of events) {
+    if (!isActivityOutcomeType(historyEventType(data))) continue;
     const attributes = activityOutcomeAttributes(data);
     if (!attributes || Number(attributes.retryState ?? 0) === RetryState.RETRY_STATE_IN_PROGRESS) continue;
     closed.add(Number(attributes.scheduledEventId ?? 0));

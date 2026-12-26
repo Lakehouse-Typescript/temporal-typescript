@@ -41,6 +41,8 @@ import {
   RetryState,
   TimeoutType,
   activityTimeoutCreatedAttempt,
+  closedActivityScheduledEventIds,
+  historyState,
   standaloneActivityWorkflowType,
   timeoutTypeEnumValues,
   workflowStartDelayDeadline,
@@ -434,7 +436,7 @@ export class TimeoutProcessor {
   ): Promise<void> {
     const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
     const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
-    const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+    const scheduled = activityHistoryIndex.scheduledAttributes(task.scheduledEventId);
     if (!scheduled) {
       await this.host.asyncStore.completeTask(task.taskToken);
       return;
@@ -449,8 +451,16 @@ export class TimeoutProcessor {
       await this.host.asyncStore.completeTask(task.taskToken);
       return;
     }
-    const options = await this.host.activityOptionsForAsync(record, task.scheduledEventId, scheduled, history);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
+    // A previous server can leave a deadline queued after an outcome, even with retained worker metadata.
+    // Until the running workflow task finishes, that outcome is only visible in the buffer.
+    if (executionState?.state !== 'started' && (record.transientWorkflowTask || historyState(history) === 'started') &&
+      closedActivityScheduledEventIds(await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record)))
+        .has(task.scheduledEventId)) {
+      await this.host.asyncStore.completeTask(task.taskToken);
+      return;
+    }
+    const options = await this.host.activityOptionsForAsync(record, task.scheduledEventId, scheduled, history);
     const timeoutValue = task.timeoutType === 'activity-schedule-to-close'
       ? options.scheduleToCloseTimeout
       : task.timeoutType === 'activity-schedule-to-start'
@@ -760,6 +770,8 @@ export class TimeoutProcessor {
       newTasks: tasks,
       status: standalone ? 'timed-out' : undefined,
       invalidateTasks: invalidation,
+      // Retire queued and already leased deadlines atomically, even when the timeout event is buffered.
+      replaceActivityTimeoutsForScheduledEventId: task.scheduledEventId,
       queryCompletions: [],
       activityExecutionStateUpdate: null,
       mutation: task.timeoutType === 'activity-schedule-to-close'

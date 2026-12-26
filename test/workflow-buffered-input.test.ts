@@ -31,6 +31,16 @@ async function drain(driver: WorkflowDriver): Promise<void> {
   assert.fail('background work kept producing due tasks');
 }
 
+async function drainAfter(driver: WorkflowDriver, milliseconds: number): Promise<void> {
+  const now = Date.now;
+  try {
+    Date.now = () => now() + milliseconds;
+    await drain(driver);
+  } finally {
+    Date.now = now;
+  }
+}
+
 function signal(driver: WorkflowDriver, workflowId: string, signalName = 'S'): Promise<RpcResponse> {
   return driver.rpc('signalWorkflowExecution', {
     workflowExecution: { workflowId }, signalName, input: jsonPayloads(signalName), requestId: `signal-${signalName}`,
@@ -182,6 +192,68 @@ test('an activity that completed behind the running task is no longer pending an
     const results = (await driver.history('by-id', runId)).filter(event => event.activityTaskCompletedEventAttributes)
       .map(event => decodePayloads(event.activityTaskCompletedEventAttributes.result));
     assert.deepEqual(results, [['first']]);
+  });
+});
+
+test('each activity times out once when its deadlines pass behind a running workflow task', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const { runId, task } = await startWithHeldTask(driver, 'timeouts', [
+      command.scheduleActivity('running', {
+        scheduleToCloseTimeout: seconds(10), startToCloseTimeout: seconds(5), retryPolicy: { maximumAttempts: 1 },
+      }),
+      command.scheduleActivity('queued', { taskQueue: { name: 'unpolled' }, scheduleToCloseTimeout: seconds(10) }),
+    ], { workflowTaskTimeout: seconds(60) });
+    const activity = await driver.pollActivityTask('activity-queue');
+    assert.equal(activity.activityId, 'running');
+    const { store } = driver.harness;
+    const key = { namespaceId: store.getNamespaceByName(NAMESPACE)!.id, workflowId: 'timeouts', runId };
+    await drainAfter(driver, 6_000);
+    assert.equal(store.getTaskState(key, 5, 'timeout')?.state, 'completed', 'all deadlines for the first activity retired');
+    assert.equal(store.getTaskState(key, 6, 'timeout')?.state, 'queued', 'another activity keeps its deadline');
+    await drainAfter(driver, 12_000);
+    assert.deepEqual((await driver.describe('timeouts')).pendingActivities, []);
+    assert.equal((await driver.historyNames('timeouts')).at(-1), 'WORKFLOW_TASK_STARTED');
+    await driver.completeWorkflowTask(task);
+
+    const history = await driver.history('timeouts');
+    const timeouts = history.flatMap(event => event.activityTaskTimedOutEventAttributes ?? []);
+    assert.deepEqual(timeouts.map(timeout => Number(timeout.scheduledEventId)), [5, 6]);
+    const started = history.find(event => event.activityTaskStartedEventAttributes);
+    assert.equal(Number(timeouts[0].startedEventId), Number(started!.eventId));
+    assert.equal(Number(timeouts[1].startedEventId), 0);
+    assert.deepEqual(eventNames(history).slice(-5), [
+      'WORKFLOW_TASK_COMPLETED', 'ACTIVITY_TASK_STARTED', 'ACTIVITY_TASK_TIMED_OUT', 'ACTIVITY_TASK_TIMED_OUT',
+      'WORKFLOW_TASK_SCHEDULED',
+    ]);
+  });
+});
+
+test('an old timeout cannot close an activity whose result is buffered behind a transient retry', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const workflowId = 'old-timeout';
+    const { runId, task } = await startWithHeldTask(driver, workflowId, [
+      command.scheduleActivity('a', { scheduleToCloseTimeout: seconds(5) }),
+    ], { workflowTaskTimeout: seconds(60) });
+    await failTask(driver, task);
+    const retry = await driver.pollWorkflowTask(`${workflowId}-queue`);
+    assert.equal(retry.attempt, 2);
+    const activity = await driver.pollActivityTask('activity-queue');
+    const { store } = driver.harness;
+    const key = { namespaceId: store.getNamespaceByName(NAMESPACE)!.id, workflowId, runId };
+    // Eager execution metadata survives the outcome, even after the worker lease is retired.
+    store.setActivityExecutionState({ ...store.getActivityExecutionState(key, 5)!, eagerExecutionAccepted: true });
+    await driver.rpc('respondActivityTaskCompleted', { taskToken: activity.taskToken, result: jsonPayloads('done') });
+
+    // Recreate an outstanding deadline left by an older server after buffering a terminal outcome.
+    store.appendHistory(key, [], [{
+      ...key, kind: 'timeout', taskQueue: '', scheduledEventId: 5, timeoutType: 'activity-schedule-to-close',
+      availableAt: Date.now() + 5_000,
+    }]);
+    await drainAfter(driver, 6_000);
+    assert.equal(store.getTaskState(key, 5, 'timeout')?.state, 'completed');
+    await driver.completeWorkflowTask(retry);
+    assert.deepEqual((await driver.historyNames(workflowId)).filter(name => name.startsWith('ACTIVITY_TASK_')),
+      ['ACTIVITY_TASK_SCHEDULED', 'ACTIVITY_TASK_STARTED', 'ACTIVITY_TASK_COMPLETED']);
   });
 });
 
