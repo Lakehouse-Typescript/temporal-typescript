@@ -100,7 +100,10 @@ export class ExecutionLookup {
   }
 
   workflowTaskTimeoutFromHistory(history: readonly Uint8Array[]): { seconds: number; nanos: number } {
-    const started = history.find(data => historyEventId(data) === 1);
+    return this.workflowTaskTimeoutFromStart(history.find(data => historyEventId(data) === 1));
+  }
+
+  private workflowTaskTimeoutFromStart(started: Uint8Array | undefined): { seconds: number; nanos: number } {
     const configured = started ? eventAttributes(started, 'workflowExecutionStartedEventAttributes')?.workflowTaskTimeout : undefined;
     // Decoded seconds are Long objects; normalize to plain numbers, as the return type promises.
     return configured ? durationSeconds(durationMilliseconds(configured)) : durationSeconds(10_000);
@@ -113,7 +116,10 @@ export class ExecutionLookup {
     timeout?: { seconds?: number; nanos?: number },
     eventTime = Date.now(),
   ): Promise<Uint8Array> {
-    const defaultTimeout = timeout ?? this.workflowTaskTimeoutFromHistory(await this.host.asyncStore.listHistory(this.key(record)));
+    // Only the start event carries the run's task timeout. Avoid copying or loading the entire history.
+    const defaultTimeout = timeout ?? this.workflowTaskTimeoutFromStart(
+      await this.host.asyncStore.getHistoryEvent(this.key(record), 1),
+    );
     const startToCloseTimeout = workflowTaskStartToCloseTimeout(
       defaultTimeout, record, eventId, attempt,
       this.host.workflowTaskCompletionPaginationConfigProvider.workflowTaskRetryMaxIntervalMs(),

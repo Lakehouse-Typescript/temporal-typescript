@@ -175,7 +175,7 @@ export class WorkflowControl {
           request.bypassWorkflowStartDelay ?? false,
         );
         const events = tasks.length
-          ? [event, await this.host.workflowTaskScheduledEvent(record.nextEventId + 1, record)]
+          ? [event, await this.host.workflowTaskScheduledEvent(record.nextEventId + 1, record, 1, historyState.workflowTaskTimeout)]
           : [event];
         const result = await this.host.asyncStore.appendSignalHistory(
           key,
@@ -245,7 +245,7 @@ export class WorkflowControl {
           }, Date.now(), { links: request.links });
         const tasks = this.host.nextWorkflowTask(record, historyState, record);
         const events = tasks.length
-          ? [event, await this.host.workflowTaskScheduledEvent(record.nextEventId + 1, record)]
+          ? [event, await this.host.workflowTaskScheduledEvent(record.nextEventId + 1, record, 1, historyState.workflowTaskTimeout)]
           : [event];
         const result = await this.host.asyncStore.appendSignalHistory(
           key,
@@ -364,7 +364,7 @@ export class WorkflowControl {
             replaceWorkflowStartDelayTask = true;
           } else {
             const scheduledEventId = record.nextEventId + events.length;
-            events.push(await this.host.workflowTaskScheduledEvent(scheduledEventId, record));
+            events.push(await this.host.workflowTaskScheduledEvent(scheduledEventId, record, 1, historyState.workflowTaskTimeout));
             tasks.push({ ...key, kind: 'workflow', taskQueue: record.taskQueue, scheduledEventId });
           }
         }

@@ -43,7 +43,7 @@ export type SpeculativeWorkflowTasksHost = Pick<WorkflowServiceHost,
   | 'pendingWorkflowUpdateMessages' | 'reportedProblemsForWorkflowTask' | 'speculativeWorkflowTaskLeaseTimers'
   | 'speculativeWorkflowTaskLeaseTokensByWorkflow' | 'speculativeWorkflowTaskLeases' | 'speculativeWorkflowTasks'
   | 'workflowExecutionKey'
-  | 'workflowTaskAttemptsSinceLastSuccessAfterProblem' | 'workflowTaskScheduledEvent'
+  | 'workflowTaskAttemptsSinceLastSuccessAfterProblem' | 'workflowTaskScheduledEvent' | 'workflowTaskScheduledEventFromHistory'
   | 'workflowTaskTimeoutFromHistory' | 'workflowUpdates'
 >;
 
@@ -203,7 +203,7 @@ export class SpeculativeWorkflowTasks {
       scheduledEventId = startedEventId + 2;
     } else if (!retryingTransientWorkflowTask && historyState(history) === 'none' && !hasQueuedWorkflowTask) {
       scheduledEventId = workflow.nextEventId;
-      events = [await this.host.workflowTaskScheduledEvent(scheduledEventId, workflow)];
+      events = [await this.host.workflowTaskScheduledEventFromHistory(scheduledEventId, workflow, history)];
       nextAttempt = 1;
     } else if (!retryingTransientWorkflowTask) {
       this.clearWorkflowUpdateDelivery(key, task.taskToken);
@@ -264,7 +264,9 @@ export class SpeculativeWorkflowTasks {
         return;
       }
       const scheduledEventId = workflow.nextEventId;
-      const scheduledEvent = await this.host.workflowTaskScheduledEvent(scheduledEventId, workflow, queued.attempt);
+      const scheduledEvent = await this.host.workflowTaskScheduledEventFromHistory(
+        scheduledEventId, workflow, history, queued.attempt,
+      );
       if (this.closed || this.host.speculativeWorkflowTasks.get(workflowKey) !== queued) {
         this.removeSpeculativeWorkflowTask(workflowKey, queued);
         return;

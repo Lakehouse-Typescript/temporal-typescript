@@ -125,7 +125,7 @@ export type WorkflowTaskCompletionHost = Pick<WorkflowServiceHost,
   | 'workerDeploymentTargetFromValue' | 'workflowCloseActivityWorkerCommandTasks' | 'workflowCronSuccessor'
   | 'workflowRetryPlan' | 'workflowSessionActivityScheduledEventIds' | 'workflowSessionBinding'
   | 'workflowTaskCompletionPagination' | 'workflowTaskCompletionPaginationConfigProvider'
-  | 'workflowTaskHistoryView' | 'workflowTaskScheduledEvent' | 'workflowTaskSessionInfo'
+  | 'workflowTaskHistoryView' | 'workflowTaskScheduledEvent' | 'workflowTaskScheduledEventFromHistory' | 'workflowTaskSessionInfo'
   | 'workflowTaskTimeoutFromHistory'
   | 'workflowVersioningState' | 'workflowWrites'
 >;
@@ -404,7 +404,8 @@ export class WorkflowTaskCompletion {
     this.host.clearWorkflowUpdateDelivery(key, token);
     if (historyState(currentHistory) === 'none' && !await this.host.asyncStore.hasQueuedWorkflowTask(key)) {
       const scheduledEventId = record.nextEventId;
-      await this.host.asyncStore.appendHistory(key, [await this.host.workflowTaskScheduledEvent(scheduledEventId, record)], [{
+      const scheduled = await this.host.workflowTaskScheduledEventFromHistory(scheduledEventId, record, currentHistory);
+      await this.host.asyncStore.appendHistory(key, [scheduled], [{
         ...key,
         kind: 'workflow',
         taskQueue: record.taskQueue,
@@ -486,7 +487,9 @@ export class WorkflowTaskCompletion {
     let events: Uint8Array[];
     if (ctx.speculativeTask) {
       events = [
-        await this.host.workflowTaskScheduledEvent(ctx.completedScheduledEventId, record, task.attempt),
+        await this.host.workflowTaskScheduledEventFromHistory(
+          ctx.completedScheduledEventId, record, ctx.currentHistory, task.attempt,
+        ),
         historyEvent(ctx.startedEventId, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED, 'workflowTaskStartedEventAttributes', {
           scheduledEventId: ctx.completedScheduledEventId,
           identity: request.identity ?? '',
@@ -1027,7 +1030,9 @@ export class WorkflowTaskCompletion {
     completionStickyRecord: WorkflowRecord,
   ): Promise<void> {
     const scheduledEventId = ctx.completionEventIdBase + draft.events.length;
-    draft.events.push(await this.host.workflowTaskScheduledEvent(scheduledEventId, completionStickyRecord));
+    draft.events.push(await this.host.workflowTaskScheduledEventFromHistory(
+      scheduledEventId, completionStickyRecord, ctx.currentHistory,
+    ));
     draft.newTasks.push({
       ...this.host.key(ctx.record),
       kind: 'workflow',

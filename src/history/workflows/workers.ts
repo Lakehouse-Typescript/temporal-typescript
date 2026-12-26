@@ -64,7 +64,7 @@ export type WorkerRegistryHost = Pick<WorkflowServiceHost,
   | 'sessionWorkerHeartbeatTimeoutMs' | 'workerBuildIdPollOptions' | 'workerHeartbeatCleanupCheck'
   | 'workerHeartbeatCleanupClosed' | 'workerHeartbeatCleanupNamespaceCursor' | 'workerHeartbeatLeaseCheck'
   | 'workerHeartbeatLeaseClosed' | 'workflowTaskCompletionPaginationConfigProvider'
-  | 'workflowTaskScheduledEvent'
+  | 'workflowTaskScheduledEventFromHistory'
 >;
 
 type SessionInfo = Temporal.api.session.v1.ISessionInfo;
@@ -410,7 +410,7 @@ export class WorkerRegistry {
     const tasks: NewTask[] = [];
     if (pendingSessionActivities.length > 0 && taskHistory.workflowTaskState === 'none' && record.status === 'running') {
       const scheduledEventId = record.nextEventId;
-      events.push(await this.host.workflowTaskScheduledEvent(scheduledEventId, record));
+      events.push(await this.host.workflowTaskScheduledEventFromHistory(scheduledEventId, record, history));
       tasks.push({ ...this.host.key(record), kind: 'workflow', taskQueue: record.taskQueue, scheduledEventId });
     }
     await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, events, {

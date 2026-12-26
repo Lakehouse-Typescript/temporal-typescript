@@ -103,7 +103,7 @@ export type TimeoutProcessorHost = Pick<WorkflowServiceHost,
   | 'workflowCloseActivityWorkerCommandTasks' | 'workflowCronSuccessor' | 'workflowEventTime'
   | 'workflowRetryPlan' | 'workflowRules' | 'workflowSessionBinding'
   | 'workflowTaskAttemptsSinceLastSuccessAfterProblem' | 'workflowTaskCompletionPagination'
-  | 'workflowTaskScheduledEvent' | 'workflowTaskSessionInfo' | 'workflowTaskTimeoutFromHistory'
+  | 'workflowTaskScheduledEvent' | 'workflowTaskScheduledEventFromHistory' | 'workflowTaskSessionInfo' | 'workflowTaskTimeoutFromHistory'
 >;
 
 export class TimeoutProcessor {
@@ -749,7 +749,7 @@ export class TimeoutProcessor {
     const tasks = this.host.nextWorkflowTask(record, history, record, terminalEventId + 1);
     const events = tasks.length
       ? [...(startedEvent ? [startedEvent] : []), event,
-        await this.host.workflowTaskScheduledEvent(terminalEventId + 1, record)]
+        await this.host.workflowTaskScheduledEventFromHistory(terminalEventId + 1, record, history)]
       : [...(startedEvent ? [startedEvent] : []), event];
     const invalidation = task.timeoutType === 'activity-schedule-to-start' || task.timeoutType === 'activity-schedule-to-close'
       ? { kind: 'activity' as const, scheduledEventId: task.scheduledEventId, includeQueued: true }

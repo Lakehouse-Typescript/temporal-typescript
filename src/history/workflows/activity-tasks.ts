@@ -89,7 +89,7 @@ async function retryHistoryConflicts<T>(work: () => Promise<T>): Promise<T> {
 
 /** Members of TemporalWorkflowService that ActivityTasks uses; see WorkflowServiceHost. */
 export type ActivityTasksHost = Pick<WorkflowServiceHost,
-  | 'activityChasmCoordinator' | 'activityLeaseDuration' | 'activityOptionsForAsync' | 'activityPauseRequested' | 'activityRetryPlan' | 'activityTimeoutTasksAsync' | 'applyStandaloneActivityResetAsync' | 'assertRequestTaskNamespace' | 'assertWorkerVersioningWorkflowApisEnabled' | 'asyncStore' | 'canWorkerLeaseTaskAsync' | 'clearPendingActivityResetMutation' | 'deployments' | 'getNamespaceAsync' | 'getStandaloneActivityRecordAsync' | 'historyClient' | 'historyServiceError' | 'key' | 'matchingClient' | 'matchingServiceError' | 'matchingTaskQueue' | 'nextWorkflowTask' | 'observeTaskQueuePoller' | 'observeWorkerBuildIdPoller' | 'pendingActivitiesAsync' | 'pollerScalingDecision' | 'requiredAsyncTaskStartTransaction' | 'requiredTaskStartTransaction' | 'resolveExecutionAsync' | 'retainedActivityExecutionState' | 'scheduledActivityExecutionState' | 'standaloneActivityWorkflowId' | 'taskStartTransactionHistoryView' | 'waitForTask' | 'withPollerScalingDecision' | 'workerBuildIdPollOptions' | 'workerCanStartSessionActivity' | 'workerPollCancellation' | 'workerSessionInfoForPollRequest' | 'workflowActivityResetTasksAsync' | 'workflowRules' | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskScheduledEvent' | 'workflowWrites'
+  | 'activityChasmCoordinator' | 'activityLeaseDuration' | 'activityOptionsForAsync' | 'activityPauseRequested' | 'activityRetryPlan' | 'activityTimeoutTasksAsync' | 'applyStandaloneActivityResetAsync' | 'assertRequestTaskNamespace' | 'assertWorkerVersioningWorkflowApisEnabled' | 'asyncStore' | 'canWorkerLeaseTaskAsync' | 'clearPendingActivityResetMutation' | 'deployments' | 'getNamespaceAsync' | 'getStandaloneActivityRecordAsync' | 'historyClient' | 'historyServiceError' | 'key' | 'matchingClient' | 'matchingServiceError' | 'matchingTaskQueue' | 'nextWorkflowTask' | 'observeTaskQueuePoller' | 'observeWorkerBuildIdPoller' | 'pendingActivitiesAsync' | 'pollerScalingDecision' | 'requiredAsyncTaskStartTransaction' | 'requiredTaskStartTransaction' | 'resolveExecutionAsync' | 'retainedActivityExecutionState' | 'scheduledActivityExecutionState' | 'standaloneActivityWorkflowId' | 'taskStartTransactionHistoryView' | 'waitForTask' | 'withPollerScalingDecision' | 'workerBuildIdPollOptions' | 'workerCanStartSessionActivity' | 'workerPollCancellation' | 'workerSessionInfoForPollRequest' | 'workflowActivityResetTasksAsync' | 'workflowRules' | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskScheduledEventFromHistory' | 'workflowWrites'
 >;
 
 type ActivityByIdRequest = ApiRequest<
@@ -696,7 +696,7 @@ export class ActivityTasks {
     const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
     const events = tasks.length
       ? [...(startedEvent ? [startedEvent] : []), event,
-        await this.host.workflowTaskScheduledEvent(eventId + 1, record)]
+        await this.host.workflowTaskScheduledEventFromHistory(eventId + 1, record, history)]
       : [...(startedEvent ? [startedEvent] : []), event];
     const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, events, {
       newTasks: tasks,
@@ -1203,7 +1203,7 @@ export class ActivityTasks {
       const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
       const events = tasks.length
         ? [...(startedEvent ? [startedEvent] : []), event,
-          await this.host.workflowTaskScheduledEvent(eventId + 1, record)]
+          await this.host.workflowTaskScheduledEventFromHistory(eventId + 1, record, history)]
         : [...(startedEvent ? [startedEvent] : []), event];
       const retainedState = this.host.retainedActivityExecutionState(record, scheduledEventId, executionState, {
         closedByPrincipal: workerPrincipal,
@@ -1461,7 +1461,7 @@ export class ActivityTasks {
     const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
     const events = tasks.length
       ? [...(startedEvent ? [startedEvent] : []), event,
-        await this.host.workflowTaskScheduledEvent(eventId + 1, record)]
+        await this.host.workflowTaskScheduledEventFromHistory(eventId + 1, record, history)]
       : [...(startedEvent ? [startedEvent] : []), event];
     const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, events, {
       newTasks: tasks,
@@ -1700,7 +1700,7 @@ export class ActivityTasks {
     const tasks = this.host.nextWorkflowTask(record, history, record, eventId + 1);
     const events = tasks.length
       ? [...(startedEvent ? [startedEvent] : []), event,
-        await this.host.workflowTaskScheduledEvent(eventId + 1, record)]
+        await this.host.workflowTaskScheduledEventFromHistory(eventId + 1, record, history)]
       : [...(startedEvent ? [startedEvent] : []), event];
     const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, events, {
       newTasks: tasks,

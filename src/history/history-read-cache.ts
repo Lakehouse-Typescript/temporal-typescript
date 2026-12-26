@@ -35,7 +35,7 @@ import {
   type WorkflowQueryTaskPolicySummary,
   type WorkflowTaskHistoryState,
 } from './events.js';
-import { timestampMilliseconds } from './workflow-service-helpers.js';
+import { durationSeconds, timestampMilliseconds } from './workflow-service-helpers.js';
 import { temporal } from '../temporal-proto.js';
 import { completedWorkflowTaskStartedEventId } from '../persistence/workflow-task-history.js';
 import { workflowUpdateSerializationContextSize } from './workflow-update-state.js';
@@ -117,6 +117,7 @@ interface CachedWorkflowHistorySummary {
   workflowTaskState: WorkflowTaskHistoryState;
   workflowCloseAttempted: boolean;
   signalCount: number;
+  workflowTaskTimeoutMs?: number;
   lastWorkflowTaskStartedEventId?: number;
   lastCompletedWorkflowTaskEventId?: number;
   lastCompletedWorkflowTaskStartedEventId?: number;
@@ -157,6 +158,7 @@ export interface WorkflowControlHistoryState {
   workflowTaskState: WorkflowTaskHistoryState;
   workflowCloseAttempted: boolean;
   signalCount: number;
+  workflowTaskTimeout?: { seconds: number; nanos: number };
   startDelayDeadline?: number;
   lastWorkflowTaskStartedEventId?: number;
   lastWorkflowTaskClosedEventId?: number;
@@ -824,6 +826,8 @@ export class HistoryReadCache {
       if (header.eventId <= summary.throughEventId) continue;
       if (header.eventId === 1 && header.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) {
         const started = decodeHistoryEvent(event);
+        const timeout = started.workflowExecutionStartedEventAttributes?.workflowTaskTimeout;
+        if (timeout) summary.workflowTaskTimeoutMs = durationMilliseconds(timeout);
         const firstExecutionRunId = started.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
         if (firstExecutionRunId !== undefined) summary.firstExecutionRunId = firstExecutionRunId;
         const backoffMs = durationMilliseconds(
@@ -1013,6 +1017,8 @@ export class HistoryReadCache {
       workflowTaskState: summary.workflowTaskState,
       workflowCloseAttempted: summary.workflowCloseAttempted,
       signalCount: summary.signalCount,
+      ...(summary.workflowTaskTimeoutMs === undefined
+        ? {} : { workflowTaskTimeout: durationSeconds(summary.workflowTaskTimeoutMs) }),
       ...(summary.startDelayDeadline === undefined ? {} : { startDelayDeadline: summary.startDelayDeadline }),
       ...(summary.lastWorkflowTaskStartedEventId === undefined
         ? {} : { lastWorkflowTaskStartedEventId: summary.lastWorkflowTaskStartedEventId }),

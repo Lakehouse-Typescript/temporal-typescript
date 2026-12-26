@@ -22,7 +22,7 @@ import type { NativeAsyncEventStore } from '../src/persistence/store.js';
 import { markerEvent, newNamespace, workflowKey, workflowStart } from './support/history-contract-fixtures.js';
 import { openHistoryStore } from './support/history-store-backends.js';
 import { startInProcessService, type InProcessService } from './support/in-process-service.js';
-import { command, eventNames, jsonPayloads, registerNamespace, WorkflowDriver } from './support/workflow-driver.js';
+import { command, durationMs, eventNames, jsonPayloads, registerNamespace, WorkflowDriver } from './support/workflow-driver.js';
 
 function markers(fromEventId: number, count: number): Uint8Array[] {
   return Array.from({ length: count }, (_, index) => markerEvent(fromEventId + index));
@@ -227,6 +227,25 @@ async function withCacheLimit<T>(limit: string | undefined, body: () => Promise<
     else process.env[HISTORY_READ_CACHE_MAX_BYTES_VARIABLE] = previous;
   }
 }
+
+test('waking an idle workflow reuses the task timeout from the signal history read', async () => {
+  await withCacheLimit('0', async () => {
+    await withTwoServices(async (driver, _peer, fullReads) => {
+      const workflowId = 'wake-on-signal';
+      const { runId } = await driver.startAndComplete(workflowId, [], {
+        workflowTaskTimeout: { seconds: 17, nanos: 500_000 },
+      });
+      const before = fullReads();
+      await driver.rpc('signalWorkflowExecution', {
+        workflowExecution: { workflowId, runId }, signalName: 'wake', requestId: 'wake-once',
+      });
+      assert.equal(fullReads() - before, 1, 'only the signal control state needs the whole history');
+      const events = await driver.history(workflowId, runId);
+      assert.deepEqual(eventNames(events.slice(-2)), ['WORKFLOW_EXECUTION_SIGNALED', 'WORKFLOW_TASK_SCHEDULED']);
+      assert.equal(durationMs(events.at(-1)!.workflowTaskScheduledEventAttributes.startToCloseTimeout), 17_000.5);
+    });
+  });
+});
 
 test('a service sees History appended through another service sharing its store', async () => {
   const cached = await withCacheLimit(undefined, signalRacingCompletionThroughTwoServices);

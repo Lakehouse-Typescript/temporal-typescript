@@ -582,7 +582,8 @@ export class TemporalWorkflowService {
       assertRequestNamespaceId: (request, namespaceId) => this.assertRequestNamespaceId(request, namespaceId),
       assertRequestTaskNamespace: (request, task) => this.assertRequestTaskNamespace(request, task),
       nextWorkflowTask: (record, history, key) => this.nextWorkflowTask(record, history, key),
-      workflowTaskScheduledEvent: (eventId, record) => this.workflowTaskScheduledEvent(eventId, record),
+      workflowTaskScheduledEvent: (eventId, record, history) =>
+        this.workflowTaskScheduledEventFromHistory(eventId, record, history),
       callbackExactHosts: (url, rules) => this.callbacks.callbackExactHosts(url, rules),
       callbackAllowedAddressRules: namespaceName =>
         this.workflowTaskCompletionPaginationConfigProvider.callbackAllowedAddressesForNamespace(namespaceName),
@@ -3567,6 +3568,15 @@ export class TemporalWorkflowService {
     pageSize: number,
   ): Promise<Uint8Array[]> {
     return this.historyReadCache.listHistoryPage(key, afterEventId, pageSize);
+  }
+
+  private workflowTaskScheduledEventFromHistory(
+    eventId: number,
+    record: WorkflowRecord,
+    history: readonly Uint8Array[],
+    attempt = 1,
+  ): Promise<Uint8Array> {
+    return this.workflowTaskScheduledEvent(eventId, record, attempt, this.workflowTaskTimeoutFromHistory(history));
   }
 
   private workflowTaskScheduledEvent(

@@ -329,6 +329,7 @@ export interface WorkflowServiceHost {
   readonly workflowTaskTimeoutFromHistory: TemporalWorkflowService['workflowTaskTimeoutFromHistory'];
   readonly workflowTaskHistoryView: TemporalWorkflowService['workflowTaskHistoryView'];
   readonly workflowTaskHistoryPage: TemporalWorkflowService['workflowTaskHistoryPage'];
+  readonly workflowTaskScheduledEventFromHistory: TemporalWorkflowService['workflowTaskScheduledEventFromHistory'];
   readonly workflowTaskScheduledEvent: TemporalWorkflowService['workflowTaskScheduledEvent'];
   readonly workflowEventTime: TemporalWorkflowService['workflowEventTime'];
   readonly nextWorkflowTask: TemporalWorkflowService['nextWorkflowTask'];

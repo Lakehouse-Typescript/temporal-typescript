@@ -252,7 +252,7 @@ export interface NexusServiceDependencies {
   assertRequestTaskNamespace(request: NamespacedRequest, task: Pick<LeasedTask, 'namespaceId'>): Promise<void>;
   /** The workflow task (if any) to schedule after an operation event is appended to a run. */
   nextWorkflowTask(record: WorkflowRecord, history: Uint8Array[], key: WorkflowKey): NewTask[];
-  workflowTaskScheduledEvent(eventId: number, record: WorkflowRecord): Promise<Uint8Array>;
+  workflowTaskScheduledEvent(eventId: number, record: WorkflowRecord, history: readonly Uint8Array[]): Promise<Uint8Array>;
   /** Hosts the namespace's callback allow-list names exactly; only these may be non-public addresses. */
   callbackExactHosts(url: URL, rules: readonly CallbackAllowedAddressRule[]): Set<string>;
   /** Callback destination patterns and their insecure HTTP policy. */
@@ -900,7 +900,7 @@ export class NexusService {
     const workflowTasks = this.deps.nextWorkflowTask(record, history, record);
     if (workflowTasks.length) {
       const scheduledEventId = record.nextEventId + events.length;
-      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record));
+      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record, history));
       for (const workflowTask of workflowTasks) workflowTask.scheduledEventId = scheduledEventId;
     }
     const callbackTasks = record.workflowType === internalNexusHttpWorkflowType && started
@@ -1848,7 +1848,7 @@ export class NexusService {
     const workflowTasks = scheduleWorkflowTask ? this.deps.nextWorkflowTask(record, history, record) : [];
     if (workflowTasks.length) {
       const scheduledEventId = record.nextEventId + events.length;
-      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record));
+      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record, history));
       for (const task of workflowTasks) task.scheduledEventId = scheduledEventId;
     }
     const saved = await this.deps.store.completeTaskAndAppendHistory(task.taskToken, task, events, {
@@ -2259,7 +2259,7 @@ export class NexusService {
     const workflowTasks = this.deps.nextWorkflowTask(record, history, record);
     if (workflowTasks.length) {
       const scheduledEventId = record.nextEventId + events.length;
-      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record));
+      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record, history));
       for (const workflowTask of workflowTasks) workflowTask.scheduledEventId = scheduledEventId;
     }
     const saved = await this.deps.store.completeTaskAndAppendHistory(task.taskToken, task, events, {
@@ -2501,7 +2501,7 @@ export class NexusService {
     const workflowTasks = this.deps.nextWorkflowTask(record, history, record);
     if (workflowTasks.length) {
       const scheduledEventId = record.nextEventId + events.length;
-      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record));
+      events.push(await this.deps.workflowTaskScheduledEvent(scheduledEventId, record, history));
       for (const workflowTask of workflowTasks) workflowTask.scheduledEventId = scheduledEventId;
     }
     throwIfNexusRequestAborted(signal);

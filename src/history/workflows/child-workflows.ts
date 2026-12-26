@@ -33,7 +33,7 @@ import { childCloseTasks, parentCloseTasks } from '../../persistence/workflow-cl
 export type ChildWorkflowsHost = Pick<WorkflowServiceHost,
   | 'asyncStore' | 'key' | 'nextWorkflowTask' | 'externalWorkflowFromProcessor' | 'startChildWorkflowFromProcessor'
   | 'terminateWorkflowFromProcessor' | 'recordChildCompletionFromProcessor' | 'workerDeploymentVersionTargetFromOverride'
-  | 'workflowCloseActivityWorkerCommandTasks' | 'workflowTaskScheduledEvent' | 'workflowVersioningInheritance'
+  | 'workflowCloseActivityWorkerCommandTasks' | 'workflowTaskScheduledEventFromHistory' | 'workflowVersioningInheritance'
   | 'workflowWrites'
 >;
 
@@ -209,7 +209,7 @@ export class ChildWorkflows {
     const event = historyEvent(parent.nextEventId, eventType, attributeName, attributes);
     const tasks = this.host.nextWorkflowTask(parent, history, parent);
     const events = tasks.length
-      ? [event, await this.host.workflowTaskScheduledEvent(parent.nextEventId + 1, parent)]
+      ? [event, await this.host.workflowTaskScheduledEventFromHistory(parent.nextEventId + 1, parent, history)]
       : [event];
     await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, parent, events, {
       newTasks: tasks,
@@ -327,7 +327,7 @@ export class ChildWorkflows {
         historyEventId(started), namespace.name, namespace.id);
       const tasks = this.host.nextWorkflowTask(parent, history, parent);
       const events = tasks.length
-        ? [event, await this.host.workflowTaskScheduledEvent(parent.nextEventId + 1, parent)]
+        ? [event, await this.host.workflowTaskScheduledEventFromHistory(parent.nextEventId + 1, parent, history)]
         : [event];
       const result = await this.host.asyncStore.appendSignalHistory(parentKey, parent.nextEventId, events, tasks);
       if (result !== 'retry') return {};
@@ -510,7 +510,7 @@ export class ChildWorkflows {
         } : {}),
       })];
     const tasks = this.host.nextWorkflowTask(child, history, child);
-    if (tasks.length) events.push(await this.host.workflowTaskScheduledEvent(child.nextEventId + 1, child));
+    if (tasks.length) events.push(await this.host.workflowTaskScheduledEventFromHistory(child.nextEventId + 1, child, history));
     return this.host.asyncStore.appendSignalHistory(childKey, child.nextEventId, events, tasks);
   }
 
@@ -771,7 +771,7 @@ export class ChildWorkflows {
     const event = historyEvent(source.nextEventId, eventType, attributeName, attributes);
     const tasks = this.host.nextWorkflowTask(source, history, source);
     const events = tasks.length
-      ? [event, await this.host.workflowTaskScheduledEvent(source.nextEventId + 1, source)]
+      ? [event, await this.host.workflowTaskScheduledEventFromHistory(source.nextEventId + 1, source, history)]
       : [event];
     await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, source, events, {
       newTasks: tasks,
