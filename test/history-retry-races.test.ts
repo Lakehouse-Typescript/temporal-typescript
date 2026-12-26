@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { temporal } from '../src/temporal-proto.js';
 import type { LeasedTask } from '../src/domain.js';
 import { historyEventType } from '../src/history/workflow-service-helpers.js';
+import { command, registerNamespace, WorkflowDriver } from './support/workflow-driver.js';
 import {
   interposeOnce, startInProcessService, startPeerService, type InProcessService, type RpcResponse,
 } from './support/in-process-service.js';
@@ -419,6 +420,43 @@ async function passWithRacingSignal(
 
 const containsEvent = (eventType: number) => (events: Uint8Array[]) =>
   events.some(event => historyEventType(event) === eventType);
+
+test('a timer is buffered once when a peer starts a retry during the timer commit', async t => {
+  const namespace = 'timer-vs-retry';
+  const queue = 'workflow-queue';
+  let retry: RpcResponse | undefined;
+  const firing = containsEvent(EventType.EVENT_TYPE_TIMER_FIRED);
+  const harness = await startInProcessService(interposeOnce('completeTaskAndAppendHistory',
+    args => Array.isArray(args[2]) && firing(args[2] as Uint8Array[]),
+    async () => {
+      retry = await peer.rpc('pollWorkflowTaskQueue', { namespace, taskQueue: { name: queue }, identity: 'peer' });
+    }));
+  const peer = await startPeerService(harness.store);
+  try {
+    await registerNamespace(harness, namespace);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const driver = new WorkflowDriver(harness, namespace);
+    const runId = await driver.start(workflowId);
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask(queue), [command.startTimer('t', 1)],
+      { forceCreateNewWorkflowTask: true });
+    const task = await driver.pollWorkflowTask(queue);
+    await driver.rpc('respondWorkflowTaskFailed', { taskToken: task.taskToken, failure: { message: 'retry' } });
+    t.mock.timers.tick(2_000);
+    await harness.service.processDueTimers();
+    assert.ok(retry);
+    assert.equal(retry.attempt, 2);
+    const key = { namespaceId: harness.store.getNamespaceByName(namespace)!.id, workflowId, runId };
+    assert.deepEqual(harness.store.listBufferedWorkflowEvents(key).map(historyEventType), [EventType.EVENT_TYPE_TIMER_FIRED]);
+    assert.equal(harness.store.hasQueuedWorkflowTask(key), false);
+    await driver.completeWorkflowTask(retry);
+    assert.deepEqual((await driver.historyNames(workflowId)).slice(-3),
+      ['WORKFLOW_TASK_COMPLETED', 'TIMER_FIRED', 'WORKFLOW_TASK_SCHEDULED']);
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask(queue), [command.completeWorkflow()]);
+  } finally {
+    await peer.close();
+    await harness.close();
+  }
+});
 
 test('a timer whose commit conflicts with a signal fires in the same pass', async () => {
   const namespace = 'timer-conflict';

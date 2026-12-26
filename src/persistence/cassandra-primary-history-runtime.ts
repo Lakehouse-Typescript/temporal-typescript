@@ -241,6 +241,7 @@ import {
 } from '../history/workflow-history-change-notifier.js';
 import {
   activityOutcomeAttributes,
+  assertBufferedHistoryPosition,
   byteArrayListsEqual,
   durationMilliseconds,
   eventAttributes,
@@ -2527,6 +2528,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     if (isWorkflowTaskBufferableHistoryBatch(events) &&
       (requestedStatus === undefined || requestedStatus === 'running' || requestedStatus === 'paused') &&
       (decodedRecord.transientWorkflowTask || workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started')) {
+      assertBufferedHistoryPosition(events, decodedRecord.nextEventId);
       mutableStateUpdate = {
         ...mutableStateUpdate,
         bufferedWorkflowEventsAppend: [...(mutableStateUpdate?.bufferedWorkflowEventsAppend ?? []), ...events],

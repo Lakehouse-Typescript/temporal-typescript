@@ -351,7 +351,7 @@ export class WorkflowControl {
           })];
         const tasks: NewTask[] = [];
         let replaceWorkflowStartDelayTask = false;
-        if (historyState.workflowTaskState === 'none') {
+        if (!record.transientWorkflowTask && historyState.workflowTaskState === 'none') {
           const startDelayDeadline = historyState.startDelayDeadline;
           if (startDelayDeadline !== undefined) {
             const wallClockTime = Date.now();

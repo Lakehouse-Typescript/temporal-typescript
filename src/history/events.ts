@@ -1,5 +1,6 @@
 import { temporal } from '../temporal-proto.js';
 import type { temporal as Temporal } from '@temporalio/proto';
+import { WorkflowHistoryConflictError } from '../error-definitions.js';
 
 export const EventType = temporal.api.enums.v1.EventType;
 export const ExecutionStatus = temporal.api.enums.v1.WorkflowExecutionStatus;
@@ -320,6 +321,15 @@ export function isWorkflowTaskBufferableHistoryBatch(events: readonly Uint8Array
     if (workflowTaskBufferableHistoryEventTypes.has(eventType)) hasBufferableEvent = true;
   }
   return hasBufferableEvent;
+}
+
+/**
+ * Buffering removes the original event IDs. Check the append position first so a handler that planned
+ * a new workflow task before another worker started one must rebuild its events and tasks together.
+ */
+export function assertBufferedHistoryPosition(events: readonly Uint8Array[], nextEventId: number): void {
+  const firstEventId = historyEventId(events[0]!);
+  if (firstEventId !== nextEventId) throw new WorkflowHistoryConflictError(nextEventId, firstEventId);
 }
 
 export function byteArrayListsEqual(left: readonly Uint8Array[], right: readonly Uint8Array[]): boolean {

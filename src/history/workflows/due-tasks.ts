@@ -45,7 +45,6 @@ import { nexusExternalTaskLeaseMs } from '../nexus/nexus-http.js';
 import { CHASM_DELETE_EXECUTION_TASK_TYPE_ID } from '../../chasm/registry.js';
 import {
   dueTaskBatchLimit,
-  historyState,
   workflowHeartbeatNotificationBufferedInputMetrics,
   workflowHeartbeatNotificationMetricEventType,
 } from './workflow-service-support.js';
@@ -98,7 +97,7 @@ function workflowHeartbeatNotificationBufferedInputMetricsFromSummary(
 /** Members of TemporalWorkflowService that DueTaskProcessor uses; see WorkflowServiceHost. */
 export type DueTaskProcessorHost = Pick<WorkflowServiceHost,
   | 'archival' | 'asyncStore' | 'autoResetPointsLimitForNamespace' | 'callbacks' | 'key' | 'matchingClient'
-  | 'nexus' | 'nexusExternalDispatches' | 'processChildCloseTask' | 'processChildStartTask'
+  | 'nextWorkflowTask' | 'nexus' | 'nexusExternalDispatches' | 'processChildCloseTask' | 'processChildStartTask'
   | 'processExternalWorkflowTask' | 'processParentCloseTask' | 'processTimeoutTask' | 'prometheusMetrics'
   | 'queryWaiters' | 'requireNamespaceByIdAsync' | 'searchAttributeValueSizeLimitForNamespace'
   | 'timeSkipping' | 'workflowExecutionInfo' | 'workflowRetentionCursor'
@@ -505,11 +504,12 @@ export class DueTaskProcessor {
       timerId: timer.timerId ?? '',
       startedEventId: task.scheduledEventId,
     }, firingTime));
-    const tasks: NewTask[] = [];
-    if (record.status === 'running' && historyState(history) === 'none') {
-      const eventId = record.nextEventId + events.length;
+    // A transient retry owns the workflow even though its start is not yet in persisted History.
+    const eventId = record.nextEventId + events.length;
+    const tasks = this.host.nextWorkflowTask(record, history, key, eventId);
+    if (tasks.length) {
       events.push(await this.host.workflowTaskScheduledEvent(eventId, record, 1, this.host.workflowTaskTimeoutFromHistory(history), firingTime));
-      tasks.push({ ...key, kind: 'workflow', taskQueue: record.taskQueue, scheduledEventId: eventId, availableAt: wallClockTime });
+      tasks[0]!.availableAt = wallClockTime;
     }
     // A conflicting commit throws and is handled again against the new history (handleDueTask), so the skipped
     // time is only recorded once the commit that skips it has succeeded.

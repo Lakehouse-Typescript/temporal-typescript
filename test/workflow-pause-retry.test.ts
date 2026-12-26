@@ -32,6 +32,31 @@ test('pause and unpause retries are idempotent while a workflow task is in fligh
   }
 });
 
+test('unpausing during a transient retry leaves scheduling to the running worker', async () => {
+  const config = new WorkflowTaskCompletionPaginationConfigProvider();
+  config.workflowPauseEnabledForNamespace = () => true;
+  const harness = await startInProcessService(undefined, { workflowTaskCompletionPaginationConfigProvider: config });
+  try {
+    const namespace = 'pause-transient';
+    await registerNamespace(harness, namespace);
+    const driver = new WorkflowDriver(harness, namespace);
+    const workflowId = 'orders';
+    const runId = await driver.start(workflowId);
+    const first = await driver.pollWorkflowTask('orders-queue');
+    await driver.rpc('respondWorkflowTaskFailed', { taskToken: first.taskToken, failure: { message: 'retry' } });
+    const retry = await driver.pollWorkflowTask('orders-queue');
+    assert.equal(retry.attempt, 2);
+    await driver.rpc('pauseWorkflowExecution', { workflowId, runId, requestId: 'pause' });
+    await driver.rpc('unpauseWorkflowExecution', { workflowId, runId, requestId: 'resume' });
+    await driver.completeWorkflowTask(retry);
+    assert.deepEqual((await driver.historyNames(workflowId)).slice(-3),
+      ['WORKFLOW_TASK_COMPLETED', 'WORKFLOW_EXECUTION_PAUSED', 'WORKFLOW_EXECUTION_UNPAUSED']);
+    assert.equal(harness.store.countQueuedTasks(harness.store.getNamespaceByName(namespace)!.id, 'orders-queue', 'workflow'), 0);
+  } finally {
+    await harness.close();
+  }
+});
+
 test('a new Update is rejected while the workflow is paused', async () => {
   const config = new WorkflowTaskCompletionPaginationConfigProvider();
   config.workflowPauseEnabledForNamespace = () => true;

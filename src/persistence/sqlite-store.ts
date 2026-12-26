@@ -53,6 +53,7 @@ import {
 } from '../domain.js';
 import {
   activityOutcomeAttributes,
+  assertBufferedHistoryPosition,
   assertHistoryEventVersionsNonDecreasing,
   decodeHistoryEvent,
   durationMilliseconds,
@@ -3273,6 +3274,7 @@ export class SQLiteEventStore implements EventStore {
           AND task.task_kind = 'workflow' AND task.state IN ('leased', 'queued')
           AND (started.event_id IS NOT NULL OR task.transient_history_json IS NOT NULL) LIMIT 1`)
         .get(key.namespaceId, key.workflowId, key.runId)) {
+      assertBufferedHistoryPosition(events, record.nextEventId);
       const sequence = this.statement(`SELECT COALESCE(MAX(sequence_id), 0) AS sequence_id
         FROM workflow_buffered_events WHERE namespace_id = ? AND workflow_id = ? AND run_id = ?`)
         .get(key.namespaceId, key.workflowId, key.runId) as { sequence_id: number };

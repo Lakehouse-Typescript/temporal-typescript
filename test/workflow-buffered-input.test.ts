@@ -257,6 +257,43 @@ test('an old timeout cannot close an activity whose result is buffered behind a 
   });
 });
 
+for (const outcome of ['completes', 'fails', 'times out'] as const) {
+  test(`timers firing during a transient retry schedule one follow-up when the retry ${outcome}`, async t => {
+    await withDriver(NAMESPACE, async driver => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const workflowId = 'retry-timers';
+      const queue = `${workflowId}-queue`;
+      const { runId, task } = await startWithHeldTask(driver, workflowId, [
+        command.startTimer('first', 1), command.startTimer('second', 2),
+      ], { workflowTaskTimeout: seconds(5) });
+      await failTask(driver, task);
+      const retry = await driver.pollWorkflowTask(queue);
+      assert.equal(retry.attempt, 2);
+      t.mock.timers.tick(3_000);
+      await drain(driver);
+      const { store } = driver.harness;
+      const key = { namespaceId: store.getNamespaceByName(NAMESPACE)!.id, workflowId, runId };
+      assert.equal(store.hasQueuedWorkflowTask(key), false, 'the retry still owns the workflow');
+
+      if (outcome === 'completes') await driver.completeWorkflowTask(retry);
+      else if (outcome === 'fails') await failTask(driver, retry);
+      else {
+        t.mock.timers.tick(3_000);
+        await drain(driver);
+      }
+      const next = await driver.pollWorkflowTask(queue);
+      assert.equal(next.attempt, 1);
+      const events = await driver.history(workflowId, runId);
+      assert.deepEqual(eventNames(events).slice(-4),
+        ['TIMER_FIRED', 'TIMER_FIRED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED']);
+      assert.deepEqual(events.flatMap(event => event.timerFiredEventAttributes ? [event.timerFiredEventAttributes.timerId] : []),
+        ['first', 'second']);
+      assert.equal(store.hasQueuedWorkflowTask(key), false);
+      await driver.completeWorkflowTask(next, [command.completeWorkflow()]);
+    });
+  });
+}
+
 test('cancelling a timer that fired behind the running task drops the fired event, so the workflow can complete', async () => {
   await withDriver(NAMESPACE, async driver => {
     const { runId, task } = await startWithHeldTask(driver, 'timer', [command.startTimer('t', 0.1)]);

@@ -96,6 +96,7 @@ import {
 } from '../domain.js';
 import {
   activityOutcomeAttributes,
+  assertBufferedHistoryPosition,
   assertHistoryEventVersionsNonDecreasing,
   decodeHistoryEvent,
   durationMilliseconds,
@@ -3089,6 +3090,7 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
           AND (started.event_id IS NOT NULL OR task.transient_history_json IS NOT NULL) LIMIT 1`,
       [key.namespaceId, key.workflowId, key.runId]);
       if (leasedWorkflowTask.rowCount) {
+        assertBufferedHistoryPosition(events, eventId);
         const sequenceResult = await client.query<{ sequence_id: string | number }>(`SELECT COALESCE(MAX(sequence_id), 0) AS sequence_id
           FROM workflow_buffered_events WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3`,
         [key.namespaceId, key.workflowId, key.runId]);
