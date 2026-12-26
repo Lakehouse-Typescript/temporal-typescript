@@ -190,7 +190,7 @@ export class WorkflowVisibility {
         priority: workflowPriorityFromHistory(history),
       },
       pendingActivities: pending,
-      pendingChildren: this.host.pendingChildExecutions(history),
+      pendingChildren: this.host.pendingChildExecutions(bufferedEvents.length ? history.concat(bufferedEvents) : history),
       pendingWorkflowTask: taskState === 'none' ? undefined : {
         state: taskState === 'started' ? 2 : 1,
         scheduledEventId: lastScheduled ? historyEventId(lastScheduled) : 0,

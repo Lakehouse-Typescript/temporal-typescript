@@ -623,7 +623,7 @@ export class WorkflowStarts {
                 [
                   ...await this.host.workflowCloseActivityWorkerCommandTasks(current, currentHistory),
                   ...this.host.childCloseTasks(current, currentHistory),
-                  ...this.host.parentCloseTasks(current, currentHistory),
+                  ...this.host.parentCloseTasks(current, currentHistory.concat(events)),
                 ],
                 startInput,
               );

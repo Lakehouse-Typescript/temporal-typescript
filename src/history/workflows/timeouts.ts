@@ -270,7 +270,7 @@ export class TimeoutProcessor {
         ...await this.host.workflowCloseActivityWorkerCommandTasks(record, history),
         // As when a completion closes the run: a successor takes over reporting to the parent, not the children.
         ...(successorWorkflow ? [] : this.host.childCloseTasks(record, history)),
-        ...this.host.parentCloseTasks(record, history),
+        ...this.host.parentCloseTasks(record, history.concat(bufferedEvents)),
       ];
       const businessIdReuseReservation = successorWorkflow
         ? await this.host.reserveWorkflowBusinessIdReuse(record.namespaceId, record.workflowId)

@@ -175,6 +175,22 @@ test('an intermediate page past the per-workflow buffer limit fails the task as 
   });
 });
 
+test('an oversized page terminates a child whose start is buffered behind the parent task', async () => {
+  await withPagination({ [enableVariable]: 'true', [sizeLimitVariable]: '64' }, ['paging-child'], async ([driver]) => {
+    assert.ok(driver);
+    await driver.startAndComplete('parent', [command.startChild('child')]);
+    await driver.rpc('signalWorkflowExecution', { workflowExecution: { workflowId: 'parent' }, signalName: 'wake' });
+    const task = await driver.pollWorkflowTask('parent-queue');
+    await driver.harness.service.processDueTimers();
+    assert.equal((await driver.historyNames('parent')).at(-1), 'WORKFLOW_TASK_STARTED');
+    const many = Array.from({ length: 8 }, (_, index) => command.startTimer(`timer-${index}`, 60));
+    await expectRpcError(driver.rpc('respondWorkflowTaskCompleted', page(task, 0, many, true)),
+      status.INVALID_ARGUMENT, /per-workflow limit/);
+    await driver.harness.service.processDueTimers();
+    assert.equal((await driver.historyNames('child')).at(-1), 'WORKFLOW_EXECUTION_TERMINATED');
+  });
+});
+
 test('per-namespace configuration enables pagination for one namespace only', async () => {
   const config = JSON.stringify({ namespaces: { 'paged-ns': { enabled: true } } });
   await withPagination({ [configVariable]: config }, ['paged-ns', 'plain-ns'], async ([paged, plain]) => {

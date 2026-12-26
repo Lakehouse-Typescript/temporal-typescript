@@ -1335,7 +1335,7 @@ export class WorkflowTaskCompletion {
     const closeTasks = [
       ...await this.host.workflowCloseActivityWorkerCommandTasks(record, history),
       ...this.host.childCloseTasks(record, history),
-      ...this.host.parentCloseTasks(record, history),
+      ...this.host.parentCloseTasks(record, history.concat(bufferedEvents)),
     ];
     const attemptsSinceLastSuccess = this.workflowTaskAttemptsSinceLastSuccessAfterProblem(record, task.attempt);
     const reportedProblemsUpdate = await this.reportedProblemsForWorkflowTask(

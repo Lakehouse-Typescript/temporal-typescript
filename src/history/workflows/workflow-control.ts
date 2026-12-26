@@ -1077,7 +1077,7 @@ export class WorkflowControl {
     const tasks = [
       ...await this.host.workflowCloseActivityWorkerCommandTasks(record, history),
       ...this.host.childCloseTasks(record, history),
-      ...this.host.parentCloseTasks(record, history),
+      ...this.host.parentCloseTasks(record, history.concat(events)),
     ];
     await this.host.asyncStore.appendHistory(this.host.key(record), events, tasks, 'terminated');
     const key = this.host.key(record);

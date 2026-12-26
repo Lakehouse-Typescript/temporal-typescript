@@ -24,10 +24,25 @@ import {
   StartChildFailureCause,
   childCloseRecheckDelayMs,
   forceCloseEvents,
+  historyState,
   workflowRootExecution,
 } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 import { childCloseTasks, parentCloseTasks } from '../../persistence/workflow-close-tasks.js';
+
+const childCloseAttributes = new Map([
+  [EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED, 'childWorkflowExecutionCompletedEventAttributes'],
+  [EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED, 'childWorkflowExecutionFailedEventAttributes'],
+  [EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED, 'childWorkflowExecutionCanceledEventAttributes'],
+  [EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT, 'childWorkflowExecutionTimedOutEventAttributes'],
+  [EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED, 'childWorkflowExecutionTerminatedEventAttributes'],
+] as const);
+
+/** A parent's initiation ID identifies the child across retries and Continue-As-New runs. */
+function closedChildInitiatedId(data: Uint8Array, type = historyEventType(data)): number | undefined {
+  const name = childCloseAttributes.get(type);
+  return name && Number(eventAttributes(data, name)?.initiatedEventId ?? 0);
+}
 
 /** Members of TemporalWorkflowService that ChildWorkflows uses; see WorkflowServiceHost. */
 export type ChildWorkflowsHost = Pick<WorkflowServiceHost,
@@ -304,32 +319,23 @@ export class ChildWorkflows {
           attributes.workflowExecution.runId === source.firstExecutionRunId;
       });
       if (!started) throw new RpcError(status.ABORTED, 'Parent workflow changed');
-      const closeTypes = [
-        EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
-        EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
-        EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
-        EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
-        EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
-      ];
-      const attributesByType = {
-        [closeTypes[0]!]: 'childWorkflowExecutionCompletedEventAttributes',
-        [closeTypes[1]!]: 'childWorkflowExecutionFailedEventAttributes',
-        [closeTypes[2]!]: 'childWorkflowExecutionCanceledEventAttributes',
-        [closeTypes[3]!]: 'childWorkflowExecutionTimedOutEventAttributes',
-        [closeTypes[4]!]: 'childWorkflowExecutionTerminatedEventAttributes',
-      } as const;
-      const names: Record<number, (typeof attributesByType)[keyof typeof attributesByType]> = attributesByType;
-      if (history.some(data => {
-        const name = names[historyEventType(data)];
-        return name && Number(eventAttributes(data, name)?.initiatedEventId ?? 0) === source.initiatedEventId;
-      })) return {};
+      // Older servers may have delivered the result without recording a request key.
+      const alreadyClosed = (data: Uint8Array) => closedChildInitiatedId(data) === source.initiatedEventId;
+      if (history.some(alreadyClosed)) return {};
+      if (parent.transientWorkflowTask || historyState(history) === 'started') {
+        const buffered = await this.host.asyncStore.listBufferedWorkflowEvents(parentKey);
+        if (buffered.some(alreadyClosed)) return {};
+      }
       const event = this.childCompletionEvent(child, childHistory, parent.nextEventId, source.initiatedEventId,
         historyEventId(started), namespace.name, namespace.id);
       const tasks = this.host.nextWorkflowTask(parent, history, parent);
       const events = tasks.length
         ? [event, await this.host.workflowTaskScheduledEventFromHistory(parent.nextEventId + 1, parent, history)]
         : [event];
-      const result = await this.host.asyncStore.appendSignalHistory(parentKey, parent.nextEventId, events, tasks);
+      // Buffering leaves nextEventId unchanged. Claim the result in the same transaction as the append
+      // so two deliveries that both read an empty buffer cannot both succeed.
+      const result = await this.host.asyncStore.appendSignalHistory(parentKey, parent.nextEventId, events, tasks, undefined,
+        { requestType: 'child-workflow-close', requestId: String(source.initiatedEventId) });
       if (result !== 'retry') return {};
     }
     throw new RpcError(status.ABORTED, 'Parent workflow changed');
@@ -533,7 +539,7 @@ export class ChildWorkflows {
       [
         ...await this.host.workflowCloseActivityWorkerCommandTasks(child, history),
         ...this.childCloseTasks(child, history),
-        ...this.parentCloseTasks(child, history),
+        ...this.parentCloseTasks(child, history.concat(events)),
       ],
       'terminated',
     );
@@ -789,14 +795,6 @@ export class ChildWorkflows {
       initiatedId: number;
       parentClosePolicy: number;
     }>();
-    const closedTypes = new Set([
-      EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
-      EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
-      EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
-      EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
-      EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
-      EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
-    ]);
     for (const data of history) {
       const type = historyEventType(data);
       if (type === EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED) {
@@ -818,16 +816,11 @@ export class ChildWorkflows {
         child.workflowId = String(execution?.workflowId ?? child.workflowId);
         child.runId = String(execution?.runId ?? '');
         child.workflowTypeName = String(attrs?.workflowType?.name ?? child.workflowTypeName);
-      } else if (closedTypes.has(type)) {
-        const attributeName = type === EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED
-          ? 'startChildWorkflowExecutionFailedEventAttributes'
-          : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED ? 'childWorkflowExecutionCompletedEventAttributes'
-            : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED ? 'childWorkflowExecutionFailedEventAttributes'
-              : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED ? 'childWorkflowExecutionCanceledEventAttributes'
-                : type === EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT ? 'childWorkflowExecutionTimedOutEventAttributes'
-                  : 'childWorkflowExecutionTerminatedEventAttributes';
-        const attrs = eventAttributes(data, attributeName);
-        pending.delete(Number(attrs?.initiatedEventId ?? 0));
+      } else {
+        const initiatedId = type === EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED
+          ? Number(eventAttributes(data, 'startChildWorkflowExecutionFailedEventAttributes')?.initiatedEventId ?? 0)
+          : closedChildInitiatedId(data, type);
+        if (initiatedId !== undefined) pending.delete(initiatedId);
       }
     }
     return [...pending.values()];

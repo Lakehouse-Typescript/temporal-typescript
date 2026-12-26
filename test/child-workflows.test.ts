@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { WorkflowHistoryConflictError } from '../src/domain.js';
+import { EventType, historyEvent } from '../src/history/events.js';
+import { interposeOnce, startInProcessService } from './support/in-process-service.js';
 import {
   command,
   decodePayloads,
   enums,
   eventNames,
   jsonPayloads,
+  registerNamespace,
   seconds,
   withDriver,
   type RpcResponse,
-  type WorkflowDriver,
+  WorkflowDriver,
 } from './support/workflow-driver.js';
 
 const { ParentClosePolicy, RetryState, StartChildWorkflowExecutionFailedCause, WorkflowExecutionStatus } = enums;
@@ -222,6 +226,102 @@ test('child completion records CHILD_WORKFLOW_EXECUTION_COMPLETED with the resul
 
     const parentTask = await driver.pollWorkflowTask('parent-queue');
     assert.equal(Number(parentTask.startedEventId), 12);
+  });
+});
+
+for (const outcome of ['COMPLETED', 'FAILED', 'CANCELED', 'TERMINATED', 'TIMED_OUT'] as const) {
+  test(`retrying a child-close task delivers one buffered ${outcome} event to the parent`, async t => {
+    let closing = false;
+    let interrupted = false;
+    // The parent accepted the result, but the processor lost the acknowledgment of its child-close task.
+    const harness = await startInProcessService(interposeOnce('completeTask', () => closing, async () => {
+      interrupted = true;
+      throw new WorkflowHistoryConflictError(1, 2);
+    }));
+    try {
+      await registerNamespace(harness, NAMESPACE);
+      const driver = new WorkflowDriver(harness, NAMESPACE);
+      const { parentRunId, childRunId } = await startParentWithChild(driver, 'parent', 'child',
+        outcome === 'TIMED_OUT' ? { workflowRunTimeout: seconds(5) } : {});
+      const parentTask = await driver.pollWorkflowTask('parent-queue');
+      if (outcome === 'TERMINATED') {
+        await driver.rpc('terminateWorkflowExecution', { workflowExecution: { workflowId: 'child' } });
+      } else if (outcome === 'TIMED_OUT') {
+        const afterDeadline = Date.now() + 6_000;
+        t.mock.method(Date, 'now', () => afterDeadline);
+      } else {
+        const close = outcome === 'COMPLETED' ? command.completeWorkflow('result')
+          : outcome === 'FAILED' ? command.failWorkflow('failure') : command.cancelWorkflow();
+        await driver.completeWorkflowTask(await driver.pollWorkflowTask('child-queue'), [close]);
+      }
+      closing = true;
+      await drain(driver);
+      t.mock.restoreAll();
+      assert.ok(interrupted);
+      const childKey = { namespaceId: await namespaceId(driver), workflowId: 'child', runId: childRunId };
+      assert.equal(harness.store.getTaskState(childKey, 5, 'child-close')?.state, 'completed');
+      assert.equal((await driver.historyNames('parent', parentRunId)).at(-1), 'WORKFLOW_TASK_STARTED');
+      await driver.completeWorkflowTask(parentTask);
+      assert.deepEqual((await driver.historyNames('parent', parentRunId)).slice(8), [
+        'WORKFLOW_TASK_COMPLETED', `CHILD_WORKFLOW_EXECUTION_${outcome}`, 'WORKFLOW_TASK_SCHEDULED',
+      ]);
+    } finally {
+      await harness.close();
+    }
+  });
+}
+
+test('competing deliveries of the same child result cannot both append to the buffer', async () => {
+  let competingWrite: string | undefined;
+  const harness = await startInProcessService(store => new Proxy(store, {
+    get(target, property, receiver) {
+      if (property !== 'appendSignalHistory') return Reflect.get(target, property, receiver);
+      return async (...args: Parameters<typeof store.appendSignalHistory>) => {
+        // Two processors have both read the empty buffer. A buffered write leaves nextEventId unchanged.
+        if (args[0].workflowId === 'parent' && !competingWrite) competingWrite = await target.appendSignalHistory(...args);
+        return target.appendSignalHistory(...args);
+      };
+    },
+  }));
+  try {
+    await registerNamespace(harness, NAMESPACE);
+    const driver = new WorkflowDriver(harness, NAMESPACE);
+    await startParentWithChild(driver, 'parent', 'child');
+    const task = await driver.pollWorkflowTask('parent-queue');
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask('child-queue'), [command.completeWorkflow('one')]);
+    await drain(driver);
+    assert.equal(competingWrite, 'appended');
+    await driver.completeWorkflowTask(task);
+    const next = await driver.pollWorkflowTask('parent-queue');
+    assert.deepEqual(next.history.events.flatMap((event: RpcResponse) => event.childWorkflowExecutionCompletedEventAttributes
+      ? decodePayloads(event.childWorkflowExecutionCompletedEventAttributes.result) : []), ['one']);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a previously buffered child result without a request key suppresses only its own retry', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    const { runId } = await driver.startAndComplete('parent', [command.startChild('first'), command.startChild('second')]);
+    await drain(driver);
+    const task = await driver.pollWorkflowTask('parent-queue');
+    const key = { namespaceId: await namespaceId(driver), workflowId: 'parent', runId };
+    const started = (await driver.history('parent')).find(event =>
+      event.childWorkflowExecutionStartedEventAttributes?.workflowExecution.workflowId === 'first')!;
+    for (const id of ['first', 'second']) {
+      await driver.completeWorkflowTask(await driver.pollWorkflowTask(`${id}-queue`), [command.completeWorkflow(id)]);
+    }
+    const nextId = driver.harness.store.getWorkflow(key)!.nextEventId;
+    const original = historyEvent(nextId, EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
+      'childWorkflowExecutionCompletedEventAttributes', {
+        ...started.childWorkflowExecutionStartedEventAttributes, startedEventId: started.eventId, result: jsonPayloads('first'),
+      });
+    assert.equal(driver.harness.store.appendSignalHistory(key, nextId, [original]), 'appended');
+    await drain(driver);
+    await driver.completeWorkflowTask(task);
+    const results = (await driver.history('parent')).flatMap(event => event.childWorkflowExecutionCompletedEventAttributes
+      ? decodePayloads(event.childWorkflowExecutionCompletedEventAttributes.result) : []);
+    assert.deepEqual(results, ['first', 'second']);
   });
 });
 
@@ -470,6 +570,69 @@ test('a child-only cancel of a workflow that is not a child fails with EXTERNAL_
     assert.deepEqual(await driver.historyNames('stranger'), ['WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED']);
   });
 });
+
+test('describe reflects buffered child starts, start failures and results without advancing parent history', async () => {
+  await withDriver(NAMESPACE, async driver => {
+    await driver.start('busy');
+    await driver.startAndComplete('parent', [command.startChild('child'), command.startChild('busy')]);
+    await driver.rpc('signalWorkflowExecution', { workflowExecution: { workflowId: 'parent' }, signalName: 'wake' });
+    const held = await driver.pollWorkflowTask('parent-queue');
+    await drain(driver);
+    const childRunId = (await driver.describe('child')).workflowExecutionInfo.execution.runId;
+    const pending = (await driver.describe('parent')).pendingChildren as RpcResponse[];
+    assert.deepEqual(pending.map(child => child.runId), [childRunId]);
+    assert.equal((await driver.historyNames('parent')).at(-1), 'WORKFLOW_TASK_STARTED');
+    await driver.completeWorkflowTask(held);
+    const next = await driver.pollWorkflowTask('parent-queue');
+    await driver.completeWorkflowTask(await driver.pollWorkflowTask('child-queue'), [command.completeWorkflow()]);
+    await drain(driver);
+    assert.deepEqual((await driver.describe('parent')).pendingChildren, []);
+    assert.equal((await driver.historyNames('parent')).at(-1), 'WORKFLOW_TASK_STARTED');
+    await driver.completeWorkflowTask(next);
+  });
+});
+
+for (const close of ['termination', 'replacement', 'timeout', 'ancestor termination'] as const) {
+  test(`parent close policies apply to child starts buffered at ${close}`, async t => {
+    await withDriver(NAMESPACE, async driver => {
+      if (close === 'ancestor termination') {
+        await driver.startAndComplete('ancestor', [command.startChild('parent')]);
+        await drain(driver);
+      } else {
+        await driver.start('parent', close === 'timeout' ? { workflowRunTimeout: seconds(5) } : {});
+      }
+      await driver.completeWorkflowTask(await driver.pollWorkflowTask('parent-queue'), [
+        command.startChild('terminate'),
+        command.startChild('cancel', { parentClosePolicy: ParentClosePolicy.PARENT_CLOSE_POLICY_REQUEST_CANCEL }),
+        command.startChild('abandon', { parentClosePolicy: ParentClosePolicy.PARENT_CLOSE_POLICY_ABANDON }),
+      ]);
+      // Start the next parent task before the child-start processor can report the starts.
+      await driver.rpc('signalWorkflowExecution', { workflowExecution: { workflowId: 'parent' }, signalName: 'wake' });
+      const held = await driver.pollWorkflowTask('parent-queue');
+      await drain(driver);
+      assert.equal((await driver.historyNames('parent')).at(-1), 'WORKFLOW_TASK_STARTED');
+      if (close === 'timeout') {
+        const afterDeadline = Date.now() + 6_000;
+        t.mock.method(Date, 'now', () => afterDeadline);
+      } else if (close === 'replacement') {
+        await driver.start('parent', {
+          workflowIdConflictPolicy: enums.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
+        });
+      } else {
+        const workflowId = close === 'ancestor termination' ? 'ancestor' : 'parent';
+        await driver.rpc('terminateWorkflowExecution', { workflowExecution: { workflowId } });
+      }
+      await drain(driver);
+      t.mock.restoreAll();
+      const events = await driver.historyNames('parent', held.workflowExecution.runId);
+      assert.equal(events.filter(name => name === 'CHILD_WORKFLOW_EXECUTION_STARTED').length, 3);
+      assert.equal(events.at(-1), close === 'timeout' ? 'WORKFLOW_EXECUTION_TIMED_OUT' : 'WORKFLOW_EXECUTION_TERMINATED');
+      assert.equal((await driver.historyNames('terminate')).at(-1), 'WORKFLOW_EXECUTION_TERMINATED');
+      assert.equal((await driver.historyNames('cancel')).filter(name => name === 'WORKFLOW_EXECUTION_CANCEL_REQUESTED').length, 1);
+      assert.deepEqual(await driver.historyNames('abandon'), ['WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED']);
+    });
+  });
+}
 
 test('parent close policy TERMINATE terminates the running child when the parent completes', async () => {
   await withDriver(NAMESPACE, async driver => {
