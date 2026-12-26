@@ -105,6 +105,24 @@ historyContract('refreshHistoryTasks replaces the active tasks of the given kind
     await assert.rejects(store.refreshHistoryTasks(workflowKey(namespace.id, 'none'), [], 2, ['timer']), /Unknown workflow execution/);
   });
 
+historyContract('refreshHistoryTasks rejects stale state and preserves only running activities',
+  async ({ store, namespace }) => {
+    const key = workflowKey(namespace.id, 'refresh-activity');
+    await store.startWorkflow(workflowStart(key));
+    await store.appendHistory(key, [markerEvent(2), markerEvent(3)], [activity(key, 2), activity(key, 3)]);
+    const leased = await store.leaseTask(namespace.id, 'activity-queue', 'activity', 'worker', 60_000);
+    assert.ok(leased);
+    const workflow = await store.getWorkflow(key);
+    assert.ok(workflow?.stateTransitionCount);
+    const refresh = (expectedStateTransitionCount: number) => store.refreshHistoryTasks(key, [], workflow.nextEventId,
+      ['activity'], { expectedStateTransitionCount, runningActivityIds: new Set([leased.scheduledEventId]) });
+    assert.equal(await refresh(workflow.stateTransitionCount - 1), false);
+    assert.equal(await store.countQueuedTasks(namespace.id, 'activity-queue', 'activity'), 1);
+    assert.equal(await refresh(workflow.stateTransitionCount), true);
+    assert.equal(await store.countQueuedTasks(namespace.id, 'activity-queue', 'activity'), 0);
+    assert.equal((await store.getTaskByToken(leased.taskToken))?.id, leased.id);
+  });
+
 historyContract('tasks are leased once, completed by token, and expired leases are requeued', async ({ store, namespace }) => {
   const key = workflowKey(namespace.id, 'activities');
   await store.startWorkflow(workflowStart(key));

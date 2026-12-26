@@ -211,16 +211,14 @@ for (const backend of availableBackends()) {
       const runId = await harness.startWorkflow(workflowId, 'fractional-task-queue', {
         workflowTaskTimeout: { seconds: 10, nanos: 500_000 },
       });
-      await harness.pollWorkflowTask('fractional-task-queue');
+      const task = await harness.pollWorkflowTask('fractional-task-queue');
       const namespace = await harness.client.call('describeNamespace', { namespace: harness.namespace });
       const admin = adminClient(server!.adminAddress);
       try {
         await admin.call('refreshWorkflowTasks', {
           namespaceId: namespace.namespaceInfo.id, execution: { workflowId, runId },
         });
-        await harness.client.call('terminateWorkflowExecution', {
-          namespace: harness.namespace, workflowExecution: { workflowId, runId },
-        });
+        await harness.completeWorkflowTask(task, [completeWorkflow]);
       } finally {
         admin.close();
       }

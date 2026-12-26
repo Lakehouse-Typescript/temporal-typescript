@@ -141,6 +141,7 @@ import type {
   WorkflowRuleCreationResult,
   WorkflowRuleListPage,
   WorkflowRuleListPosition,
+  HistoryTaskRefreshOptions,
   TaskInvalidation,
   WorkflowRetentionResult,
   BackgroundQueueDepths,
@@ -1813,16 +1814,19 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     tasks: NewTask[],
     expectedNextEventId: number,
     taskKinds: readonly TaskKind[],
+    options?: HistoryTaskRefreshOptions,
   ): Promise<boolean> {
     return this.withWorkflowWriteLock(key, async () => {
       await this.namespaces.assertNamespaceCanProgress(key.namespaceId);
       const shardId = workflowHistoryShardId(key.namespaceId, key.workflowId, this.historyShardCount);
       await this.requiredOwnedShardRangeId(shardId);
-      const workflow = await this.executions.getWorkflowExecution({ ...key, shardId });
+      const workflow = await this.executions.getWorkflowRecord({ ...key, shardId });
       if (!workflow) {
         throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
       }
       if (Number(workflow.nextEventId) !== expectedNextEventId) return false;
+      if (options?.expectedStateTransitionCount !== undefined &&
+        workflow.stateTransitionCount !== options.expectedStateTransitionCount) return false;
       const existingTasks = await this.historyTasks.getTasksForWorkflow(shardId, key);
       const refreshKinds = new Set(taskKinds);
       const invalidations: TaskInvalidation[] = [];
@@ -1831,6 +1835,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
         const lookup = task.lookup;
         if (!lookup?.taskKind || !refreshKinds.has(lookup.taskKind) ||
           !Number.isSafeInteger(lookup.scheduledEventId) || lookup.scheduledEventId! < 0) continue;
+        if (lookup.taskKind === 'activity' && options?.runningActivityIds.has(lookup.scheduledEventId!)) continue;
         const identity = `${lookup.taskKind}:${lookup.scheduledEventId}`;
         if (seen.has(identity)) continue;
         seen.add(identity);

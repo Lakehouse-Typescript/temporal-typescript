@@ -269,6 +269,13 @@ export interface WorkflowVisibilityProjectionClaimResult {
   failures: number;
 }
 
+export interface HistoryTaskRefreshOptions {
+  /** Activity starts and buffered results can change the task plan without advancing the next event ID. */
+  expectedStateTransitionCount: number | undefined;
+  /** These activities keep their worker tokens while their timeout tasks are rebuilt. */
+  runningActivityIds: ReadonlySet<number>;
+}
+
 export interface TaskInvalidation {
   kind: NewTask['kind'];
   scheduledEventId: number;
@@ -1032,6 +1039,7 @@ export interface EventStore {
     tasks: NewTask[],
     expectedNextEventId: number,
     taskKinds: readonly TaskKind[],
+    options?: HistoryTaskRefreshOptions,
   ): boolean;
   appendSignalHistory(
     key: WorkflowKey,

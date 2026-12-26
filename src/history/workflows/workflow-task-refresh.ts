@@ -7,7 +7,7 @@
  * delegating methods.
  *
  * Ordering: refreshWorkflowExecutionTasks first asserts this host owns the workflow's shard, then commits with the
- * next event ID it read (refreshHistoryTasks), retrying when the workflow changed in between.
+ * next event ID and state transition count it read (refreshHistoryTasks), retrying when the workflow changed in between.
  */
 import { Metadata, status } from '@grpc/grpc-js';
 import { workflowTaskRefreshKinds, type NewTask, type WorkflowKey, type WorkflowRecord } from '../../domain.js';
@@ -153,7 +153,8 @@ export class WorkflowTaskRefresh {
     });
   }
 
-  private async workflowTasksFromHistory(record: WorkflowRecord, history: Uint8Array[]): Promise<NewTask[]> {
+  private async workflowTasksFromHistory(record: WorkflowRecord, history: Uint8Array[]) {
+    const runningActivityIds = new Set<number>();
     const key = this.host.key(record);
     const tasks: NewTask[] = [];
     const identities = new Set<string>();
@@ -185,7 +186,7 @@ export class WorkflowTaskRefresh {
     const externalOutcomeInitiatedEventIds = new Map<number, Set<number>>();
     const workflowTaskSessionWorkerQueuesByStartedEventId = new Map<number, string>();
     const workflowTaskSessionWorkerQueuesByCompletedEventId = new Map<number, string | undefined>();
-    let workflowTaskState: 'none' | 'scheduled' | 'started' = 'none';
+    let workflowTaskState: 'none' | 'scheduled' | 'started' | 'retry' = 'none';
     let firstWorkflowTaskScheduledEvent: Uint8Array | undefined;
     let latestWorkflowTaskScheduledEvent: Uint8Array | undefined;
     let latestWorkflowTaskStartedEvent: Uint8Array | undefined;
@@ -269,7 +270,7 @@ export class WorkflowTaskRefresh {
         );
       } else if (type === EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED ||
         type === EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT) {
-        workflowTaskState = 'none';
+        workflowTaskState = 'retry';
       }
 
       if (pendingTimers) {
@@ -322,7 +323,7 @@ export class WorkflowTaskRefresh {
       const synthetic = record.workflowType === syntheticWorkflowTypes.standaloneActivity ||
         record.workflowType === syntheticWorkflowTypes.internalNexusHttp ||
         record.workflowType === syntheticWorkflowTypes.standaloneNexusOperation;
-      if (!synthetic && !record.transientWorkflowTask) {
+      if (!synthetic) {
         const firstWorkflowTaskBackoffMs = durationMilliseconds(startAttributes?.firstWorkflowTaskBackoff);
         if (!firstWorkflowTaskScheduledEvent && firstWorkflowTaskBackoffMs > 0) {
           addTask(workflowStartDelayTask(key, startedAt + firstWorkflowTaskBackoffMs));
@@ -403,16 +404,11 @@ export class WorkflowTaskRefresh {
     }
 
     if (running) {
+      let executionOptionsData: Promise<Uint8Array | undefined> | undefined;
       const activityTasks = await mapLimit(activitySchedules, workflowTaskRefreshReadConcurrency, async scheduledEvent => {
         const scheduledEventId = historyEventId(scheduledEvent);
         const scheduled = eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes');
         if (!scheduled) return [];
-        const [executionState, pause] = await Promise.all([
-          this.host.asyncStore.getActivityExecutionState(key, scheduledEventId),
-          this.host.asyncStore.getActivityPause(key, scheduledEventId),
-        ]);
-        if (pause?.paused) return [];
-        const options = await this.host.activityOptionsForAsync(record, scheduledEventId, scheduled, history);
         const latestStart = latestActivityStarts.get(scheduledEventId);
         const latestOutcome = latestActivityOutcomes.get(scheduledEventId);
         const startCount = activityStartCounts.get(scheduledEventId) ?? 0;
@@ -426,15 +422,25 @@ export class WorkflowTaskRefresh {
           ((latestOutcomeType === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
             latestOutcomeType === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) && !outcomeRetrying)) return [];
 
+        const [executionState, pause] = await Promise.all([
+          this.host.asyncStore.getActivityExecutionState(key, scheduledEventId),
+          this.host.asyncStore.getActivityPause(key, scheduledEventId),
+        ]);
         const activityRunning = executionState
           ? executionState.state === 'started'
           : Boolean(latestStart && (!latestOutcome || historyEventId(latestStart) > historyEventId(latestOutcome)));
+        if (activityRunning) runningActivityIds.add(scheduledEventId);
+        if (pause?.paused) return [];
         const retryScheduled = executionState
           ? executionState.state === 'scheduled' && Boolean(executionState.lastFailure)
           : outcomeRetrying;
-        const hasNotStarted = !latestStart && !latestOutcome && !executionState;
-        if (!activityRunning && !retryScheduled && !hasNotStarted) return [];
 
+        // Every unresolved, unpaused activity needs a lease or a queued task. Resetting
+        // an attempt clears its last failure while keeping the activity scheduled.
+        executionOptionsData ??= this.host.asyncStore.getActivityExecutionOptions(key);
+        const options = await this.host.activityOptionsForAsync(
+          record, scheduledEventId, scheduled, history, undefined, { executionOptionsData },
+        );
         const scheduledAt = timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime);
         const activityTasks: NewTask[] = [];
         // ActivityTaskScheduled carries no attempt; only a start records one.
@@ -448,12 +454,9 @@ export class WorkflowTaskRefresh {
                 outcomeAttributes?.failure)
             : Math.max(record.startTime, scheduledAt) + durationMilliseconds(options.startDelay));
         const completedEventId = Number(scheduled.workflowTaskCompletedEventId ?? 0);
-        const taskQueue = String(
-          scheduled.sessionOptions?.workflowSession
-            ? workflowTaskSessionWorkerQueuesByCompletedEventId.get(completedEventId) ??
-              scheduled.taskQueue?.name ?? record.taskQueue
-            : scheduled.taskQueue?.name ?? record.taskQueue,
-        );
+        const sessionQueue = scheduled.sessionOptions?.workflowSession
+          ? workflowTaskSessionWorkerQueuesByCompletedEventId.get(completedEventId) : undefined;
+        const taskQueue = sessionQueue ?? options.taskQueue?.name ?? record.taskQueue;
         if (!activityRunning) activityTasks.push({
           ...key,
           kind: 'activity',
@@ -551,7 +554,10 @@ export class WorkflowTaskRefresh {
     if (!open) {
       for (const task of [...this.host.childCloseTasks(record, history), ...this.host.parentCloseTasks(record, history)]) addTask(task);
     }
-    return tasks;
+    // A started workflow task owns its token. A queued retry has no scheduled event to rebuild it from.
+    const keepWorkflow = running && (workflowTaskState === 'started' || workflowTaskState === 'retry');
+    const taskKinds = keepWorkflow ? workflowTaskRefreshKinds.filter(kind => kind !== 'workflow') : workflowTaskRefreshKinds;
+    return { tasks, taskKinds, runningActivityIds };
   }
 
   private async refreshWorkflowExecutionTasks(record: WorkflowRecord): Promise<void> {
@@ -562,11 +568,20 @@ export class WorkflowTaskRefresh {
       if (!current) throw new RpcError(status.NOT_FOUND,
         `Workflow execution ${key.workflowId}/${key.runId} was not found`);
       const history = await this.host.asyncStore.listHistory(key);
-      const tasks = await this.workflowTasksFromHistory(current, history);
-      const taskKinds = current.transientWorkflowTask
-        ? workflowTaskRefreshKinds.filter(kind => kind !== 'workflow')
-        : workflowTaskRefreshKinds;
-      if (await this.host.asyncStore.refreshHistoryTasks(key, tasks, current.nextEventId, taskKinds)) return;
+      // The lease holds a transient retry's start and deadline. Buffered outcomes already
+      // resolve tasks even though they have not been written to history yet.
+      const retry = current.transientWorkflowTask;
+      const transient = retry
+        ? (await this.host.asyncStore.getLeasedWorkflowTask(key, retry.scheduledEventId))?.transientHistory ?? []
+        : [];
+      if (retry && !transient.length) continue;
+      const buffered = await this.host.asyncStore.listBufferedWorkflowEvents(key);
+      const { tasks, taskKinds, runningActivityIds } = await this.workflowTasksFromHistory(
+        current, transient.length || buffered.length ? history.concat(transient, buffered) : history,
+      );
+      if (await this.host.asyncStore.refreshHistoryTasks(key, tasks, current.nextEventId, taskKinds, {
+        expectedStateTransitionCount: current.stateTransitionCount, runningActivityIds,
+      })) return;
     }
     throw new RpcError(status.ABORTED,
       `Workflow ${key.workflowId}/${key.runId} changed repeatedly while its tasks were being refreshed`);

@@ -162,6 +162,7 @@ import type {
   WorkflowQueryTaskCreation,
   WorkflowStickyQueueUpdate,
   StickyWorkflowTaskFallbackResult,
+  HistoryTaskRefreshOptions,
   TaskInvalidation,
   TaskInvalidations,
   TaskStartTransactionContext,
@@ -1975,6 +1976,7 @@ export class SQLiteEventStore implements EventStore {
     tasks: NewTask[],
     expectedNextEventId: number,
     taskKinds: readonly TaskKind[],
+    options?: HistoryTaskRefreshOptions,
   ): boolean {
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const refreshed = this.db.transaction(() => {
@@ -1982,6 +1984,8 @@ export class SQLiteEventStore implements EventStore {
       const workflow = this.getWorkflow(key);
       if (!workflow) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
       if (workflow.nextEventId !== expectedNextEventId) return false;
+      if (options?.expectedStateTransitionCount !== undefined &&
+        workflow.stateTransitionCount !== options.expectedStateTransitionCount) return false;
       const invalidations: TaskInvalidation[] = [];
       if (taskKinds.length > 0) {
         const placeholders = taskKinds.map(() => '?').join(', ');
@@ -1990,11 +1994,11 @@ export class SQLiteEventStore implements EventStore {
             AND state IN ('queued', 'leased')`).all(
           key.namespaceId, key.workflowId, key.runId, ...taskKinds,
         ) as Array<{ task_kind: string; scheduled_event_id: number }>;
-        for (const task of activeTasks) invalidations.push({
-          kind: task.task_kind as TaskInvalidation['kind'],
-          scheduledEventId: Number(task.scheduled_event_id),
-          includeQueued: true,
-        });
+        for (const task of activeTasks) {
+          const scheduledEventId = Number(task.scheduled_event_id);
+          if (task.task_kind === 'activity' && options?.runningActivityIds.has(scheduledEventId)) continue;
+          invalidations.push({ kind: task.task_kind as TaskInvalidation['kind'], scheduledEventId, includeQueued: true });
+        }
       }
       this.invalidateTasksInsideTransaction(key, invalidations);
       historyLimitExceeded = this.appendHistoryInsideTransaction(

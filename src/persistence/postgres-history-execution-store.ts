@@ -158,6 +158,7 @@ import type {
   WorkflowRuleListPosition,
   LeasedTaskStartResult,
   NativeAsyncEventStore,
+  HistoryTaskRefreshOptions,
   TaskInvalidation,
   TaskInvalidations,
   StickyWorkflowTaskFallbackResult,
@@ -2608,6 +2609,7 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     tasks: NewTask[],
     expectedNextEventId: number,
     taskKinds: readonly TaskKind[],
+    options?: HistoryTaskRefreshOptions,
   ): Promise<boolean> {
     this.assertStarted();
     const shardId = workflowHistoryShardId(key.namespaceId, key.workflowId, this.historyShardCount);
@@ -2616,11 +2618,14 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const refreshed = await this.coordinator.withOwnedShardsTransaction(shardIds, async client => {
       await this.assertNamespaceCanProgress(client, key.namespaceId);
-      const workflow = await client.query<{ next_event_id: string | number }>(`SELECT next_event_id FROM workflow_executions
+      const workflow = await client.query<{ next_event_id: string | number; state_transition_count: string | number | null }>(
+        `SELECT next_event_id, state_transition_count FROM workflow_executions
         WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
       [key.namespaceId, key.workflowId, key.runId]);
       if (!workflow.rowCount) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
       if (Number(workflow.rows[0]!.next_event_id) !== expectedNextEventId) return false;
+      if (options?.expectedStateTransitionCount !== undefined &&
+        Number(workflow.rows[0]!.state_transition_count) !== options.expectedStateTransitionCount) return false;
       const invalidations: TaskInvalidation[] = [];
       if (taskKinds.length > 0) {
         const activeTasks = await client.query<{
@@ -2632,6 +2637,7 @@ export class PostgresHistoryExecutionStore implements NativeAsyncEventStore {
         [key.namespaceId, key.workflowId, key.runId, taskKinds]);
         const seen = new Set<string>();
         for (const task of activeTasks.rows) {
+          if (task.task_kind === 'activity' && options?.runningActivityIds.has(Number(task.scheduled_event_id))) continue;
           const identity = `${task.task_kind}:${task.scheduled_event_id}`;
           if (seen.has(identity)) continue;
           seen.add(identity);
