@@ -1,7 +1,8 @@
 /**
  * Run with `node --import tsx bench/update-history-scaling.ts`. Seed completed Updates directly in
- * SQLite, then time ordinary sticky task completions over gRPC. Seeding, signaling and polling are
- * outside the timed interval. A marker-only control separates Update decoding from history length.
+ * SQLite, then time sticky worker polls, task completions and completed Update lookups separately over gRPC.
+ * Seeding, signaling and the initial non-sticky poll are outside the timed intervals.
+ * A marker-only control separates Update decoding from history length.
  */
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -39,22 +40,40 @@ await withDriver(namespace, async driver => {
 
     const sticky = { name: taskQueue + '-sticky', kind: enums.TaskQueueKind.TASK_QUEUE_KIND_STICKY, normalName: taskQueue };
     const extra = { stickyAttributes: { workerTaskQueue: sticky, scheduleToStartTimeout: { seconds: 30 } } };
-    const times: number[] = [];
+    const polls: number[] = [];
+    const completions: number[] = [];
+    const lookups: number[] = [];
     for (let i = 0; i < warmup + samples; i++) {
       await driver.rpc('signalWorkflowExecution', {
         workflowExecution: { workflowId, runId }, signalName: 'wake', requestId: `signal-${i}`,
       });
+      const pollStart = performance.now();
       const task = i === 0 ? await driver.pollWorkflowTask(taskQueue)
         : await driver.pollWorkflowTask(sticky.name, { taskQueue: sticky });
+      if (i >= warmup) polls.push(performance.now() - pollStart);
       if (i > 0) assert.equal(Number(task.history.events[0].eventId), Number(task.previousStartedEventId) + 1);
       const started = performance.now();
       await driver.completeWorkflowTask(task, [command.recordMarker('bench')], extra);
-      if (i >= warmup) times.push(performance.now() - started);
+      if (i >= warmup) completions.push(performance.now() - started);
+      if (updates > 0) {
+        const updateId = `update-${(i * 137) % updates}`;
+        const lookupStart = performance.now();
+        const result = await driver.rpc('pollWorkflowExecutionUpdate', {
+          updateRef: { workflowExecution: { workflowId, runId }, updateId },
+        });
+        if (i >= warmup) lookups.push(performance.now() - lookupStart);
+        assert.equal(result.updateRef.updateId, updateId);
+        assert.ok(result.outcome?.success);
+      }
     }
     // Each round adds a signal, three workflow task events and a marker.
     assert.equal(store.getWorkflow(key)!.nextEventId, start + events.length + 5 * (warmup + samples));
-    times.sort((a, b) => a - b);
-    const percentile = (p: number) => times[Math.ceil(p * samples) - 1]!.toFixed(2);
-    console.log(`${updates} completed updates, ${markers} markers: p50 ${percentile(0.5)} ms, p95 ${percentile(0.95)} ms`);
+    console.log(`${updates} completed updates, ${markers} markers`);
+    for (const [label, times] of Object.entries({ polls, completions, lookups })) {
+      if (!times.length) continue;
+      times.sort((a, b) => a - b);
+      const percentile = (p: number) => times[Math.ceil(p * samples) - 1]!.toFixed(2);
+      console.log(`  ${label}: p50 ${percentile(0.5)} ms, p95 ${percentile(0.95)} ms`);
+    }
   }
 });

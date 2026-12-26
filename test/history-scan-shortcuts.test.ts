@@ -14,7 +14,9 @@ import {
 } from '../src/history/events.js';
 import { taskStartTransactionHistory } from '../src/history/workflows/task-start-history.js';
 import { WorkerRegistry, type WorkerRegistryHost } from '../src/history/workflows/workers.js';
-import { historyState, type WorkflowUpdateUsage } from '../src/history/workflows/workflow-service-support.js';
+import { historyState } from '../src/history/workflows/workflow-service-support.js';
+import { type WorkflowUpdateState, workflowUpdateStateFromHistory } from '../src/history/workflow-update-state.js';
+import { indexWorkflowUpdateHistory } from '../src/history/workflow-update-protocol.js';
 import { WorkflowUpdates, type WorkflowUpdatesHost } from '../src/history/workflows/workflow-updates.js';
 import type { AsyncTaskStartTransactionContext } from '../src/persistence/store.js';
 import { temporal } from '../src/temporal-proto.js';
@@ -105,12 +107,23 @@ test('task session lookup verifies the indexed event and falls back for partial 
   assert.equal(workers.workflowTaskSessionInfo(history, 2), undefined);
 });
 
-test('Update usage counts only Update events, whatever else the History holds', () => {
-  const host = { workflowUpdates: new Map() } as unknown as WorkflowUpdatesHost;
-  const usage = (history: Uint8Array[]): WorkflowUpdateUsage =>
-    (new WorkflowUpdates(host) as unknown as {
-      workflowUpdateUsage(history: Uint8Array[], key: WorkflowKey): WorkflowUpdateUsage;
-    }).workflowUpdateUsage(history, { namespaceId: 'namespace', workflowId: 'workflow', runId: 'run' });
+test('Continue-As-New counts distinct non-rejected Updates across History and the local registry', () => {
+  const key: WorkflowKey = { namespaceId: 'namespace', workflowId: 'workflow', runId: 'run' };
+  const workflowUpdates = new Map<string, WorkflowUpdateState>();
+  const suggests = (history: Uint8Array[], threshold: number): boolean => {
+    const host = {
+      workflowUpdates,
+      workflowUpdateLimitProvider: () => ({
+        maxTotalUpdates: threshold, maxTotalUpdatesSuggestContinueAsNewThreshold: 1,
+      }),
+      workflowTaskCompletionPaginationConfigProvider: {
+        historyLimitsForNamespace: () => ({ sizeSuggestContinueAsNewBytes: 1_000_000, countSuggestContinueAsNew: 10_000 }),
+      },
+    } as unknown as WorkflowUpdatesHost;
+    return new WorkflowUpdates(host).workflowTaskContinueAsNewReasons(
+      key, key as WorkflowRecord, history.length + 1, history, 'test',
+    ).includes(temporal.api.enums.v1.SuggestContinueAsNewReason.SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES);
+  };
   const { UpdateAdmittedEventOrigin } = temporal.api.enums.v1;
   const updateEvents: Array<(eventId: number) => Uint8Array> = [
     eventId => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
@@ -135,15 +148,56 @@ test('Update usage counts only Update events, whatever else the History holds', 
     for (const eventType of workflowTaskEventTypes) interleaved.push(bareEvent(interleaved.length + 1, eventType));
     interleaved.push(event(interleaved.length + 1));
   }
-  const expected = usage(updatesOnly);
-  assert.equal(expected.total, 3, 'u1 (completed), u2 and u4; the rejected u3 does not count');
-  assert.equal(expected.inFlight, 1, 'u2; the reapplied u4 is not in flight');
-  assert.ok(expected.payloadBytes > 0);
-  assert.deepEqual(usage(interleaved), expected);
-  // Without admissions only u1, completed, counts.
-  assert.deepEqual(usage(interleaved.filter(data =>
-    historyEventHeader(data).eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED)),
-  { total: 1, inFlight: 0, payloadBytes: 0 });
+  for (const history of [updatesOnly, interleaved]) {
+    assert.equal(suggests(history, 3), true, 'completed u1, admitted u2 and reapplied u4');
+    assert.equal(suggests(history, 4), false, 'rejected u3 is excluded');
+  }
+  workflowUpdates.set('u1', { key, updateId: 'u1', stage: 1, rejection: { message: 'stale' } });
+  workflowUpdates.set('u3', { key, updateId: 'u3', stage: 3 });
+  workflowUpdates.set('u5', { key, updateId: 'u5', stage: 1 });
+  workflowUpdates.set('other', { key: { ...key, runId: 'other' }, updateId: 'other', stage: 1 });
+  assert.equal(suggests(interleaved, 4), true, 'only the local admission adds to the count');
+  assert.equal(suggests(interleaved, 5), false);
+  workflowUpdates.set('u2', { key, updateId: 'u2', stage: 3, rejection: { message: 'rejected' } });
+  assert.equal(suggests(interleaved, 4), false);
+  assert.equal(suggests([], 1), true);
+  assert.equal(suggests([], 6), false);
+});
+
+test('cached Update lookups decode only matches and never share decoded outcomes', t => {
+  const key = { namespaceId: 'namespace', workflowId: 'workflow', runId: 'run' };
+  const completed = (updateId: string) => historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+    'workflowExecutionUpdateCompletedEventAttributes', { meta: { updateId }, outcome: { success: {} } });
+  const history = [
+    historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+      'workflowExecutionUpdateAcceptedEventAttributes', { protocolInstanceId: 'a' }),
+    completed('a'),
+    historyEvent(3, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+      'workflowExecutionUpdateAdmittedEventAttributes', { request: { meta: { updateId: 'b' } } }),
+    historyEvent(4, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED,
+      'workflowExecutionUpdateRejectedEventAttributes', { protocolInstanceId: 'b', failure: { message: 'no' } }),
+    bareEvent(5, EventType.EVENT_TYPE_MARKER_RECORDED),
+  ];
+  for (const data of history) rememberHistoryEventHeader(data, historyEventHeader(data));
+  const decode = t.mock.method(temporal.api.history.v1.HistoryEvent, 'decode');
+  const first = workflowUpdateStateFromHistory(history, 'a', key);
+  assert.ok(first?.outcome?.success);
+  assert.equal(decode.mock.callCount(), 4);
+  const index = indexWorkflowUpdateHistory(history);
+  assert.deepEqual([...index.admittedUpdateIds], ['b']);
+  assert.deepEqual(index.eventsByUpdateId.get('a'), history.slice(0, 2));
+  assert.equal(workflowUpdateStateFromHistory(history, 'missing', key), undefined);
+  assert.equal(decode.mock.callCount(), 4, 'indexing and misses reuse IDs');
+  const next = workflowUpdateStateFromHistory(history, 'a', key);
+  assert.notEqual(next?.outcome, first.outcome);
+  assert.ok(next?.outcome?.success);
+  assert.equal(decode.mock.callCount(), 6);
+  assert.equal(workflowUpdateStateFromHistory(history, 'b', key)?.rejection?.message, 'no');
+
+  const mutable = completed('a');
+  assert.ok(workflowUpdateStateFromHistory([mutable], 'a', key));
+  mutable.set(completed('b'));
+  assert.ok(workflowUpdateStateFromHistory([mutable], 'b', key), 'uncached bytes can change');
 });
 
 test('the callbacks of one task-start transaction share one History read of an unchanged record', async () => {

@@ -1,7 +1,7 @@
 import type { temporal as Temporal } from '@temporalio/proto';
 import type { WorkflowKey } from '../domain.js';
 import { temporal } from '../temporal-proto.js';
-import { EventType, decodeHistoryEvent, historyEventType } from './events.js';
+import { EventType, decodeUpdateForId } from './events.js';
 
 type UpdateRequest = Temporal.api.update.v1.IRequest;
 /** An Update's outcome; null or undefined when a decoded completion event lacks one. */
@@ -176,12 +176,9 @@ export function workflowUpdateStateFromHistory(
     ? committedOnly ? committedWorkflowUpdateState(stored) : { ...stored }
     : undefined;
   for (const data of history) {
-    const eventType = historyEventType(data);
-    if (eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED &&
-      eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED &&
-      eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED &&
-      eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED) continue;
-    const event = decodeHistoryEvent(data);
+    const event = decodeUpdateForId(data, updateId);
+    if (!event) continue;
+    const eventType = event.eventType;
     if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED) {
       const attrs = event.workflowExecutionUpdateAdmittedEventAttributes;
       const request = attrs?.request;

@@ -28,7 +28,7 @@ import type {
 } from '../../domain.js';
 import { HistoryShardOwnershipLostError } from '../../domain.js';
 import type { HistoryShardRange } from '../../persistence/store.js';
-import { decodeHistoryEvent, eventAttributes, EventType, historyEvent } from '../events.js';
+import { decodeHistoryEvent, eventAttributes, EventType, historyEvent, workflowUpdateId } from '../events.js';
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import type { ProtoMessage } from '../../transport/proto-types.js';
 import type { WorkflowUpdateLimits } from '../workflow-update-limits.js';
@@ -879,106 +879,38 @@ export class WorkflowUpdates {
     return usage;
   }
 
-  private workflowUpdateUsage(history: readonly Uint8Array[], key: WorkflowKey, excludeUpdateId = ''): WorkflowUpdateUsage {
-    const admittedStage = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED;
-    const acceptedStage = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED;
-    const completedStage = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED;
-    const states = new Map<string, WorkflowUpdateState>();
-
+  /** Task start needs only a distinct count, including local Updates, with rejections excluded. */
+  private shouldSuggestContinueForUpdates(history: readonly Uint8Array[], key: WorkflowKey, threshold: number): boolean {
+    // Each event and registry entry can contribute at most one ID, even across all runs.
+    if (history.length + this.host.workflowUpdates.size < threshold) return false;
+    const stages = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage;
+    const admitted = stages.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED;
+    const accepted = stages.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED;
+    const completed = stages.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED;
+    const byId = new Map<string, number>();
+    // Rejections are terminal, including when a stale registry entry still exists.
+    const rejected = -1;
     for (const data of history) {
-      // Only Update events contribute; the header read skips the full decode of every other event.
-      const eventType = historyEventType(data);
-      if (eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED &&
-        eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED &&
-        eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED &&
-        eventType !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED) continue;
-      const event = decodeHistoryEvent(data);
-      if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED) {
-        const attrs = event.workflowExecutionUpdateAdmittedEventAttributes;
-        const request = attrs?.request;
-        const updateId = String(request?.meta?.updateId ?? '');
-        if (!updateId) continue;
-        const existing = states.get(updateId);
-        if (!existing) {
-          states.set(updateId, {
-            key,
-            updateId,
-            ...(request ? { request } : {}),
-            admittedEventId: Number(event.eventId),
-            admittedAt: timestampMilliseconds(event.eventTime),
-            admissionOrigin: Number(attrs?.origin ??
-              temporal.api.enums.v1.UpdateAdmittedEventOrigin.UPDATE_ADMITTED_EVENT_ORIGIN_UNSPECIFIED),
-            stage: admittedStage,
-          });
-        } else if (existing.stage === admittedStage && !existing.request && request) {
-          existing.request = request;
-          existing.admissionOrigin = Number(attrs?.origin ??
-            temporal.api.enums.v1.UpdateAdmittedEventOrigin.UPDATE_ADMITTED_EVENT_ORIGIN_UNSPECIFIED);
-        }
-      } else if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED) {
-        const attrs = event.workflowExecutionUpdateAcceptedEventAttributes;
-        const updateId = String(attrs?.protocolInstanceId ?? '');
-        if (!updateId) continue;
-        const existing = states.get(updateId);
-        states.set(updateId, {
-          ...existing,
-          key,
-          updateId,
-          ...(existing?.request ? {} : attrs?.acceptedRequest ? { request: attrs.acceptedRequest } : {}),
-          stage: Math.max(existing?.stage ?? admittedStage, acceptedStage),
-          acceptedEventId: Number(event.eventId),
-        });
-      } else if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED) {
-        const attrs = event.workflowExecutionUpdateRejectedEventAttributes;
-        const updateId = String(attrs?.protocolInstanceId ?? '');
-        if (!updateId) continue;
-        states.set(updateId, {
-          ...states.get(updateId),
-          key,
-          updateId,
-          stage: completedStage,
-          rejection: attrs?.failure ?? { message: 'Workflow update was rejected' },
-        });
-      } else if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED) {
-        const attrs = event.workflowExecutionUpdateCompletedEventAttributes;
-        const updateId = String(attrs?.meta?.updateId ?? '');
-        if (!updateId) continue;
-        states.set(updateId, {
-          ...states.get(updateId),
-          key,
-          updateId,
-          stage: completedStage,
-          acceptedEventId: Number(attrs?.acceptedEventId ?? states.get(updateId)?.acceptedEventId ?? 0),
-          ...(attrs?.outcome ? { outcome: attrs.outcome } : {}),
-        });
-      }
+      const type = historyEventType(data);
+      const id = workflowUpdateId(data, type);
+      if (!id) continue;
+      const previous = byId.get(id);
+      if (previous === rejected) continue;
+      if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED) byId.set(id, rejected);
+      else if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED) byId.set(id, completed);
+      else if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED) byId.set(id, Math.max(previous ?? 0, accepted));
+      else if (previous === undefined) byId.set(id, admitted);
     }
-
     for (const state of workflowUpdateValuesForWorkflow(this.host.workflowUpdates, key)) {
-      if (state.updateId === excludeUpdateId) continue;
-      const existing = states.get(state.updateId);
-      if (!existing || state.stage >= existing.stage) states.set(state.updateId, { ...existing, ...state });
+      const previous = byId.get(state.updateId);
+      if (previous === rejected || (previous !== undefined && state.stage < previous)) continue;
+      byId.set(state.updateId, state.rejection ? rejected : state.stage);
     }
-
     let total = 0;
-    let inFlight = 0;
-    let payloadBytes = 0;
-    for (const state of states.values()) {
-      if (state.rejection) continue;
-      if (state.stage < admittedStage) continue;
-      total++;
-      if (state.stage >= completedStage) continue;
-      if (state.admissionOrigin !== temporal.api.enums.v1.UpdateAdmittedEventOrigin.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY) {
-        inFlight++;
-      }
-      const updateIdBytes = Buffer.byteLength(state.updateId, 'utf8');
-      payloadBytes += updateIdBytes * 2;
-      payloadBytes += workflowUpdateSerializationContextSize(state.request);
-      if (state.stage === admittedStage && state.requestPayloadInRegistry && state.request) {
-        payloadBytes += workflowUpdateRequestRegistrySize(state.request);
-      }
+    for (const stage of byId.values()) {
+      if (stage >= admitted && ++total >= threshold) return true;
     }
-    return { total, inFlight, payloadBytes };
+    return false;
   }
 
   checkWorkflowUpdateAdmissionLimits(
@@ -1038,7 +970,7 @@ export class WorkflowUpdates {
       const threshold = Math.ceil(
         updateLimits.maxTotalUpdates * updateLimits.maxTotalUpdatesSuggestContinueAsNewThreshold,
       );
-      if (threshold > 0 && this.workflowUpdateUsage(history, key).total >= threshold) {
+      if (threshold > 0 && this.shouldSuggestContinueForUpdates(history, key, threshold)) {
         reasons.push(temporal.api.enums.v1.SuggestContinueAsNewReason
           .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES);
       }

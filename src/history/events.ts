@@ -508,6 +508,53 @@ export function signalRequestId(data: Uint8Array): string {
   return requestId;
 }
 
+// Retain only the ID, never a decoded request or outcome. As with signalRequestId, only the History
+// cache's immutable event bytes are safe to key by identity.
+const rememberedUpdateIds = new WeakMap<Uint8Array, string>();
+
+function decodedUpdateId(event: Temporal.api.history.v1.HistoryEvent): string {
+  switch (event.eventType) {
+    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+      return event.workflowExecutionUpdateAdmittedEventAttributes?.request?.meta?.updateId ?? '';
+    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
+      return event.workflowExecutionUpdateAcceptedEventAttributes?.protocolInstanceId ?? '';
+    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED:
+      return event.workflowExecutionUpdateRejectedEventAttributes?.protocolInstanceId ?? '';
+    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED:
+      return event.workflowExecutionUpdateCompletedEventAttributes?.meta?.updateId ?? '';
+    default:
+      return '';
+  }
+}
+
+function isUpdateEventType(type: number): boolean {
+  return type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED ||
+    type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED ||
+    type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED ||
+    type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED;
+}
+
+function readUpdateId(data: Uint8Array, event: Temporal.api.history.v1.HistoryEvent): string {
+  const id = decodedUpdateId(event);
+  if (rememberedHeaders.has(data)) rememberedUpdateIds.set(data, id);
+  return id;
+}
+
+/** Read an Update ID without decoding non-Update events or re-decoding cached Updates. */
+export function workflowUpdateId(data: Uint8Array, eventType: number): string {
+  if (!isUpdateEventType(eventType)) return '';
+  return rememberedUpdateIds.get(data) ?? readUpdateId(data, decodeHistoryEvent(data));
+}
+
+/** A cold lookup decodes each Update once. Later lookups still get fresh attributes for matches. */
+export function decodeUpdateForId(data: Uint8Array, updateId: string): Temporal.api.history.v1.HistoryEvent | undefined {
+  if (!isUpdateEventType(historyEventType(data))) return undefined;
+  const remembered = rememberedUpdateIds.get(data);
+  if (remembered !== undefined) return remembered === updateId ? decodeHistoryEvent(data) : undefined;
+  const event = decodeHistoryEvent(data);
+  return readUpdateId(data, event) === updateId ? event : undefined;
+}
+
 function parseHistoryEventHeader(data: Uint8Array): { eventId: number; eventType: number } {
   let eventId = 0;
   let eventType = 0;

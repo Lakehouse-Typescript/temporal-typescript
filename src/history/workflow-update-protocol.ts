@@ -4,7 +4,7 @@ import type { WorkflowKey } from '../domain.js';
 import { temporal } from '../temporal-proto.js';
 import { RpcError } from '../transport/grpc.js';
 import type { ProtoMessage } from '../transport/proto-types.js';
-import { EventType, eventAttributes, historyEvent, historyEventType } from './events.js';
+import { EventType, historyEvent, historyEventType, workflowUpdateId } from './events.js';
 import {
   markWorkflowUpdateStateProvisional,
   workflowUpdateEntriesForWorkflow,
@@ -31,32 +31,13 @@ export function indexWorkflowUpdateHistory(history: readonly Uint8Array[]): Work
 }
 
 function appendIndexedWorkflowUpdateEvent(index: WorkflowUpdateHistoryIndex, data: Uint8Array): void {
-  let updateId: string | undefined;
-  let admitted = false;
-  switch (historyEventType(data)) {
-    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED: {
-      const request = eventAttributes(data, 'workflowExecutionUpdateAdmittedEventAttributes')?.request;
-      updateId = typeof request?.meta?.updateId === 'string' ? request.meta.updateId : undefined;
-      admitted = Boolean(request);
-      break;
-    }
-    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
-      updateId = eventAttributes(data, 'workflowExecutionUpdateAcceptedEventAttributes')?.protocolInstanceId ?? undefined;
-      break;
-    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED:
-      updateId = eventAttributes(data, 'workflowExecutionUpdateRejectedEventAttributes')?.protocolInstanceId ?? undefined;
-      break;
-    case EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED:
-      updateId = eventAttributes(data, 'workflowExecutionUpdateCompletedEventAttributes')?.meta?.updateId ?? undefined;
-      break;
-    default:
-      return;
-  }
-  if (typeof updateId !== 'string' || updateId.length === 0) return;
+  const eventType = historyEventType(data);
+  const updateId = workflowUpdateId(data, eventType);
+  if (!updateId) return;
   const events = index.eventsByUpdateId.get(updateId) ?? [];
   events.push(data);
   index.eventsByUpdateId.set(updateId, events);
-  if (admitted) index.admittedUpdateIds.add(updateId);
+  if (eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED) index.admittedUpdateIds.add(updateId);
 }
 
 /** The fields of a worker's protocol message (`temporal.api.protocol.v1.Message`) that the Update protocol reads. */
