@@ -15,7 +15,7 @@
  *   (host.eventStore), wrapped by asyncTaskStartTransactionContext for the async variants.
  */
 import { randomBytes } from 'node:crypto';
-import { ActivityTimeoutConflictError, WorkflowBufferedEventsConflictError } from '../domain.js';
+import { ActivityTimeoutConflictError, assertWorkflowVersion, WorkflowBufferedEventsConflictError } from '../domain.js';
 import { byteArrayListsEqual, eventAttributes, historyEventId } from '../history/events.js';
 import {
   matchingTaskFairnessFinish,
@@ -1358,6 +1358,11 @@ export class SQLiteTaskLifecycleStore {
       `).get(taskToken, taskLookupNow, taskLookupNow) as TaskRow | undefined;
       if (!task || task.namespace_id !== taskKey.namespaceId || task.workflow_id !== taskKey.workflowId ||
         task.run_id !== taskKey.runId || (taskKeyDiffers && task.task_kind !== 'child-close')) return false;
+      if (options.expectedWorkflowVersion) {
+        const workflow = this.host.getWorkflow(key);
+        if (!workflow) return false;
+        assertWorkflowVersion(options.expectedWorkflowVersion, workflow);
+      }
       const check = options.activityTimeoutCheck;
       if (check?.kind === 'unstarted' &&
         this.host.getActivityExecutionState(key, task.scheduled_event_id)?.state === 'started') {

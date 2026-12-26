@@ -16,7 +16,7 @@
  */
 import type { temporal as Temporal } from '@temporalio/proto';
 import { temporal } from '../../temporal-proto.js';
-import { ActivityTimeoutConflictError, WorkflowBufferedEventsConflictError } from '../../domain.js';
+import { ActivityTimeoutConflictError, deferredActivityTimeoutAt, WorkflowBufferedEventsConflictError } from '../../domain.js';
 import type { CompleteTaskOptions } from '../../persistence/store.js';
 import type {
   ActivityExecutionStateRecord,
@@ -82,6 +82,14 @@ export function activityScheduleToCloseTimeoutTasks(
     availableAt: scheduleTime + (record.workflowType === standaloneActivityWorkflowType
       ? durationMilliseconds(startDelay) : 0) + scheduleToCloseMs,
   }];
+}
+
+export function deferPausedActivityTimeouts(tasks: NewTask[], pause: ActivityPauseRecord | undefined): void {
+  if (!pause?.paused) return;
+  const deferredAt = deferredActivityTimeoutAt(pause);
+  for (const task of tasks) {
+    if (task.kind === 'timeout' && task.timeoutType?.startsWith('activity-')) task.availableAt = deferredAt;
+  }
 }
 
 /**
@@ -903,6 +911,7 @@ export class TimeoutProcessor {
         });
       }
     }
+    deferPausedActivityTimeouts(tasks, pause);
     return tasks;
   }
 }

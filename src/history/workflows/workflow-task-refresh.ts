@@ -23,7 +23,7 @@ import type { temporal as Temporal } from '@temporalio/proto';
 import { RpcError } from '../../transport/grpc.js';
 import type { Int64Like } from '../../transport/proto-types.js';
 import { historyServiceDefinition } from '../../transport/proto-service.js';
-import { historyEventType, required, timestampMilliseconds } from '../workflow-service-helpers.js';
+import { historyEventType, isOpenWorkflow, required, timestampMilliseconds } from '../workflow-service-helpers.js';
 import { generateChasmTypeId, syntheticWorkflowTypes, workflowArchetypeId } from '../../chasm/archetypes.js';
 import {
   RetryState,
@@ -33,6 +33,7 @@ import {
   standaloneActivityWorkflowType,
   activityScheduledAt,
 } from './workflow-service-support.js';
+import { deferPausedActivityTimeouts } from './timeouts.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 
 const workflowTaskRefreshReadConcurrency = 16;
@@ -174,8 +175,8 @@ export class WorkflowTaskRefresh {
     const startAttributes = startEvent
       ? eventAttributes(startEvent, 'workflowExecutionStartedEventAttributes')
       : undefined;
-    const running = record.status === 'running';
-    const open = running || record.status === 'paused';
+    // Pausing blocks dispatch. Unpause relies on the queued tasks, leases and deadlines still being present.
+    const open = isOpenWorkflow(record.status);
     const activitySchedules: Uint8Array[] = [];
     const activityStartCounts = new Map<number, number>();
     const latestActivityStarts = new Map<number, Uint8Array>();
@@ -187,7 +188,6 @@ export class WorkflowTaskRefresh {
     const workflowTaskSessionWorkerQueuesByStartedEventId = new Map<number, string>();
     const workflowTaskSessionWorkerQueuesByCompletedEventId = new Map<number, string | undefined>();
     let workflowTaskState: 'none' | 'scheduled' | 'started' | 'retry' = 'none';
-    let firstWorkflowTaskScheduledEvent: Uint8Array | undefined;
     let latestWorkflowTaskScheduledEvent: Uint8Array | undefined;
     let latestWorkflowTaskStartedEvent: Uint8Array | undefined;
     let latestWorkflowTaskStartedScheduledEvent: Uint8Array | undefined;
@@ -196,7 +196,6 @@ export class WorkflowTaskRefresh {
     for (const data of history) {
       const type = historyEventType(data);
       if (type === EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED) {
-        firstWorkflowTaskScheduledEvent ??= data;
         latestWorkflowTaskScheduledEvent = data;
         workflowTaskState = 'scheduled';
       } else if (type === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
@@ -286,7 +285,7 @@ export class WorkflowTaskRefresh {
       }
     }
 
-    if (running && startEvent) {
+    if (open && startEvent) {
       const startedAt = timestampMilliseconds(decodeHistoryEvent(startEvent).eventTime);
       const executionExpiration = startAttributes?.workflowExecutionExpirationTime
         ? timestampMilliseconds(startAttributes.workflowExecutionExpirationTime)
@@ -325,7 +324,8 @@ export class WorkflowTaskRefresh {
         record.workflowType === syntheticWorkflowTypes.standaloneNexusOperation;
       if (!synthetic) {
         const firstWorkflowTaskBackoffMs = durationMilliseconds(startAttributes?.firstWorkflowTaskBackoff);
-        if (!firstWorkflowTaskScheduledEvent && firstWorkflowTaskBackoffMs > 0) {
+        // SignalWithStart can release the delay early. An existing scheduled event is ready for dispatch.
+        if (!latestWorkflowTaskScheduledEvent && firstWorkflowTaskBackoffMs > 0) {
           addTask(workflowStartDelayTask(key, startedAt + firstWorkflowTaskBackoffMs));
         }
         if (workflowTaskState === 'scheduled') {
@@ -336,10 +336,6 @@ export class WorkflowTaskRefresh {
             const taskAttempt = Math.max(0, Number(attributes?.attempt ?? 1) - 1);
             const scheduledAt = timestampMilliseconds(decodeHistoryEvent(scheduled).eventTime);
             const sessionBinding = this.host.workflowSessionBinding(record, history);
-            const firstTaskBackoff = firstWorkflowTaskScheduledEvent &&
-              historyEventId(firstWorkflowTaskScheduledEvent) === historyEventId(scheduled)
-              ? durationMilliseconds(startAttributes?.firstWorkflowTaskBackoff)
-              : 0;
             addTask({
               ...key,
               kind: 'workflow',
@@ -348,9 +344,7 @@ export class WorkflowTaskRefresh {
                 String(attributes?.taskQueue?.name || record.taskQueue),
               scheduledEventId,
               attempt: taskAttempt,
-              availableAt: firstTaskBackoff > 0
-                ? Math.max(Date.now(), startedAt + firstTaskBackoff)
-                : Date.now(),
+              availableAt: Date.now(),
             });
             if (record.stickyTaskQueue && !sessionBinding && record.stickyScheduleToStartTimeoutMs > 0) addTask({
               ...key,
@@ -403,7 +397,7 @@ export class WorkflowTaskRefresh {
       });
     }
 
-    if (running) {
+    if (open) {
       let executionOptionsData: Promise<Uint8Array | undefined> | undefined;
       const activityTasks = await mapLimit(activitySchedules, workflowTaskRefreshReadConcurrency, async scheduledEvent => {
         const scheduledEventId = historyEventId(scheduledEvent);
@@ -430,13 +424,12 @@ export class WorkflowTaskRefresh {
           ? executionState.state === 'started'
           : Boolean(latestStart && (!latestOutcome || historyEventId(latestStart) > historyEventId(latestOutcome)));
         if (activityRunning) runningActivityIds.add(scheduledEventId);
-        if (pause?.paused) return [];
         const retryScheduled = executionState
           ? executionState.state === 'scheduled' && Boolean(executionState.lastFailure)
           : outcomeRetrying;
 
-        // Every unresolved, unpaused activity needs a lease or a queued task. Resetting
-        // an attempt clears its last failure while keeping the activity scheduled.
+        // Unpause updates the queued task in place. A paused activity still needs that task,
+        // its overall deadline, and any deadlines for an attempt already in progress.
         executionOptionsData ??= this.host.asyncStore.getActivityExecutionOptions(key);
         const options = await this.host.activityOptionsForAsync(
           record, scheduledEventId, scheduled, history, undefined, { executionOptionsData },
@@ -478,7 +471,7 @@ export class WorkflowTaskRefresh {
         });
         if (!activityRunning) {
           const scheduleToStartMs = durationMilliseconds(options.scheduleToStartTimeout);
-          if (scheduleToStartMs > 0) activityTasks.push({
+          if (!pause?.paused && scheduleToStartMs > 0) activityTasks.push({
             ...key,
             kind: 'timeout',
             taskQueue: '',
@@ -520,6 +513,7 @@ export class WorkflowTaskRefresh {
           const workerCommandTask = this.host.workerCommandTaskForActivity(record, scheduledEventId, executionState);
           if (workerCommandTask) activityTasks.push(workerCommandTask);
         }
+        deferPausedActivityTimeouts(activityTasks, pause);
         return activityTasks;
       });
       for (const activityTasksForSchedule of activityTasks) {
@@ -555,7 +549,7 @@ export class WorkflowTaskRefresh {
       for (const task of [...this.host.childCloseTasks(record, history), ...this.host.parentCloseTasks(record, history)]) addTask(task);
     }
     // A started workflow task owns its token. A queued retry has no scheduled event to rebuild it from.
-    const keepWorkflow = running && (workflowTaskState === 'started' || workflowTaskState === 'retry');
+    const keepWorkflow = open && (workflowTaskState === 'started' || workflowTaskState === 'retry');
     const taskKinds = keepWorkflow ? workflowTaskRefreshKinds.filter(kind => kind !== 'workflow') : workflowTaskRefreshKinds;
     return { tasks, taskKinds, runningActivityIds };
   }

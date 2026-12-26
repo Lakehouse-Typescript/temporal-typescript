@@ -443,6 +443,8 @@ export interface ClusterServiceMember {
  * field is optional: undefined leaves that part of the workflow as it is, and null, where allowed, clears it.
  */
 export interface CompleteTaskOptions {
+  /** Check the workflow version under the write lock even when the completion appends no events. */
+  expectedWorkflowVersion?: Pick<WorkflowRecord, 'nextEventId' | 'stateTransitionCount'>;
   /** The activity state that must still hold when a leased timeout commits. */
   activityTimeoutCheck?: { kind: 'unstarted' } | { kind: 'heartbeat'; updatedAt: number | undefined } | undefined;
   /** Execution that owns the completing task when it differs from the workflow receiving appended history. */

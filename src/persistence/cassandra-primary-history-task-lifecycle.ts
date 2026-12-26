@@ -37,6 +37,7 @@ import {
   type TaskStateRecord,
   type WorkflowRecord,
   ActivityTimeoutConflictError,
+  assertWorkflowVersion,
   HistoryShardOwnershipLostError,
   WorkflowHistoryConflictError,
   type MatchingTaskKind,
@@ -397,6 +398,7 @@ export class CassandraPrimaryTaskLifecycle {
       )) return false;
       const workflow = await this.host.getWorkflow(key);
       if (!workflow) return false;
+      if (options.expectedWorkflowVersion) assertWorkflowVersion(options.expectedWorkflowVersion, workflow);
       if (leased.task.kind === 'workflow-query') {
         const queryId = leased.task.queryId;
         if (!queryId || queryCompletions.length !== 1 || queryCompletions[0]?.queryId !== queryId) return false;
@@ -532,6 +534,7 @@ export class CassandraPrimaryTaskLifecycle {
         lookup.runId !== taskKey.runId) || (taskKeyDiffers && lookup.taskKind !== 'child-close')) return false;
       const workflow = await this.host.getWorkflow(key);
       if (!workflow) return false;
+      if (options.expectedWorkflowVersion) assertWorkflowVersion(options.expectedWorkflowVersion, workflow);
       const check = options.activityTimeoutCheck;
       if (check) {
         if (lookup.scheduledEventId === undefined) return false;

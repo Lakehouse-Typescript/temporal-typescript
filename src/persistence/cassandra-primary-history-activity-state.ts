@@ -15,6 +15,7 @@ import {
 } from './cassandra-history-tasks.js';
 import { commitCassandraHistoryShardBatch } from './cassandra-history-shards.js';
 import type { ActivityHeartbeatRecord } from './store.js';
+import { deferredActivityTimeoutAt } from '../domain.js';
 import type { WorkflowKey, ActivityExecutionStateRecord, ActivityPauseRecord, NewTask } from '../domain.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { decodeCassandraHistoryTimerTask, encodeCassandraWorkflowStartTask } from './cassandra-history-task-codec.js';
@@ -231,7 +232,7 @@ export class CassandraPrimaryActivityState {
       const rangeId = await this.host.requiredOwnedShardRangeId(shardId);
       const statements: CassandraStatement[] = [];
       if (pause.paused) {
-        const deferredAt = pause.updatedAt + 365 * 24 * 60 * 60 * 1000;
+        const deferredAt = deferredActivityTimeoutAt(pause);
         if (!Number.isSafeInteger(deferredAt) || !Number.isFinite(new Date(deferredAt).getTime())) {
           throw new RangeError('Cassandra activity pause timeout deferral is outside the timestamp range');
         }

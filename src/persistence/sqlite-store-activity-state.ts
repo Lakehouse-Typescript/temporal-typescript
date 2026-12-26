@@ -7,6 +7,7 @@
  * activity's workflow. Methods named *InsideTransaction never open a transaction of their own; they
  * run inside the caller's transaction.
  */
+import { deferredActivityTimeoutAt } from '../domain.js';
 import type { NewTask, WorkflowKey, ActivityPauseRecord, ActivityExecutionStateRecord } from '../domain.js';
 import type { ActivityHeartbeatRecord } from './store.js';
 import type { TaskRow } from './sqlite-store-rows.js';
@@ -244,7 +245,7 @@ export class SQLiteActivityStateStore {
             available_at = ?, started_event_id = NULL
           WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? AND scheduled_event_id = ?
             AND task_kind = 'timeout' AND timeout_type LIKE 'activity-%' AND state IN ('queued', 'leased')`)
-        .run(pause.updatedAt + 365 * 24 * 60 * 60 * 1000,
+        .run(deferredActivityTimeoutAt(pause),
           pause.namespaceId, pause.workflowId, pause.runId, pause.scheduledEventId);
     }
     if (queueReplication) {

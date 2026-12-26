@@ -1137,14 +1137,15 @@ export class ActivityTasks {
             nextAttemptScheduleTime: nextAttemptScheduledAt,
           };
           const replacementTimeoutTasks = scheduled
-            ? await this.host.activityTimeoutTasksAsync(record, [...history, event], scheduledEventId, scheduled,
+            ? await this.host.activityTimeoutTasksAsync(record, history, scheduledEventId, scheduled,
               nextAttemptScheduledAt, { pause, executionState: activityExecutionStateUpdate })
             : [];
           const timeoutTasks = pause.paused
             ? replacementTimeoutTasks.filter(candidate => candidate.timeoutType === 'activity-schedule-to-close')
             : replacementTimeoutTasks;
+          // A pause acknowledgement requeues the same attempt. A canceled event would close it on replay.
           const pauseResult = await commit(
-            [...(startedEvent ? [startedEvent] : []), event],
+            [],
             [nextTask, ...timeoutTasks],
             {
               replaceActivityTasksForScheduledEventId: scheduledEventId,
@@ -1635,14 +1636,16 @@ export class ActivityTasks {
         nextAttemptScheduleTime: nextAttemptScheduledAt,
       };
       const replacementTimeoutTasks = scheduled
-        ? await this.host.activityTimeoutTasksAsync(record, [...history, event], task.scheduledEventId, scheduled,
+        ? await this.host.activityTimeoutTasksAsync(record, history, task.scheduledEventId, scheduled,
           nextAttemptScheduledAt, { pause, executionState: activityExecutionStateUpdate })
         : [];
       const timeoutTasks = pause.paused
         ? replacementTimeoutTasks.filter(candidate => candidate.timeoutType === 'activity-schedule-to-close')
         : replacementTimeoutTasks;
-      // Requeueing the attempt replaces the activity's timeout tasks to fence a concurrent timeout, as a retry does.
-      const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, [...(startedEvent ? [startedEvent] : []), event], {
+      // A concurrent cancel changes history. Unpause only changes mutable state. Re-read either
+      // change before replacing the worker's lease and deadlines without appending an event.
+      const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, [], {
+        expectedWorkflowVersion: record,
         newTasks: [nextTask, ...timeoutTasks],
         queryCompletions: [],
         replaceActivityTimeoutsForScheduledEventId: task.scheduledEventId,

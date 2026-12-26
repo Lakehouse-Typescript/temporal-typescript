@@ -32,6 +32,8 @@ import {
   ActivityTimeoutConflictError,
   HistoryShardOwnershipLostError,
   WorkflowBufferedEventsConflictError,
+  assertWorkflowVersion,
+  deferredActivityTimeoutAt,
 } from '../domain.js';
 import { byteArrayListsEqual, decodeHistoryEvent, historyEventId } from '../history/events.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
@@ -768,7 +770,9 @@ export class PostgresTaskLifecycleStore {
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const completionResult = await this.host.coordinator.withOwnedShardsTransaction(shardIds, async client => {
       await this.host.assertNamespaceCanProgress(client, key.namespaceId);
-      const workflowResult = await client.query<{ status: string }>(`SELECT status FROM workflow_executions
+      const workflowResult = await client.query<{
+        status: string; next_event_id: string | number; state_transition_count: string | number | null;
+      }>(`SELECT status, next_event_id, state_transition_count FROM workflow_executions
         WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
       [key.namespaceId, key.workflowId, key.runId]);
       const workflow = workflowResult.rows[0];
@@ -816,6 +820,12 @@ export class PostgresTaskLifecycleStore {
       if (!task || task.namespace_id !== taskKey.namespaceId ||
         task.workflow_id !== taskKey.workflowId || task.run_id !== taskKey.runId ||
         task.task_kind !== taskInfo.task_kind || task.query_id !== taskInfo.query_id) return false;
+      if (options.expectedWorkflowVersion) {
+        assertWorkflowVersion(options.expectedWorkflowVersion, {
+          nextEventId: Number(workflow.next_event_id),
+          stateTransitionCount: Number(workflow.state_transition_count),
+        });
+      }
       const check = options.activityTimeoutCheck;
       if (check?.kind === 'unstarted' && (await this.host.getActivityExecutionStateInsideTransaction(
         client, key, Number(task.scheduled_event_id),
@@ -1683,7 +1693,7 @@ export class PostgresTaskLifecycleStore {
               available_at = $1, started_event_id = NULL
             WHERE namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND scheduled_event_id = $5
               AND task_kind = 'timeout' AND timeout_type LIKE 'activity-%' AND state IN ('queued', 'leased')`,
-          [pause.updatedAt + 365 * 24 * 60 * 60 * 1000, pause.namespaceId, pause.workflowId,
+          [deferredActivityTimeoutAt(pause), pause.namespaceId, pause.workflowId,
             pause.runId, pause.scheduledEventId]);
         }
       },

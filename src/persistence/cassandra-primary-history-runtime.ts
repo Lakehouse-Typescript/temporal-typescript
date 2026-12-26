@@ -231,6 +231,7 @@ import {
   type ReplicationOutboxRecord,
   type InboundTaskQueueUserDataReplicationOutboxRecord,
   type TaskQueueUserDataReplicationResult,
+  deferredActivityTimeoutAt,
 } from '../domain.js';
 import { workflowHistoryShardId } from '../history/history-shards.js';
 import { decodeWorkflowShardWorkflowCursor, encodeWorkflowShardWorkflowCursor } from './workflow-update-admissions.js';
@@ -2080,7 +2081,7 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
       appliedWorkflowRuleApplications: [...applications.values()],
     };
     if (pause.paused && deferActivityTimeouts) {
-      const deferredAt = pause.updatedAt + 365 * 24 * 60 * 60 * 1000;
+      const deferredAt = deferredActivityTimeoutAt(pause);
       if (!Number.isSafeInteger(deferredAt) || !Number.isFinite(new Date(deferredAt).getTime())) {
         throw new RangeError('Cassandra activity pause timeout deferral is outside the timestamp range');
       }

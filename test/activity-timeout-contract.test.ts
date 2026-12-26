@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ActivityTimeoutConflictError, type NewTask, type WorkflowKey } from '../src/domain.js';
+import { ActivityTimeoutConflictError, WorkflowHistoryConflictError, type NewTask, type WorkflowKey } from '../src/domain.js';
 import type { NativeAsyncEventStore } from '../src/persistence/store.js';
 import { createFakeHistoryRuntime } from './support/cassandra-fake.js';
 import {
@@ -8,7 +8,7 @@ import {
 } from './support/history-contract-fixtures.js';
 
 type TimeoutStore = Pick<NativeAsyncEventStore,
-  'startWorkflow' | 'appendHistory' | 'leaseTask' | 'appendSignalHistory' | 'completeTaskAndAppendHistory' | 'listHistory'>;
+  'startWorkflow' | 'getWorkflow' | 'appendHistory' | 'leaseTask' | 'appendSignalHistory' | 'completeTaskAndAppendHistory' | 'listHistory'>;
 
 const name = 'stale activity timeouts preserve leases until one current timeout retires them all';
 
@@ -27,12 +27,22 @@ async function checkTimeouts(store: TimeoutStore, key: WorkflowKey): Promise<voi
   assert.ok(first && second);
   const [start, heartbeat] = first.timeoutType === 'activity-schedule-to-start' ? [first, second] : [second, first];
 
+  const beforeUpdate = await store.getWorkflow(key);
+  assert.ok(beforeUpdate);
   // Updating the activity leaves the next event ID unchanged. Rejected timeouts must preserve both leases.
   assert.equal(await store.appendSignalHistory(key, 4, [], [], undefined, undefined, undefined, {
     activityExecutionStateUpdate: { ...key, scheduledEventId: 3, state: 'started', attempt: 1, startedAt: now, requestId: 'poll' },
     activityHeartbeatUpdate: { scheduledEventId: 3, updatedAt: now, details: new Uint8Array() },
   }), 'appended');
+  const current = await store.getWorkflow(key);
+  assert.ok(current);
+  assert.equal(current.nextEventId, beforeUpdate.nextEventId);
   const options = { replaceActivityTimeoutsForScheduledEventId: 3 };
+  for (const stale of [beforeUpdate, { ...current, nextEventId: current.nextEventId - 1 }]) {
+    await assert.rejects(store.completeTaskAndAppendHistory(start.taskToken, key, [], {
+      ...options, expectedWorkflowVersion: stale,
+    }), WorkflowHistoryConflictError);
+  }
   await assert.rejects(store.completeTaskAndAppendHistory(start.taskToken, key, [markerEvent(4)], {
     ...options, activityTimeoutCheck: { kind: 'unstarted' },
   }), ActivityTimeoutConflictError);
@@ -42,7 +52,7 @@ async function checkTimeouts(store: TimeoutStore, key: WorkflowKey): Promise<voi
   assert.equal((await store.listHistory(key)).length, 3);
 
   assert.equal(await store.completeTaskAndAppendHistory(heartbeat.taskToken, key, [markerEvent(4)], {
-    ...options, activityTimeoutCheck: { kind: 'heartbeat', updatedAt: now },
+    ...options, expectedWorkflowVersion: current, activityTimeoutCheck: { kind: 'heartbeat', updatedAt: now },
   }), true);
   assert.equal(await store.completeTaskAndAppendHistory(start.taskToken, key, [markerEvent(5)]), false);
   assert.equal((await store.listHistory(key)).length, 4);

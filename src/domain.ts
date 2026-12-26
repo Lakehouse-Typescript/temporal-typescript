@@ -596,6 +596,17 @@ export { UndeliverableMatchingSnapshotError } from './error-definitions.js';
 
 export { WorkflowHistoryConflictError } from './error-definitions.js';
 
+/** Also check state-only transitions, such as unpausing an activity without writing history. */
+export function assertWorkflowVersion(
+  expected: Pick<WorkflowRecord, 'nextEventId' | 'stateTransitionCount'>,
+  current: Pick<WorkflowRecord, 'nextEventId' | 'stateTransitionCount'>,
+): void {
+  if (expected.nextEventId !== current.nextEventId ||
+    (expected.stateTransitionCount ?? 0) !== (current.stateTransitionCount ?? 0)) {
+    throw new WorkflowHistoryConflictError(expected.nextEventId, current.nextEventId);
+  }
+}
+
 /** @internal A worker started or renewed the activity before its timeout could commit. */
 export class ActivityTimeoutConflictError extends Error {
   constructor() {
@@ -986,6 +997,12 @@ export interface ActivityPauseRecord extends WorkflowKey {
     ruleId: string;
     generation?: string;
   }>;
+}
+
+// Stores defer the deadlines when a pause is recorded. Rebuilding tasks must use the
+// same instant, even after several refreshes. Unpause replaces these deadlines.
+export function deferredActivityTimeoutAt(pause: ActivityPauseRecord): number {
+  return pause.updatedAt + 365 * 24 * 60 * 60 * 1000;
 }
 
 export interface WorkflowRuleRecord {

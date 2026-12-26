@@ -11,6 +11,7 @@
  * they run on the caller's client inside a transaction the caller already opened and fenced.
  */
 import type { PoolClient } from 'pg';
+import { deferredActivityTimeoutAt } from '../domain.js';
 import type { ActivityPauseRecord, ActivityExecutionStateRecord, NewTask, WorkflowKey } from '../domain.js';
 import type { ActivityHeartbeatRecord } from './store.js';
 import { priorityValues, type TaskRow } from './postgres-history-rows.js';
@@ -195,7 +196,7 @@ export class PostgresActivityStateStore {
             available_at = $1, started_event_id = NULL
           WHERE namespace_id = $2 AND workflow_id = $3 AND run_id = $4 AND scheduled_event_id = $5
             AND task_kind = 'timeout' AND timeout_type LIKE 'activity-%' AND state IN ('queued', 'leased')`,
-      [pause.updatedAt + 365 * 24 * 60 * 60 * 1000, pause.namespaceId, pause.workflowId, pause.runId, pause.scheduledEventId]);
+      [deferredActivityTimeoutAt(pause), pause.namespaceId, pause.workflowId, pause.runId, pause.scheduledEventId]);
     }
     if (queueReplication) {
       await this.host.queueWorkflowReplicationInsideTransaction(client, {
