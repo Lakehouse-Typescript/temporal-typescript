@@ -74,7 +74,10 @@ test('live external visibility handles concurrent initialization, queries and re
     ({ kind: 'predicate', attributeName, attributeType, operator, values });
   const ids = async (visibilityQuery: VisibilityQueryExpression) =>
     (await store.listWorkflows(namespaceId, { visibilityQuery }, 10, 0)).map(record => record.workflowId).sort();
-  assert.deepEqual(await ids(predicate('Tier', types.INDEXED_VALUE_TYPE_KEYWORD, '!=', ['gold'])), ['b', 'c']);
+  assert.deepEqual(await ids(predicate('Tier', types.INDEXED_VALUE_TYPE_KEYWORD, '!=', ['gold'])), ['b']);
+  assert.deepEqual(await ids(predicate('Tier', types.INDEXED_VALUE_TYPE_KEYWORD, 'NOT IN', ['gold'])), ['b']);
+  assert.deepEqual(await ids(predicate('Tier', types.INDEXED_VALUE_TYPE_KEYWORD, 'NOT STARTS_WITH', ['go'])), ['b']);
+  assert.deepEqual(await ids({ kind: 'not', expression: predicate('Priority', types.INDEXED_VALUE_TYPE_INT, '>', [3]) }), ['a']);
   assert.deepEqual(await ids(predicate('Priority', types.INDEXED_VALUE_TYPE_INT, 'BETWEEN', [0, 4])), ['a']);
   assert.deepEqual(await ids(predicate('Vip', types.INDEXED_VALUE_TYPE_BOOL, '=', [true])), ['a']);
   assert.deepEqual(await store.countWorkflowsBySearchAttribute(namespaceId, {}, 'Tier'), [

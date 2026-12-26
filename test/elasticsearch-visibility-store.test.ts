@@ -627,6 +627,7 @@ test('visibility query predicates map to direct and nested Elasticsearch queries
   const datetime = IndexedValueType.INDEXED_VALUE_TYPE_DATETIME;
   const bool = IndexedValueType.INDEXED_VALUE_TYPE_BOOL;
   const text = IndexedValueType.INDEXED_VALUE_TYPE_TEXT;
+  const keywordList = IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD_LIST;
   const cases: Array<[VisibilityQueryExpression, unknown]> = [
     [predicate('WorkflowType', keyword, '=', ['Order']), { term: { workflowType: 'Order' } }],
     [predicate('CustomKeywordField', keyword, '=', ['gold']),
@@ -645,12 +646,18 @@ test('visibility query predicates map to direct and nested Elasticsearch queries
     [predicate('CustomKeywordField', keyword, 'NOT IN', []), { match_all: {} }],
     [predicate('TaskQueue', keyword, 'NOT IN', ['a', 'b']),
       { bool: { filter: [{ exists: { field: 'taskQueue' } }], must_not: [{ terms: { taskQueue: ['a', 'b'] } }] } }],
-    [predicate('CustomKeywordField', keyword, '!=', ['gold']), { bool: { must_not: [
-      nestedAttribute('CustomKeywordField', keyword, { term: { 'visibilitySearchAttributes.textValues': 'gold' } }),
-    ] } }],
+    [predicate('CustomKeywordField', keyword, '!=', ['gold']),
+      nestedAttribute('CustomKeywordField', keyword, { bool: { must_not: [{ term: { 'visibilitySearchAttributes.textValues': 'gold' } }] } })],
+    [predicate('CustomIntField', int, 'NOT IN', [1, 5]),
+      nestedAttribute('CustomIntField', int, { bool: { must_not: [{ terms: { 'visibilitySearchAttributes.numberValues': [1, 5] } }] } })],
     [predicate('WorkflowId', keyword, 'STARTS_WITH', ['order-']), { prefix: { workflowId: 'order-' } }],
-    [predicate('CustomKeywordField', keyword, 'NOT STARTS_WITH', ['go']), { bool: { must_not: [
-      nestedAttribute('CustomKeywordField', keyword, { prefix: { 'visibilitySearchAttributes.textValues': 'go' } }),
+    [predicate('CustomKeywordField', keyword, 'NOT STARTS_WITH', ['go']),
+      nestedAttribute('CustomKeywordField', keyword, { bool: { must_not: [{ prefix: { 'visibilitySearchAttributes.textValues': 'go' } }] } })],
+    [predicate('CustomTextField', text, '!=', ['Quick']), { bool: { must_not: [
+      nestedAttribute('CustomTextField', text, { term: { 'visibilitySearchAttributes.textTokens': 'quick' } }),
+    ] } }],
+    [predicate('Tags', keywordList, 'NOT IN', ['gold']), { bool: { must_not: [
+      nestedAttribute('Tags', keywordList, { terms: { 'visibilitySearchAttributes.textValues': ['gold'] } }),
     ] } }],
     [predicate('CloseTime', datetime, 'IS NULL', []), { bool: { must_not: [{ exists: { field: 'closeTime' } }] } }],
     [predicate('CloseTime', datetime, 'IS NOT NULL', []), { exists: { field: 'closeTime' } }],
@@ -664,7 +671,7 @@ test('visibility query predicates map to direct and nested Elasticsearch queries
     }, { bool: {
       should: [
         { bool: { filter: [{ term: { workflowId: 'a' } }, { term: { runId: 'r' } }] } },
-        { bool: { must_not: [{ term: { taskQueue: 'q' } }] } },
+        { bool: { filter: [{ exists: { field: 'taskQueue' } }], must_not: [{ term: { taskQueue: 'q' } }] } },
       ],
       minimum_should_match: 1,
     } }],

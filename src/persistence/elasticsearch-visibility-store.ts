@@ -11,7 +11,7 @@ import type {
   VisibilityQueryOperator,
   VisibilityQueryValue,
 } from '../domain.js';
-import { tokenizeText } from '../visibility-query.js';
+import { isVisibilityMembershipType, negateVisibilityQueryExpression, tokenizeText } from '../visibility-query.js';
 import type { WorkflowVisibilityProjectionOutboxItem } from './store.js';
 import type { WorkflowVisibilityDocument } from './workflow-visibility.js';
 
@@ -450,7 +450,7 @@ export class ElasticsearchVisibilityStore implements WorkflowVisibilityReader {
   private expression(expression: VisibilityQueryExpression): Record<string, unknown> {
     if (expression.kind === 'and') return { bool: { filter: [this.expression(expression.left), this.expression(expression.right)] } };
     if (expression.kind === 'or') return { bool: { should: [this.expression(expression.left), this.expression(expression.right)], minimum_should_match: 1 } };
-    if (expression.kind === 'not') return { bool: { must_not: [this.expression(expression.expression)] } };
+    if (expression.kind === 'not') return this.expression(negateVisibilityQueryExpression(expression.expression));
     if (expression.kind === 'predicate') {
       return this.attributePredicate(expression.attributeName, expression.attributeType, expression.operator, expression.values);
     }
@@ -511,13 +511,13 @@ export class ElasticsearchVisibilityStore implements WorkflowVisibilityReader {
       match = { term: { [valueField]: queryValues[0] ?? '' } };
     }
 
-    const matchClause = direct ? match : nested(match);
     if (operator === '!=' || operator === 'NOT IN' || operator === 'NOT STARTS_WITH') {
-      if (!direct) return { bool: { must_not: [matchClause] } };
-      if (operator === 'NOT IN' && !values.length) return { match_all: {} };
-      return { bool: { filter: [{ exists: { field: valueField } }], must_not: [matchClause] } };
+      if (direct) return { bool: { filter: [{ exists: { field: valueField } }], must_not: [match] } };
+      // Missing attributes match negated membership, but a scalar comparison needs a value.
+      if (isVisibilityMembershipType(type)) return { bool: { must_not: [nested(match)] } };
+      return nested({ bool: { must_not: [match] } });
     }
-    return matchClause;
+    return direct ? match : nested(match);
   }
 
   private sort(filter: WorkflowFilter, crossNamespace: boolean): Array<Record<string, unknown>> {
