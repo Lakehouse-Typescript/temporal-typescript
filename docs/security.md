@@ -65,7 +65,7 @@ Configure a separate key for each pair of clusters with `TEMPORAL_REPLICATION_CL
 
 To rotate a per-cluster key without downtime, list keys with the current key first: every listed key is accepted, and the first one signs. On both clusters of the pair, set `[old, new]`, then `[new, old]`, then `[new]`. To move a pair from the shared secret to its own key the same way, use the shared secret as `old`. `TEMPORAL_REPLICATION_PREVIOUS_SHARED_SECRETS` rotates the legacy shared secret. Requests that fail authentication while the two clusters disagree stay in the replication outbox and are retried.
 
-Limitations: keys are symmetric HMAC keys, so a compromised cluster exposes the key of each pair it belongs to; rotate those keys on its peers. Per-cluster keys do not change the signature format, so they can be adopted one pair at a time, but the format changed in an earlier version, so every cluster in a replication group must run a version that uses the same format.
+**Key rotation and version compatibility.** Each cluster pair shares a symmetric HMAC key. If a cluster is compromised, treat every key it shares as exposed and rotate each one on its peer. You can adopt per-cluster keys one pair at a time because the signature format stays the same. An earlier release changed that format, so check that all clusters in the replication group use the same signature format before upgrading.
 
 ## Worker compute providers
 

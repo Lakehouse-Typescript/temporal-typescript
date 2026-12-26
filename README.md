@@ -65,12 +65,12 @@ Batch activity operations preserve their per-target idempotency keys across Hist
 
 The end-to-end suite (`test/e2e.test.ts`) starts the real server process and drives it over gRPC. For each backend it covers activities and event references, list pagination, durable timers, signals, parent-close policy, and restart with graceful shutdown.
 
-## Known differences from Temporal
+## Server defaults and configuration
 
 - Archival uses operator-approved locations by default to keep stored data within configured boundaries (see [security.md](docs/security.md#archival-destinations)).
 - Nexus HTTP forwarding sends only approved headers to handlers and external endpoints, keeping caller authorization, cookies, and proxy identity under the caller's control.
 - Visibility queries support up to 16,384 characters and 4,096 tokens, keeping query planning bounded across storage backends.
-- Cross-namespace workflow commands are disabled by default and can be enabled with the global dynamic setting documented in [dynamic configuration](docs/dynamic-config.md).
+- To enable cross-namespace workflow commands, turn on the global setting described in [dynamic configuration](docs/dynamic-config.md). It defaults to off.
 
 ## Configure an embedded server
 
