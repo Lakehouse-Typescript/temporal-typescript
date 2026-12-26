@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 
-const usage = `Usage
-  temporal-typescript
-  temporal-typescript --help
-  temporal-typescript --version
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'temporal-ts' || invokedName === 'temporal-typescript'
+  ? invokedName
+  : 'temporal';
+
+const usage = `Usage:
+  ${cliName}
+  ${cliName} --help
+  ${cliName} --version
 
 Configure the service with TEMPORAL_* environment variables.
 See docs/configuration.md for the available settings.

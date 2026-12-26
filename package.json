@@ -26,6 +26,8 @@
     "grpc"
   ],
   "bin": {
+    "temporal": "bin/temporal-typescript.js",
+    "temporal-ts": "bin/temporal-typescript.js",
     "temporal-typescript": "bin/temporal-typescript.js"
   },
   "files": [

@@ -11,14 +11,16 @@ Temporal supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearc
 
 ## Quick start
 
+The installed command is `temporal`. Its aliases are `temporal-ts` and `temporal-typescript`.
+
 Requires Node.js 22.14 or newer on 22.x, or 23.6 or newer.
 
 ```sh
 npm install --global temporal-typescript
-temporal-typescript
+temporal
 ```
 
-Run `temporal-typescript --help` for command usage and configuration guidance.
+Run `temporal --help` for command usage and configuration guidance.
 
 The service listens for gRPC on `127.0.0.1:7233` and for Temporal REST/JSON and Nexus HTTP traffic on `127.0.0.1:7243`, creates a `default` namespace, and stores workflow state in `./temporal.sqlite`. Point any Temporal SDK at `127.0.0.1:7233`.
 
