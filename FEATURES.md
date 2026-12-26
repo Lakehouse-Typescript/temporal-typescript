@@ -1,4 +1,6 @@
-# Temporal server features
+# Temporal TypeScript features
+
+[Quick start](README.md#quick-start) · [temporal-typescript](README.md)
 
 ## Run workflows
 

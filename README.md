@@ -1,11 +1,10 @@
-# Temporal TypeScript Service
+# Temporal TypeScript — Durable workflow server
 
-Node.js `^22.14.0 || >=23.6.0` · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Run a Temporal-compatible workflow server in TypeScript with durable history and task delivery. Connect Temporal SDK clients and workers through the Workflow and Operator APIs over gRPC and HTTP.
 
-A TypeScript implementation of Temporal's gRPC and HTTP Workflow and Operator APIs, with durable workflow history and task delivery. Temporal SDK workers and clients connect to it as they would to a Temporal server.
+Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
-
 
 Temporal supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
