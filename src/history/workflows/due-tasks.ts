@@ -443,55 +443,53 @@ export class DueTaskProcessor {
   private async fireTimerTask(task: LeasedTask, skippedTimes: Map<string, Set<number>>): Promise<void> {
     const key = this.host.key(task);
     const record = await this.host.asyncStore.getWorkflow(key);
-    const initialHistory = record ? await this.host.asyncStore.listHistory(key) : [];
-    const startedData = initialHistory.find(data => historyEventId(data) === task.scheduledEventId);
-    const started = startedData ? decodeHistoryEvent(startedData) : undefined;
+    if (!record || !isOpenWorkflow(record.status)) {
+      await this.host.asyncStore.completeTask(task.taskToken);
+      return;
+    }
+    const history = await this.host.asyncStore.listHistory(key);
+    const indexed = history[task.scheduledEventId - 1];
+    const startIndex = indexed && historyEventId(indexed) === task.scheduledEventId
+      ? task.scheduledEventId - 1
+      : history.findIndex(data => historyEventId(data) === task.scheduledEventId);
+    const started = startIndex < 0 ? undefined : decodeHistoryEvent(history[startIndex]!);
     const timer = started?.timerStartedEventAttributes;
-    if (!record || !isOpenWorkflow(record.status) || !timer) {
+    if (!started || !timer) {
       await this.host.asyncStore.completeTask(task.taskToken);
       return;
     }
-    const history = initialHistory;
-    const timerStartTime = started ? timestampMilliseconds(started.eventTime) : record.startTime;
-    const timerDeadline = timerStartTime + durationMilliseconds(timer.startToFireTimeout);
-    let cancelled = false;
-    let alreadyFired = false;
-    let alreadySkipped = false;
-    for (const data of history) {
+    // A cancellation or firing must follow its own TimerStarted, even if a timer ID was reused.
+    for (let index = startIndex + 1; index < history.length; index++) {
+      const data = history[index]!;
       const type = historyEventType(data);
-      if (type !== EventType.EVENT_TYPE_TIMER_CANCELED && type !== EventType.EVENT_TYPE_TIMER_FIRED &&
-        type !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED) continue;
+      if (type !== EventType.EVENT_TYPE_TIMER_CANCELED && type !== EventType.EVENT_TYPE_TIMER_FIRED) continue;
       const event = decodeHistoryEvent(data);
-      if (type === EventType.EVENT_TYPE_TIMER_CANCELED) {
-        cancelled = Number(event.timerCanceledEventAttributes?.startedEventId ?? 0) === task.scheduledEventId;
-      } else if (type === EventType.EVENT_TYPE_TIMER_FIRED) {
-        alreadyFired = Number(event.timerFiredEventAttributes?.startedEventId ?? 0) === task.scheduledEventId;
-      } else {
-        alreadySkipped ||= timestampMilliseconds(event.workflowExecutionTimeSkippingTransitionedEventAttributes?.targetTime) === timerDeadline;
+      const outcome = type === EventType.EVENT_TYPE_TIMER_CANCELED
+        ? event.timerCanceledEventAttributes : event.timerFiredEventAttributes;
+      if (Number(outcome?.startedEventId) === task.scheduledEventId) {
+        await this.host.asyncStore.completeTask(task.taskToken);
+        return;
       }
-      if (cancelled || alreadyFired) break;
     }
-    if (cancelled || alreadyFired) {
-      await this.host.asyncStore.completeTask(task.taskToken);
-      return;
-    }
+    const timerDeadline = timestampMilliseconds(started.eventTime) + durationMilliseconds(timer.startToFireTimeout);
     const wallClockTime = Date.now();
     const testServiceState = await this.host.asyncStore.getTestServiceTimeSkippingState(wallClockTime);
     const serverTime = testServiceState?.enabled ? testServiceState.currentTime : wallClockTime;
     const firingTime = Math.max(wallClockTime, serverTime, timerDeadline);
-    const currentVirtualTime = Math.max(record.startTime, history.length > 0
-      ? timestampMilliseconds(decodeHistoryEvent(history[history.length - 1]!).eventTime)
-      : record.startTime);
-    const timeSkipping = workflowTimeSkippingState(record, history);
-    const reachedFastForwardTarget = timeSkipping.config?.enabled === true &&
-      timeSkipping.fastForwardTargetTime !== undefined &&
-      timerDeadline >= timeSkipping.fastForwardTargetTime;
-    const workflowKey = JSON.stringify(this.host.key(record));
+    const workflowKey = JSON.stringify(key);
     const skippedForWorkflow = skippedTimes.get(workflowKey) ?? new Set<number>();
     const events: Uint8Array[] = [];
-    const skipsTime = timerDeadline > Math.max(serverTime, currentVirtualTime) &&
-      !skippedForWorkflow.has(timerDeadline) && !alreadySkipped;
+    // Wall-clock timers need neither the virtual clock nor a full decode of the time-skipping configuration.
+    const skipsTime = timerDeadline > serverTime && timerDeadline > record.startTime &&
+      !skippedForWorkflow.has(timerDeadline) &&
+      timerDeadline > timestampMilliseconds(decodeHistoryEvent(history[history.length - 1]!).eventTime) &&
+      !history.some(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED &&
+        timestampMilliseconds(decodeHistoryEvent(data).workflowExecutionTimeSkippingTransitionedEventAttributes?.targetTime) === timerDeadline);
     if (skipsTime) {
+      const timeSkipping = workflowTimeSkippingState(record, history);
+      const reachedFastForwardTarget = timeSkipping.config?.enabled === true &&
+        timeSkipping.fastForwardTargetTime !== undefined &&
+        timerDeadline >= timeSkipping.fastForwardTargetTime;
       events.push(historyEvent(record.nextEventId, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED,
         'workflowExecutionTimeSkippingTransitionedEventAttributes', {
           targetTime: timestamp(timerDeadline),
