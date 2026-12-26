@@ -26,6 +26,7 @@ import type {
   LeasedTask,
   NewTask,
   WorkflowRecord,
+  WorkflowSignalAppendMutation,
   WorkflowTaskCompletionMutation,
 } from '../../domain.js';
 import { WorkflowHistoryConflictError } from '../../domain.js';
@@ -34,6 +35,7 @@ import type {
   AsyncTaskEligibility,
   AsyncTaskStartTransactionContext,
   TaskInvalidation,
+  TaskInvalidations,
 } from '../../persistence/store.js';
 import {
   decodeHistoryEvent,
@@ -791,7 +793,7 @@ export class ActivityTasks {
         runId: request.runId,
       });
     return this.host.workflowWrites.run(resolvedRecord, () => this.resolveActivityByIdWithRecord(
-      resolvedRecord, request, activityId, workflowId, workerPrincipal, outcome,
+      resolvedRecord, request, activityId, workerPrincipal, outcome,
     ));
   }
 
@@ -799,9 +801,9 @@ export class ActivityTasks {
     resolvedRecord: WorkflowRecord,
     request: ActivityByIdRequest,
     activityId: string,
-    workflowId: string,
     workerPrincipal: ActivityExecutionPrincipalRecord | undefined,
     outcome: ActivityByIdOutcome,
+    targetScheduledEventId?: number,
   ): Promise<unknown> {
     const key = this.host.key(resolvedRecord);
 
@@ -818,9 +820,23 @@ export class ActivityTasks {
         throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
       }
       const scheduledEventId = Number(pendingActivity.scheduledEventId ?? 0);
-      if (!Number.isSafeInteger(scheduledEventId) || scheduledEventId < 1) {
+      // A workflow can reuse an activity ID immediately after its previous schedule closes.
+      targetScheduledEventId ??= scheduledEventId;
+      if (!Number.isSafeInteger(scheduledEventId) || scheduledEventId < 1 || scheduledEventId !== targetScheduledEventId) {
         throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
       }
+      // ById has no lease token. A deferred start or buffered result changes the activity
+      // without advancing nextEventId, so every write must check both versions.
+      const commit = (
+        events: Uint8Array[],
+        tasks: NewTask[],
+        mutation: WorkflowSignalAppendMutation,
+        newStatus?: WorkflowRecord['status'],
+        invalidations?: TaskInvalidations,
+      ) => this.host.asyncStore.appendSignalHistory(
+        key, record.nextEventId, events, tasks, newStatus, undefined, invalidations,
+        { ...mutation, expectedStateTransitionCount: record.stateTransitionCount ?? 0 },
+      );
       const executionState = await this.host.asyncStore.getActivityExecutionState(key, scheduledEventId);
       const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(scheduledEventId) : undefined;
       const legacyStartedIsCurrent = Boolean(legacyStarted &&
@@ -830,10 +846,10 @@ export class ActivityTasks {
           throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
         }
         if (await this.activityPayloadExceedsLimit(record.namespaceId, outcome.details)) {
-          await this.resolveActivityById(request, activityId, workflowId, workerPrincipal, {
+          await this.resolveActivityByIdWithRecord(record, request, activityId, workerPrincipal, {
             kind: 'failed',
             failure: this.activitySizeLimitFailure('Heartbeat details exceed size limit.'),
-          });
+          }, scheduledEventId);
           return { cancelRequested: true, activityPaused: false, activityReset: false };
         }
         const details = temporal.api.common.v1.Payloads.encode(
@@ -844,31 +860,15 @@ export class ActivityTasks {
         const updatePrincipal = record.workflowType === standaloneActivityWorkflowType && executionState &&
           (previousPrincipal?.type !== currentPrincipal?.type ||
             previousPrincipal?.nameAtWriteTime !== currentPrincipal?.nameAtWriteTime);
-        const heartbeatResult = await this.host.asyncStore.appendSignalHistory(
-          key,
-          record.nextEventId,
-          [],
-          [],
-          undefined,
-          undefined,
-          undefined,
-          {
-            ...(record.stateTransitionCount === undefined ? {} : {
-              expectedStateTransitionCount: record.stateTransitionCount,
-            }),
-            activityHeartbeatUpdate: {
-              scheduledEventId,
-              details,
-              updatedAt: Date.now(),
+        const heartbeatResult = await commit([], [], {
+          activityHeartbeatUpdate: { scheduledEventId, details, updatedAt: Date.now() },
+          ...(updatePrincipal && executionState ? {
+            activityExecutionStateUpdate: {
+              ...executionState,
+              lastWorkerPrincipal: currentPrincipal,
             },
-            ...(updatePrincipal && executionState ? {
-              activityExecutionStateUpdate: {
-                ...executionState,
-                lastWorkerPrincipal: currentPrincipal,
-              },
-            } : {}),
-          },
-        );
+          } : {}),
+        });
         if (heartbeatResult === 'retry') continue;
         const cancelRequested = activityHistoryIndex.hasCancelRequest(scheduledEventId);
         const activityReset = !cancelRequested && await this.host.asyncStore.hasActivityExecutionRequest(
@@ -879,9 +879,7 @@ export class ActivityTasks {
           : Boolean((await this.host.asyncStore.getActivityPause(key, scheduledEventId))?.paused);
         return { cancelRequested, activityPaused, activityReset };
       }
-      const scheduledEvent = activityHistoryIndex.scheduledEvent(scheduledEventId);
-      const scheduled = scheduledEvent
-        ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+      const scheduled = activityHistoryIndex.scheduledAttributes(scheduledEventId);
       const standalone = record.workflowType === standaloneActivityWorkflowType;
       const pause = outcome.kind === 'failed' && !standalone
         ? await this.host.asyncStore.getActivityPause(key, scheduledEventId) : undefined;
@@ -971,16 +969,7 @@ export class ActivityTasks {
           if (pendingReset) {
             if (standalone) {
               if (heartbeatUpdate) {
-                const heartbeatResult = await this.host.asyncStore.appendSignalHistory(
-                  key,
-                  record.nextEventId,
-                  [],
-                  [],
-                  undefined,
-                  undefined,
-                  undefined,
-                  { activityHeartbeatUpdate: heartbeatUpdate },
-                );
+                const heartbeatResult = await commit([], [], { activityHeartbeatUpdate: heartbeatUpdate });
                 if (heartbeatResult === 'retry') continue;
               }
               await this.host.applyStandaloneActivityResetAsync(record, history, scheduledEventId, pendingReset,
@@ -991,14 +980,7 @@ export class ActivityTasks {
               const resetPlan = await this.host.workflowActivityResetTasksAsync(
                 record, history, scheduledEventId, pendingReset, record.nextEventId, true,
               );
-              const resetResult = await this.host.asyncStore.appendSignalHistory(
-                key,
-                record.nextEventId,
-                [],
-                resetPlan.tasks,
-                undefined,
-                undefined,
-                undefined,
+              const resetResult = await commit([], resetPlan.tasks,
                 {
                   ...this.host.clearPendingActivityResetMutation(scheduledEventId),
                   replaceActivityTasksForScheduledEventId: scheduledEventId,
@@ -1055,14 +1037,7 @@ export class ActivityTasks {
           });
           retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, scheduledEventId, scheduleTime,
             options?.scheduleToCloseTimeout, options?.startDelay));
-          const saved = await this.host.asyncStore.appendSignalHistory(
-            key,
-            record.nextEventId,
-            [],
-            retryTasks,
-            standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
-            undefined,
-            undefined,
+          const saved = await commit([], retryTasks,
             {
               replaceActivityTasksForScheduledEventId: scheduledEventId,
               replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
@@ -1085,6 +1060,7 @@ export class ActivityTasks {
               ...(heartbeatUpdate ? { activityHeartbeatUpdate: heartbeatUpdate } : {}),
               ...retryRuleMutation,
             },
+            standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
           );
           if (saved === 'retry') continue;
           return this.activityTaskFailedResponse(normalizedFailure.responseFailures);
@@ -1107,14 +1083,7 @@ export class ActivityTasks {
               const resetPlan = await this.host.workflowActivityResetTasksAsync(
                 record, history, scheduledEventId, pendingReset, record.nextEventId, true,
               );
-              const resetResult = await this.host.asyncStore.appendSignalHistory(
-                key,
-                record.nextEventId,
-                [],
-                resetPlan.tasks,
-                undefined,
-                undefined,
-                undefined,
+              const resetResult = await commit([], resetPlan.tasks,
                 {
                   replaceActivityTasksForScheduledEventId: scheduledEventId,
                   replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
@@ -1142,9 +1111,6 @@ export class ActivityTasks {
         const startedAt = executionState?.state === 'started' ? executionState.startedAt ?? 0 : 0;
         if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt && !hasCancelRequest) {
           const nextAttemptScheduledAt = Date.now();
-          const scheduledEvent = activityHistoryIndex.scheduledEvent(scheduledEventId);
-          const scheduled = scheduledEvent
-            ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
           const options = scheduled
             ? await this.host.activityOptionsForAsync(record, scheduledEventId, scheduled, history)
             : undefined;
@@ -1177,14 +1143,9 @@ export class ActivityTasks {
           const timeoutTasks = pause.paused
             ? replacementTimeoutTasks.filter(candidate => candidate.timeoutType === 'activity-schedule-to-close')
             : replacementTimeoutTasks;
-          const pauseResult = await this.host.asyncStore.appendSignalHistory(
-            key,
-            record.nextEventId,
+          const pauseResult = await commit(
             [...(startedEvent ? [startedEvent] : []), event],
             [nextTask, ...timeoutTasks],
-            undefined,
-            undefined,
-            undefined,
             {
               replaceActivityTasksForScheduledEventId: scheduledEventId,
               replaceActivityTimeoutsForScheduledEventId: scheduledEventId,
@@ -1209,18 +1170,7 @@ export class ActivityTasks {
         closedByPrincipal: workerPrincipal,
         lastWorkerPrincipal: workerPrincipal ?? null,
       });
-      const result = await this.host.asyncStore.appendSignalHistory(
-        key,
-        record.nextEventId,
-        events,
-        tasks,
-        record.workflowType === standaloneActivityWorkflowType
-          ? outcome.kind === 'failed' ? 'failed' : outcome.kind === 'canceled' ? 'canceled' : 'completed' : undefined,
-        undefined,
-        [
-          { kind: 'activity', scheduledEventId, includeQueued: true },
-          { kind: 'timeout', scheduledEventId, includeQueued: true },
-        ],
+      const result = await commit(events, tasks,
         {
           ...(retainedState
             ? { activityExecutionStateUpdate: retainedState }
@@ -1239,6 +1189,11 @@ export class ActivityTasks {
             requestId: String(scheduledEventId),
           },
         },
+        standalone ? outcome.kind === 'failed' ? 'failed' : outcome.kind === 'canceled' ? 'canceled' : 'completed' : undefined,
+        [
+          { kind: 'activity', scheduledEventId, includeQueued: true },
+          this.activityTerminalTimeoutInvalidation(scheduledEventId),
+        ],
       );
       if (result === 'retry') continue;
       return outcome.kind === 'failed'
