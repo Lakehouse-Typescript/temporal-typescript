@@ -144,18 +144,16 @@ export class WorkflowControl {
           `Workflow execution ${key.workflowId} was not found`);
         const historyState = await this.host.workflowControlHistoryState(key, requestId);
         if (historyState.hasSignalRequestId) return link ? { link } : {};
-        if (requestId && await (this.bufferedSignals ??= new BufferedWorkflowSignalIndex(this.host.asyncStore))
-          .has(key, requestId)) {
-          return link ? { link } : {};
-        }
+        const limit = executionLimits.maximumSignalsPerExecution;
+        const open = isOpenWorkflow(record.status);
+        const buffered = requestId || (open && limit > 0)
+          ? await (this.bufferedSignals ??= new BufferedWorkflowSignalIndex(this.host.asyncStore)).lookup(key, requestId)
+          : undefined;
+        if (buffered?.found) return link ? { link } : {};
         // As in Temporal (consts.ErrWorkflowCompleted).
-        if (!isOpenWorkflow(record.status)) throw new RpcError(status.NOT_FOUND, 'workflow execution already completed');
-        if (executionLimits.maximumSignalsPerExecution > 0) {
-          const bufferedSignalCount = await (this.bufferedSignals ??= new BufferedWorkflowSignalIndex(this.host.asyncStore))
-            .count(key);
-          if (historyState.signalCount + bufferedSignalCount >= executionLimits.maximumSignalsPerExecution) {
-            throw workflowSignalLimitExceededError();
-          }
+        if (!open) throw new RpcError(status.NOT_FOUND, 'workflow execution already completed');
+        if (limit > 0 && historyState.signalCount + (buffered?.count ?? 0) >= limit) {
+          throw workflowSignalLimitExceededError();
         }
         if (historyState.workflowCloseAttempted && historyState.workflowTaskState === 'started') {
           throw workflowClosingError();

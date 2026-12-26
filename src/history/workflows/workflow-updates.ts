@@ -52,7 +52,6 @@ import {
   rejectUnprocessedWorkflowUpdates,
   type WorkflowProtocolMessage,
   type WorkflowUpdateHistoryIndex,
-  type WorkflowUpdateHistoryIndexProvider,
   workflowUpdateStorageKey,
 } from '../workflow-update-protocol.js';
 import { historyEventType, isOpenWorkflow, required, timestampMilliseconds } from '../workflow-service-helpers.js';
@@ -1085,16 +1084,8 @@ export class WorkflowUpdates {
     );
   }
 
-  hasWorkflowUpdateAfterStartedTask(
-    key: WorkflowKey,
-    startedEventId: number,
-    taskToken: string,
-    history: readonly Uint8Array[],
-    workflowUpdateHistoryIndex?: WorkflowUpdateHistoryIndexProvider,
-  ): boolean {
-    return hasWorkflowUpdateAfterStartedTask(
-      this.host.workflowUpdates, key, startedEventId, taskToken, history, workflowUpdateHistoryIndex,
-    );
+  hasWorkflowUpdateAfterStartedTask(key: WorkflowKey, startedEventId: number, taskToken: string): boolean {
+    return hasWorkflowUpdateAfterStartedTask(this.host.workflowUpdates, key, startedEventId, taskToken);
   }
 
   async rejectUnprocessedWorkflowUpdates(key: WorkflowKey, taskToken: string): Promise<void> {

@@ -22,20 +22,22 @@ test('buffered signal lookups read only the new tail and discard old branches', 
       return events.slice(after, after + limit).map((eventData, offset) => ({ sequenceId: after + offset + 1, eventData }));
     },
   });
-  assert.equal(await index.has(key, 'signal-599'), true);
-  assert.deepEqual(cursors.splice(0), [0, 256, 512]);
+  assert.deepEqual(await index.lookup(key, 'signal-5'), { found: true });
+  assert.deepEqual(cursors.splice(0), [0]);
+  assert.deepEqual(await index.lookup(key, 'missing'), { found: false, count: 600 });
+  assert.deepEqual(cursors.splice(0), [256, 512]);
   events = [...events, signal('new')];
-  assert.equal(await index.has(key, 'new'), true);
+  assert.equal((await index.lookup(key, 'new')).found, true);
   assert.deepEqual(cursors.splice(0), [600]);
-  assert.equal(await index.has(key, 'signal-5'), true);
+  assert.equal((await index.lookup(key, 'signal-5')).found, true);
   assert.deepEqual(cursors.splice(0), []);
   events = [signal('replacement')];
   version = 'other:1';
-  assert.equal(await index.has(key, 'signal-5'), false);
-  assert.equal(await index.has(key, 'replacement'), true);
+  assert.deepEqual(await index.lookup(key, 'signal-5'), { found: false, count: 1 });
+  assert.equal((await index.lookup(key, 'replacement')).found, true);
   assert.deepEqual(cursors.splice(0), [0]);
   version = undefined;
-  assert.equal(await index.has(key, 'replacement'), true, 'unversioned stores use the full buffer');
+  assert.equal((await index.lookup(key, 'replacement')).found, true, 'unversioned stores use the full buffer');
 });
 
 test('buffered signal lookups fall back when cache reads fail', async () => {
@@ -45,7 +47,9 @@ test('buffered signal lookups fall back when cache reads fail', async () => {
     getBufferedWorkflowEventsReadVersion: async (): Promise<string | undefined> => { throw new Error('version unavailable'); },
     listBufferedWorkflowEventsPage: async (): Promise<never> => { throw new Error('page unavailable'); },
   };
-  assert.equal(await new BufferedWorkflowSignalIndex(store).has(key, 'legacy'), true);
+  assert.equal((await new BufferedWorkflowSignalIndex(store).lookup(key, 'legacy')).found, true);
   store.getBufferedWorkflowEventsReadVersion = async () => 'branch:1';
-  assert.equal(await new BufferedWorkflowSignalIndex(store).has(key, 'legacy'), true);
+  const index = new BufferedWorkflowSignalIndex(store);
+  assert.deepEqual(await index.lookup(key, 'legacy'), { found: true });
+  assert.deepEqual(await index.lookup(key, ''), { found: false, count: 1 });
 });

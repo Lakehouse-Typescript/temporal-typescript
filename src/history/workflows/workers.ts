@@ -179,8 +179,10 @@ export class WorkerRegistry {
   }
 
   workflowTaskSessionInfo(history: readonly Uint8Array[], startedEventId: number): SessionInfo | undefined {
-    const started = history.find(data => historyEventId(data) === startedEventId &&
-      historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED);
+    const isStarted = (data: Uint8Array): boolean => historyEventId(data) === startedEventId &&
+      historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED;
+    const indexed = history[startedEventId - 1];
+    const started = indexed && isStarted(indexed) ? indexed : history.find(isStarted);
     const sessionInfo = started
       ? eventAttributes(started, 'workflowTaskStartedEventAttributes')?.sessionInfo
       : undefined;

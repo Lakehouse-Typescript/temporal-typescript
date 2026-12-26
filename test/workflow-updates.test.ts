@@ -8,6 +8,7 @@ import {
   type ServiceError,
 } from '@grpc/grpc-js';
 import type { temporal as Temporal } from '@temporalio/proto';
+import { historyEvent } from '../src/history/events.js';
 import { TemporalWorkflowService } from '../src/history/workflow-service.js';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../src/persistence/sqlite-store.js';
 import { temporal, temporalProtoRoot } from '../src/temporal-proto.js';
@@ -179,6 +180,44 @@ function attributesOf(events: RpcResponse[], eventId: number, field: string): Rp
 
 const IDLE_HISTORY = ['WORKFLOW_EXECUTION_STARTED', 'WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED'];
 const UPDATE_TASK_COMPLETED = ['WORKFLOW_TASK_SCHEDULED', 'WORKFLOW_TASK_STARTED', 'WORKFLOW_TASK_COMPLETED'];
+
+test('a durable admission after task start wakes the workflow once without a registry entry', async () => {
+  await withDriver('updates', async driver => {
+    const { store } = driver.harness;
+    const workflowId = 'late-admission';
+    const runId = await driver.start(workflowId);
+    const task = await driver.pollWorkflowTask('late-admission-queue');
+    const key = { namespaceId: store.getNamespaceByName('updates')!.id, workflowId, runId };
+    // Simulate a durable admission absent from this process's in-memory Update registry.
+    store.appendHistory(key, [historyEvent(Number(task.startedEventId) + 1,
+      enums.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, 'workflowExecutionUpdateAdmittedEventAttributes',
+      { request: { meta: { updateId: 'late' }, input: { name: 'rename' } } })]);
+    await driver.completeWorkflowTask(task);
+    const next = await driver.pollWorkflowTask('late-admission-queue');
+    await driver.completeWorkflowTask(next);
+    const history = await driver.history(workflowId, runId);
+    assert.equal(history.filter(event => event.workflowTaskScheduledEventAttributes).length, 2);
+  });
+});
+
+test('an in-memory Update admitted after task start is delivered on the next task', async () => {
+  await withDriver('updates', async driver => {
+    const workflowId = 'late-request';
+    await driver.start(workflowId);
+    const task = await driver.pollWorkflowTask('late-request-queue');
+    const update = await driver.rpc('updateWorkflowExecution', updateRequest(workflowId, 'late', ADMITTED));
+    assert.equal(update.stage, ADMITTED);
+    await driver.completeWorkflowTask(task);
+    const next = await driver.pollWorkflowTask('late-request-queue');
+    const requests = requestMessages(next);
+    assert.deepEqual(requests.map(message => message.protocolInstanceId), ['late']);
+    const messages = [acceptance(requests[0]!), success('late', 'ok')];
+    await driver.completeWorkflowTask(next, protocolCommands(...messages), { messages });
+    assert.deepEqual(await driver.historyNames(workflowId), [
+      ...IDLE_HISTORY, ...UPDATE_TASK_COMPLETED, 'WORKFLOW_EXECUTION_UPDATE_ACCEPTED', 'WORKFLOW_EXECUTION_UPDATE_COMPLETED',
+    ]);
+  });
+});
 
 test('an Update at the in-flight payload limit is rejected', async () => {
   const workflowId = 'wf-payload-limit';

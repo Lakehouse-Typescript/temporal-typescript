@@ -4,7 +4,7 @@ import type { WorkflowKey } from '../domain.js';
 import { temporal } from '../temporal-proto.js';
 import { RpcError } from '../transport/grpc.js';
 import type { ProtoMessage } from '../transport/proto-types.js';
-import { EventType, eventAttributes, historyEvent, historyEventId, historyEventType } from './events.js';
+import { EventType, eventAttributes, historyEvent, historyEventType } from './events.js';
 import {
   markWorkflowUpdateStateProvisional,
   workflowUpdateEntriesForWorkflow,
@@ -17,20 +17,14 @@ type UpdateRequest = Temporal.api.update.v1.IRequest;
 
 export interface WorkflowUpdateHistoryIndex {
   eventsByUpdateId: Map<string, Uint8Array[]>;
-  admittedUpdateIds: string[];
-  admittedEventIdsByUpdateId: Map<string, number[]>;
-  admittedUpdateIdSet: Set<string>;
+  admittedUpdateIds: Set<string>;
 }
-
-export type WorkflowUpdateHistoryIndexProvider = WorkflowUpdateHistoryIndex | (() => WorkflowUpdateHistoryIndex);
 
 /** Indexes Update events once so lifecycle checks touch only events for the requested Update. */
 export function indexWorkflowUpdateHistory(history: readonly Uint8Array[]): WorkflowUpdateHistoryIndex {
   const index: WorkflowUpdateHistoryIndex = {
     eventsByUpdateId: new Map(),
-    admittedUpdateIds: [],
-    admittedEventIdsByUpdateId: new Map(),
-    admittedUpdateIdSet: new Set(),
+    admittedUpdateIds: new Set(),
   };
   for (const data of history) appendIndexedWorkflowUpdateEvent(index, data);
   return index;
@@ -62,14 +56,7 @@ function appendIndexedWorkflowUpdateEvent(index: WorkflowUpdateHistoryIndex, dat
   const events = index.eventsByUpdateId.get(updateId) ?? [];
   events.push(data);
   index.eventsByUpdateId.set(updateId, events);
-  if (!admitted) return;
-  const eventIds = index.admittedEventIdsByUpdateId.get(updateId) ?? [];
-  eventIds.push(historyEventId(data));
-  index.admittedEventIdsByUpdateId.set(updateId, eventIds);
-  if (!index.admittedUpdateIdSet.has(updateId)) {
-    index.admittedUpdateIdSet.add(updateId);
-    index.admittedUpdateIds.push(updateId);
-  }
+  if (admitted) index.admittedUpdateIds.add(updateId);
 }
 
 /** The fields of a worker's protocol message (`temporal.api.protocol.v1.Message`) that the Update protocol reads. */
@@ -394,29 +381,17 @@ export function applyWorkflowUpdateMessages(
   return { events, rejectedUpdateIds };
 }
 
+// workflowShouldWakeAfter already handles durable admissions. Check the registry for requests
+// that have no History event yet, including those tied to a speculative task by token.
 export function hasWorkflowUpdateAfterStartedTask(
   workflowUpdates: Map<string, WorkflowUpdateState>,
   key: WorkflowKey,
   startedEventId: number,
   taskToken: string,
-  history: readonly Uint8Array[],
-  workflowUpdateHistoryIndex?: WorkflowUpdateHistoryIndexProvider,
 ): boolean {
   for (const state of workflowUpdateValuesForWorkflow(workflowUpdates, key)) {
     if (state.stage === temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED &&
       (state.requestedAfterStartedEventId === startedEventId || state.requestedAfterTaskToken === taskToken)) return true;
-  }
-  const historyIndex = typeof workflowUpdateHistoryIndex === 'function'
-    ? workflowUpdateHistoryIndex()
-    : workflowUpdateHistoryIndex ?? indexWorkflowUpdateHistory(history);
-  for (const updateId of historyIndex.admittedUpdateIds) {
-    if (!(historyIndex.admittedEventIdsByUpdateId.get(updateId) ?? []).some(eventId => eventId > startedEventId)) continue;
-    const state = workflowUpdateStateFromHistory(
-      historyIndex.eventsByUpdateId.get(updateId) ?? [], updateId, key,
-      workflowUpdates.get(workflowUpdateStorageKey(key, updateId)),
-    );
-    if (state?.stage === temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED &&
-      state.request) return true;
   }
   return false;
 }

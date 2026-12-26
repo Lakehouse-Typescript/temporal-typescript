@@ -5,6 +5,9 @@ import { EventType, historyEventType, signalRequestId } from './events.js';
 type BufferedSignalStore = Pick<NativeAsyncEventStore,
   'listBufferedWorkflowEvents' | 'listBufferedWorkflowEventsPage' | 'getBufferedWorkflowEventsReadVersion'>;
 
+// A duplicate can stop at the first match. Only a miss has a complete signal count.
+type SignalLookup = { found: true } | { found: false; count: number };
+
 interface BufferedSignalEntry {
   version: string;
   sequenceId: number;
@@ -24,32 +27,15 @@ export class BufferedWorkflowSignalIndex {
 
   constructor(private readonly store: BufferedSignalStore) {}
 
-  async has(key: WorkflowKey, requestId: string): Promise<boolean> {
-    if (!requestId) return false;
-    return (await this.read(key, requestId, false)).found;
-  }
-
-  async count(key: WorkflowKey): Promise<number> {
-    return (await this.read(key, undefined, true)).count;
-  }
-
-  private async read(
-    key: WorkflowKey,
-    requestId: string | undefined,
-    readAll: boolean,
-  ): Promise<{ found: boolean; count: number }> {
-    const readFullBuffer = async (): Promise<{ found: boolean; count: number }> => {
-      let found = false;
+  async lookup(key: WorkflowKey, requestId: string): Promise<SignalLookup> {
+    const readFullBuffer = async (): Promise<SignalLookup> => {
       let count = 0;
       for (const event of await this.store.listBufferedWorkflowEvents(key)) {
         if (historyEventType(event) !== EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) continue;
         count++;
-        if (requestId && signalRequestId(event) === requestId) {
-          found = true;
-          if (!readAll) break;
-        }
+        if (requestId && signalRequestId(event) === requestId) return { found: true };
       }
-      return { found, count };
+      return { found: false, count };
     };
     const readPage = this.store.listBufferedWorkflowEventsPage;
     let version: string | undefined;
@@ -71,8 +57,8 @@ export class BufferedWorkflowSignalIndex {
       version, sequenceId: 0, requestIds: new Set<string>(), signalCount: 0, bytes: 0,
     };
     let cacheable = true;
-    let found = requestId !== undefined && entry.requestIds.has(requestId);
-    while (readAll || !found) {
+    let found = entry.requestIds.has(requestId);
+    while (!found) {
       let page: Awaited<ReturnType<NonNullable<typeof readPage>>>;
       try {
         page = await readPage.call(this.store, key, entry.sequenceId, pageSize);
@@ -116,6 +102,6 @@ export class BufferedWorkflowSignalIndex {
         this.bytes -= oldest[1].bytes;
       }
     }
-    return { found, count: entry.signalCount };
+    return found ? { found: true } : { found: false, count: entry.signalCount };
   }
 }

@@ -3481,16 +3481,8 @@ export class TemporalWorkflowService {
     );
   }
 
-  private hasWorkflowUpdateAfterStartedTask(
-    key: WorkflowKey,
-    startedEventId: number,
-    taskToken: string,
-    history: readonly Uint8Array[],
-    workflowUpdateHistoryIndex?: Parameters<WorkflowUpdates['hasWorkflowUpdateAfterStartedTask']>[4],
-  ): boolean {
-    return this.updates.hasWorkflowUpdateAfterStartedTask(
-      key, startedEventId, taskToken, history, workflowUpdateHistoryIndex,
-    );
+  private hasWorkflowUpdateAfterStartedTask(key: WorkflowKey, startedEventId: number, taskToken: string): boolean {
+    return this.updates.hasWorkflowUpdateAfterStartedTask(key, startedEventId, taskToken);
   }
 
   private rejectUnprocessedWorkflowUpdates(key: WorkflowKey, taskToken: string): Promise<void> {

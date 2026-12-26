@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import type { ServiceError } from '@grpc/grpc-js';
 import { temporal, temporalProtoRoot } from '../src/temporal-proto.js';
 import { historyEvent } from '../src/history/events.js';
+import { WorkflowTaskCompletionPaginationConfigProvider } from '../src/history/workflow-task-completion-pagination.js';
+import { startInProcessService } from './support/in-process-service.js';
 import {
   command,
   decodePayload,
@@ -18,7 +20,8 @@ import {
   timestampMs,
   withDriver,
   type RpcResponse,
-  type WorkflowDriver,
+  registerNamespace,
+  WorkflowDriver,
 } from './support/workflow-driver.js';
 
 const NAMESPACE = 'start-signal';
@@ -707,6 +710,39 @@ test('signal retries while a workflow task is in flight are recorded once', asyn
     assert.deepEqual(signals.map(signal => signal.requestId), ['signal-1', 'signal-2']);
     assert.deepEqual(decodePayloads(signals[0]!.input), ['ping']);
   });
+});
+
+test('one buffer lookup deduplicates a signal and checks the per-run limit', async t => {
+  const config = new WorkflowTaskCompletionPaginationConfigProvider();
+  const limits = config.workflowExecutionLimitsForNamespace(NAMESPACE);
+  config.workflowExecutionLimitsForNamespace = () => ({ ...limits, maximumSignalsPerExecution: 3 });
+  const harness = await startInProcessService(undefined, { workflowTaskCompletionPaginationConfigProvider: config });
+  try {
+    await registerNamespace(harness, NAMESPACE);
+    const driver = new WorkflowDriver(harness, NAMESPACE);
+    const versions = t.mock.method(harness.store, 'getBufferedWorkflowEventsReadVersion');
+    const pages = t.mock.method(harness.store, 'listBufferedWorkflowEventsPage');
+    const id = 'limited-signals';
+    await driver.start(id);
+    await signal(driver, id, { requestId: 'persisted' });
+    const task = await driver.pollWorkflowTask(id + '-queue');
+    await signal(driver, id);
+    versions.mock.resetCalls();
+    pages.mock.resetCalls();
+    await signal(driver, id, { requestId: 'buffered' });
+    assert.equal(versions.mock.callCount(), 1);
+    assert.equal(pages.mock.callCount(), 1);
+    await signal(driver, id, { requestId: 'buffered' });
+    await signal(driver, id, { requestId: 'persisted' });
+    await expectRpcError(signal(driver, id, { requestId: 'over' }), status.INVALID_ARGUMENT, /signal events/);
+    await expectRpcError(signal(driver, id), status.INVALID_ARGUMENT, /signal events/);
+    await driver.completeWorkflowTask(task);
+    const signals = (await driver.history(id)).filter(event => event.workflowExecutionSignaledEventAttributes);
+    assert.deepEqual(signals.map(event => event.workflowExecutionSignaledEventAttributes.requestId),
+      ['persisted', '', 'buffered']);
+  } finally {
+    await harness.close();
+  }
 });
 
 test('a legacy signal buffered after the first lookup is still deduplicated', async () => {

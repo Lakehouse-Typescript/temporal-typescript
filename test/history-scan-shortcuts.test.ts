@@ -93,6 +93,18 @@ test('session info comes from the last workflow task started, else from the inhe
   assert.equal(workerQueue([bareEvent(1, EventType.EVENT_TYPE_MARKER_RECORDED)]), undefined);
 });
 
+test('task session lookup verifies the indexed event and falls back for partial history', () => {
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const started = (eventId: number) => historyEvent(eventId, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+    'workflowTaskStartedEventAttributes', { scheduledEventId: eventId - 1, sessionInfo: { workerQueue: 'q' + eventId } });
+  const history = [bareEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED),
+    bareEvent(2, EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED), started(3), started(7)];
+  assert.equal(workers.workflowTaskSessionInfo(history, 3)?.workerQueue, 'q3');
+  assert.equal(workers.workflowTaskSessionInfo(history.slice(1), 3)?.workerQueue, 'q3');
+  assert.equal(workers.workflowTaskSessionInfo(history, 7)?.workerQueue, 'q7');
+  assert.equal(workers.workflowTaskSessionInfo(history, 2), undefined);
+});
+
 test('Update usage counts only Update events, whatever else the History holds', () => {
   const host = { workflowUpdates: new Map() } as unknown as WorkflowUpdatesHost;
   const usage = (history: Uint8Array[]): WorkflowUpdateUsage =>

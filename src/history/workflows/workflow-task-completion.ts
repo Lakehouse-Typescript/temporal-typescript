@@ -986,13 +986,12 @@ export class WorkflowTaskCompletion {
       ...record,
       stickyTaskQueue: String(sessionInfo?.workerQueue || request.stickyAttributes?.workerTaskQueue?.name || ''),
     };
-    const workflowWakeAfterStartedTask = workflowShouldWakeAfter(
-      [...currentHistory, ...draft.events],
-      speculativeTask ? task.startedEventId ?? 0 : startedEventId,
-    );
+    // Both slices are in event ID order. Check the new events first, then just the persisted tail.
+    const wakeAfter = speculativeTask ? task.startedEventId ?? 0 : startedEventId;
+    const workflowWakeAfterStartedTask = workflowShouldWakeAfter(draft.events, wakeAfter) ||
+      workflowShouldWakeAfter(currentHistory, wakeAfter);
     const updateWakeAfterStartedTask = this.host.hasWorkflowUpdateAfterStartedTask(
-      this.host.key(record), startedEventId, token, [...currentHistory, ...draft.events],
-      () => this.workflowUpdateHistoryIndex(ctx),
+      this.host.key(record), startedEventId, token,
     );
     let enqueueSpeculativeFollowUp = false;
     if (record.status === 'running' && !finalStatus && (workflowWakeAfterStartedTask || updateWakeAfterStartedTask) &&
