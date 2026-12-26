@@ -79,7 +79,7 @@
     "@types/pg": "^8.23.1",
     "eslint": "^10.17.0",
     "tsx": "^4.20.6",
-    "typescript": "^5.9.3",
+    "typescript": "^7.1.2",
     "typescript-eslint": "^8.74.0",
     "@aws-sdk/client-bedrock-agentcore": "^3.1186.0",
     "@aws-sdk/client-bedrock-agentcore-control": "^3.1186.0",
