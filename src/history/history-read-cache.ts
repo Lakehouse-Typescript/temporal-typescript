@@ -291,7 +291,7 @@ export class HistoryReadCache {
       if (version === cached.eventsHistoryReadVersion) {
         this.hits++;
         this.touch(cacheKey, cached);
-        return cached.events.slice(afterEventId, afterEventId + pageSize);
+        return copyHistoryPage(cached.events, afterEventId, pageSize);
       }
 
       const tail = await this.readAfter(key, cached.events);
@@ -309,13 +309,12 @@ export class HistoryReadCache {
       }
 
       if (tail.appended.length > 0) {
-        const entry = this.entry(events, cached);
+        const entry = this.entry(events, tail.headers, cached);
         entry.eventsHistoryReadVersion = version;
         entry.summaryHistoryReadVersion = version;
         this.adjustEntryBytes(cacheKey, entry);
         this.adjustEntryBytes(cacheKey, cached);
-        if (this.remember(cacheKey, cached, entry)) rememberHeaders(tail.appended, tail.headers);
-        else if (this.entries.get(cacheKey) !== cached) continue;
+        if (!this.remember(cacheKey, cached, entry) && this.entries.get(cacheKey) !== cached) continue;
       } else {
         cached.eventsHistoryReadVersion = version;
         if (cached.summary.throughEventId === cached.events.length) {
@@ -325,7 +324,7 @@ export class HistoryReadCache {
         this.touch(cacheKey, cached);
       }
       this.hits++;
-      return events.slice(afterEventId, afterEventId + pageSize);
+      return copyHistoryPage(events, afterEventId, pageSize);
     }
   }
 
@@ -337,7 +336,8 @@ export class HistoryReadCache {
   ): Promise<Uint8Array[] | readonly Uint8Array[]> {
     const deliver = (events: readonly Uint8Array[], copyMutable = true): Uint8Array[] | readonly Uint8Array[] => {
       if (readOnly) return Object.freeze(events);
-      return copyMutable ? events.slice() : events as Uint8Array[];
+      // V8 takes a slow path for slice() on frozen History views. Spread keeps a fresh mutable array.
+      return copyMutable ? [...events] : events as Uint8Array[];
     };
     // A store without paged reads (some test doubles) cannot be read incrementally.
     if (!this.enabled || typeof this.store.listHistoryPage !== 'function') {
@@ -373,12 +373,12 @@ export class HistoryReadCache {
             return deliver(cached.events);
           }
           const events = cached.events.concat(tail.appended);
-          const entry = this.entry(events, cached);
+          const entry = this.entry(events, tail.headers, cached);
           entry.eventsHistoryReadVersion = version;
           entry.summaryHistoryReadVersion = version;
           this.adjustEntryBytes(cacheKey, entry);
           this.adjustEntryBytes(cacheKey, cached);
-          if (this.remember(cacheKey, cached, entry)) rememberHeaders(tail.appended, tail.headers);
+          this.remember(cacheKey, cached, entry);
           return deliver(events);
         }
         this.invalidations++;
@@ -390,14 +390,13 @@ export class HistoryReadCache {
     const version = await this.historyReadVersion(key);
     const events = await this.store.listHistory(key);
     const headers = this.entries.get(cacheKey) === undefined ? headersNumberedFromOne(events) : undefined;
-    const entry = headers ? this.entry(events) : undefined;
+    const entry = headers ? this.entry(events, headers) : undefined;
     if (entry && version !== undefined) {
       entry.eventsHistoryReadVersion = version;
       entry.summaryHistoryReadVersion = version;
       this.adjustEntryBytes(cacheKey, entry);
     }
-    if (entry && headers && this.remember(cacheKey, undefined, entry)) {
-      rememberHeaders(events, headers);
+    if (entry && this.remember(cacheKey, undefined, entry)) {
       return deliver(events);
     }
     return deliver(events, false);
@@ -532,7 +531,7 @@ export class HistoryReadCache {
         return;
       }
 
-      const entry = this.entry(events);
+      const entry = this.entry(events, headers);
       entry.eventsHistoryReadVersion = versionBeforeRead;
       entry.summaryHistoryReadVersion = versionBeforeRead;
       entry.taskStartHistory = {
@@ -543,7 +542,6 @@ export class HistoryReadCache {
       };
       entry.bytes = this.entryBytes(entry);
       if (this.remember(cacheKey, undefined, entry)) {
-        rememberHeaders(events, headers);
         return;
       }
       if (!this.entries.has(cacheKey)) return;
@@ -694,7 +692,7 @@ export class HistoryReadCache {
       const version = await this.historyReadVersion(key);
       const events = await this.store.listHistory(key);
       const headers = headersNumberedFromOne(events);
-      const entry = this.entry(events);
+      const entry = this.entry(events, headers);
       if (version !== undefined) {
         entry.eventsHistoryReadVersion = version;
         entry.summaryHistoryReadVersion = version;
@@ -702,7 +700,6 @@ export class HistoryReadCache {
       }
       if (this.entries.has(cacheKey)) continue;
       if (headers && this.remember(cacheKey, undefined, entry)) {
-        rememberHeaders(events, headers);
         return {
           summary: entry.summary,
           ...(version === undefined ? {} : { historyReadVersion: version }),
@@ -784,14 +781,18 @@ export class HistoryReadCache {
     }
   }
 
-  private entry(events: readonly Uint8Array[], extending?: HistoryReadCacheEntry): HistoryReadCacheEntry {
+  private entry(
+    events: readonly Uint8Array[],
+    headers?: readonly HistoryEventHeader[],
+    extending?: HistoryReadCacheEntry,
+  ): HistoryReadCacheEntry {
     let eventBytes = extending?.eventBytes ?? 0;
     const startIndex = extending?.events.length ?? 0;
     for (let index = startIndex; index < events.length; index++) {
       eventBytes += events[index]!.byteLength + HISTORY_READ_CACHE_EVENT_OVERHEAD_BYTES;
     }
     const summary = extending?.summary ?? emptyWorkflowHistorySummary();
-    this.advanceSummary(summary, events, startIndex);
+    this.advanceSummary(summary, events, startIndex, headers);
     const entry: HistoryReadCacheEntry = {
       events,
       eventBytes,
@@ -818,8 +819,9 @@ export class HistoryReadCache {
     for (let index = startIndex; index < events.length; index++) {
       const event = events[index]!;
       const header = headers?.[index - startIndex] ?? historyEventHeader(event);
-      if (header.eventId <= summary.throughEventId) continue;
+      // A control read can advance the summary ahead of the cached array. The new array still needs headers.
       rememberHistoryEventHeader(event, header);
+      if (header.eventId <= summary.throughEventId) continue;
       if (header.eventId === 1 && header.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) {
         const started = decodeHistoryEvent(event);
         const firstExecutionRunId = started.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
@@ -1109,6 +1111,13 @@ export class HistoryReadCache {
   }
 }
 
+/** Use the same fast copy as listHistory for complete pages. Keep partial reads bounded by the page size. */
+function copyHistoryPage(events: readonly Uint8Array[], afterEventId: number, pageSize: number): Uint8Array[] {
+  return afterEventId === 0 && pageSize >= events.length
+    ? [...events]
+    : events.slice(afterEventId, afterEventId + pageSize);
+}
+
 /**
  * The events' headers when the History is non-empty and numbers its events 1..n in order, which tail reads rely on;
  * otherwise undefined.
@@ -1183,10 +1192,11 @@ function taskStartHistoryExtraEventBytes(
   taskEvents: readonly Uint8Array[],
   cachedEvents: readonly Uint8Array[],
 ): number {
-  const sharedEvents = new Set(cachedEvents);
+  // Both histories were verified to have IDs 1..n, so a shared event can only occur at the same index.
   let bytes = 0;
-  for (const event of taskEvents) {
-    if (!sharedEvents.has(event)) bytes += event.byteLength + HISTORY_READ_CACHE_EVENT_OVERHEAD_BYTES;
+  for (let index = 0; index < taskEvents.length; index++) {
+    const event = taskEvents[index]!;
+    if (event !== cachedEvents[index]) bytes += event.byteLength + HISTORY_READ_CACHE_EVENT_OVERHEAD_BYTES;
   }
   return bytes;
 }

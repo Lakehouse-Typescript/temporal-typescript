@@ -369,3 +369,51 @@ test('callers cannot change cached History through the arrays they receive', asy
   assert.deepEqual(bytesOf(await cache.listHistory(key)), bytesOf(store.get(key)));
   assert.equal(store.fullReads, 1);
 });
+
+test('full and partial pages stay isolated when a frozen History catches up with the control summary', async () => {
+  const store = new MemoryHistoryStore();
+  const key = workflowKey('namespace', 'frozen-pages');
+  const cache = new HistoryReadCache(Object.assign(store, {
+    getWorkflowHistoryReadVersion: () => String(store.get(key).length + 1),
+  }));
+  store.set(key, markers(1, 512));
+  const view = await cache.listHistoryView(key);
+  assert.ok(Object.isFrozen(view));
+  const mutable = await cache.listHistory(key);
+  const page = await cache.listHistoryPage(key, 0, 1_000);
+  assert.deepEqual(page, view);
+  mutable.pop();
+  page.reverse();
+  assert.deepEqual(await cache.listHistoryPage(key, 0, 512), view);
+  assert.deepEqual(await cache.listHistoryPage(key, 0, 256), view.slice(0, 256));
+  assert.deepEqual(await cache.listHistoryPage(key, 256, 512), view.slice(256));
+  assert.equal(store.pageReads.length, 0);
+
+  store.append(key, markers(513, 2));
+  await cache.workflowControlHistoryState(key, '');
+  const extended = await cache.listHistoryPage(key, 0, 1_000);
+  assert.equal(view.length, 512);
+  assert.deepEqual(bytesOf(extended), bytesOf(store.get(key)));
+  for (const event of extended.slice(512)) {
+    assert.ok(Object.isFrozen(historyEventHeader(event)));
+    assert.equal(historyEventHeader(event), historyEventHeader(event));
+  }
+  extended.length = 0;
+  assert.equal((await cache.listHistoryView(key)).length, 514);
+  assert.equal(store.fullReads, 1);
+});
+
+test('task snapshot accounting charges only references distinct from the cached event at each ID', async () => {
+  const store = new MemoryHistoryStore();
+  const key = workflowKey('namespace', 'snapshot-bytes');
+  const cache = new HistoryReadCache(store);
+  store.set(key, markers(1, 3));
+  const view = await cache.listHistoryView(key);
+  const transaction = { getWorkflowHistoryReadVersion: async () => '5' };
+  const extra = markerEvent(4);
+  await cache.rememberTaskStartHistory(key, transaction, [...view, extra], '5');
+  const sharedBytes = cache.stats().bytes;
+  const copy = Uint8Array.from(view[1]!);
+  await cache.rememberTaskStartHistory(key, transaction, [view[0]!, copy, view[2]!, extra], '5');
+  assert.equal(cache.stats().bytes - sharedBytes, copy.byteLength + HISTORY_READ_CACHE_EVENT_OVERHEAD_BYTES);
+});
