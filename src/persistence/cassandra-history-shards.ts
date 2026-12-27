@@ -6,6 +6,8 @@ import {
   cassandraNamespaceFailoverGuardsForBatch,
 } from './cassandra-namespace-failover-fences.js';
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 const ROW_TYPE_SHARD = 0;
 const SHARD_NAMESPACE_ID = types.Uuid.fromString('10000000-1000-f000-f000-000000000000');
 const SHARD_WORKFLOW_ID = '20000000-1000-f000-f000-000000000000';
@@ -134,7 +136,7 @@ function parseShardInfo(data: Uint8Array): ParsedShardInfo {
       }
       const end = offset + Number(length.value);
       try {
-        owner = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(offset, end));
+        owner = utf8Decoder.decode(data.subarray(offset, end));
       } catch {
         throw new TypeError('Cassandra History ShardInfo owner is not valid UTF-8');
       }
@@ -185,8 +187,10 @@ function encodeShardInfoFields(info: CassandraHistoryShardInfo): Uint8Array {
   const owner = Buffer.from(info.owner, 'utf8');
   appendVarint(encoded, (3n << 3n) | 2n);
   appendVarint(encoded, BigInt(owner.byteLength));
-  encoded.push(...owner);
-  return Uint8Array.from(encoded);
+  const bytes = new Uint8Array(encoded.length + owner.length);
+  bytes.set(encoded);
+  bytes.set(owner, encoded.length);
+  return bytes;
 }
 
 /** Decodes the stable ShardInfo fields while leaving newer fields available for round-trip preservation. */
@@ -201,6 +205,7 @@ export function encodeCassandraHistoryShardInfo(
 ): Uint8Array {
   const unknownFields = previousData ? parseShardInfo(previousData).unknownFields : [];
   const encoded = encodeShardInfoFields(info);
+  if (unknownFields.length === 0) return encoded;
   const length = unknownFields.reduce((sum, field) => sum + field.byteLength, encoded.byteLength);
   const result = new Uint8Array(length);
   result.set(encoded);

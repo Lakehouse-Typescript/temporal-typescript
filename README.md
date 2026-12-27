@@ -148,5 +148,15 @@ npm run bench            # throughput and history-length benchmark
 
 `npm run test:databases` runs the end-to-end, split-role, cross-cluster, SQL, and store contract suites against PostgreSQL and MySQL. See [docs/testing.md](docs/testing.md) for the connection settings. CI runs lint, both type checks, the build, and the unit and SQLite end-to-end tests on the minimum supported Node.js version and current 22 and 24 releases, with the coverage threshold and an `npm audit` of runtime dependencies on 24. The [Optional integrations workflow](.github/workflows/integrations.yml) runs PostgreSQL and MySQL database checks on demand and runs Cassandra 5.0.9, Elasticsearch 9.6.0, OpenSearch 3.10.1, split-role deployment, and cross-cluster replication on a schedule or on demand. Dependabot opens weekly update pull requests for npm packages and GitHub Actions.
 
+### Measure history cache reuse
+
+A read after an append can start at the last cached event. The fixtures count
+reads across writers, check eviction under the byte budget and compare
+results with the cache disabled.
+
+```sh
+node --import tsx --test test/history-read-cache.test.ts
+```
+
 [lh-pkg]: https://www.npmjs.com/package/temporal-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

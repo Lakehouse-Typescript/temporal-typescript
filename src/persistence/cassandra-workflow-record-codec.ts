@@ -403,11 +403,13 @@ function varintField(data: Uint8Array, fieldId: number): bigint | undefined {
   return value;
 }
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 function stringField(data: Uint8Array, fieldId: number): string | undefined {
   const value = lengthDelimitedField(data, fieldId);
   if (value === undefined) return undefined;
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(value);
+    return utf8Decoder.decode(value);
   } catch (error) {
     throw new TypeError(`Cassandra ActivityInfo field ${fieldId} is not valid UTF-8`, { cause: error });
   }
