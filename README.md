@@ -133,6 +133,12 @@ of module paths. The server trims each entry and joins them with commas.
 | [docs/operations.md](docs/operations.md) | Health checks, metrics, logs, shutdown, upgrades, and backups |
 | [docs/testing.md](docs/testing.md) | Test suites, running them against real databases, and coverage |
 
+## Narrow caught errors
+
+Import `isRpcError` from `temporal-typescript/errors`. `isRpcError(error, 14)`
+narrows `error.code` to `14`. Pass several values to match any of them, or
+just `error` to match the class.
+
 ## Development
 
 ```sh

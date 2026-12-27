@@ -37,3 +37,4 @@ export {
   WorkflowTaskCompletionBufferSizeExceededError,
   WorkflowTaskCompletionInvalidPageError,
 } from './error-definitions.js';
+export { isRpcError } from './transport/grpc.js';

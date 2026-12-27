@@ -362,3 +362,19 @@ export function requiredString(value: unknown, field: string): string {
 export function namespaceName(request: RpcRequest): string {
   return requiredString(request.namespace, 'namespace');
 }
+
+/** Match RpcError and optionally narrow its code. */
+export function isRpcError<
+  Value extends RpcError['code'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is RpcError & { readonly code: Value };
+export function isRpcError(
+  error: unknown, ...codes: RpcError['code'][]
+): error is RpcError;
+export function isRpcError(
+  error: unknown, ...codes: RpcError['code'][]
+): error is RpcError {
+  return error instanceof RpcError &&
+    (codes.length === 0 || codes.includes(error.code));
+}
