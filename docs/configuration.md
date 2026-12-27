@@ -2,7 +2,7 @@
 
 The server is configured with environment variables, read at startup, and with a Temporal-format dynamic configuration file for settings that change at runtime (see [dynamic-config.md](dynamic-config.md)). Security-related settings are described in [security.md](security.md).
 
-A malformed or out-of-range value is a startup error naming the variable; the server never falls back to a default in its place. Such an error stops the process with exit code 1 and a single line, `Invalid configuration: <message>` (a JSON line with `TEMPORAL_LOG_FORMAT=json`), with no stack trace.
+The server validates supplied values before startup. Defaults apply to omitted variables. For a malformed or out-of-range value the process exits with code 1 and names the variable in a single diagnostic line, `Invalid configuration: <message>`. Set `TEMPORAL_LOG_FORMAT=json` for a JSON line.
 
 ## Environment variables
 
@@ -153,7 +153,7 @@ A malformed or out-of-range value is a startup error naming the variable; the se
 | `TEMPORAL_MAX_ID_LENGTH` | `1000` | Startup maximum UTF-8 byte length for identifiers and names; values from 1 to 1000 are accepted |
 | `TEMPORAL_WORKER_BUILD_ID_SIZE_LIMIT` | `255` | Startup maximum UTF-8 byte length for Worker Build IDs; values from 1 to 255 are accepted |
 | `TEMPORAL_WORKFLOW_UPDATE_LIMITS` | Temporal defaults | JSON defaults and per-namespace Workflow Update limits, read at startup |
-| `TEMPORAL_REPLICATION_CLUSTER_SECRETS` | — | JSON object mapping each remote cluster name to the HMAC key this cluster shares with it, or to a list of keys with the current key first, such as `{"west":"<key>","south":["<new key>","<old key>"]}`. Each key has at least 32 bytes. The first key signs requests to that cluster and every listed key verifies requests from it; the shared secret is never accepted for a listed cluster. Listing the local cluster is a startup error. See [security.md](security.md#cross-cluster-replication) |
+| `TEMPORAL_REPLICATION_CLUSTER_SECRETS` | — | JSON object mapping each remote cluster name to the HMAC key this cluster shares with it, or to a list of keys with the current key first, such as `{"west":"<key>","south":["<new key>","<old key>"]}`. Each key has at least 32 bytes. The first key signs requests to that cluster and only the listed keys verify requests from it. This setting excludes the shared secret for that cluster. List remote clusters only. A local cluster entry stops startup. See [security.md](security.md#cross-cluster-replication) |
 | `TEMPORAL_REPLICATION_SHARED_SECRET` | — | Legacy HMAC secret of at least 32 bytes shared by every cluster; signs and verifies replication only with remote clusters that have no entry in `TEMPORAL_REPLICATION_CLUSTER_SECRETS`. Kept for backward compatibility |
 | `TEMPORAL_REPLICATION_MAX_REQUEST_BYTES` | `67108864` | Maximum inbound replication snapshot size |
 | `TEMPORAL_REPLICATION_REQUEST_TIMEOUT_MS` | `300000` | Deadline for sending and receiving each replication snapshot, including upload and receiver application, from 1 to 300000 milliseconds |

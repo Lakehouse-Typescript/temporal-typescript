@@ -15,13 +15,13 @@ TEMPORAL_TEST_POSTGRES_URL=... TEMPORAL_TEST_MYSQL_URL=... npm run test:database
 
 ## Expectations
 
-- **Every bug fix comes with a test that fails without the fix.** Revert the fix locally and watch the test fail before you commit. For races, use the in-process harness in `test/support/in-process-service.ts` to force the interleaving instead of relying on timing.
-- **Behavior visible to SDKs must match Temporal.** Where it intentionally differs, document the difference in the README's *Known differences from Temporal* section.
-- **One transaction per state change.** History events, workflow state, and the tasks they create are committed together; never write them in separate store calls.
-- **No silent failures.** Background work logs failures with enough context to find the workflow (namespace, workflow ID, run ID, event ID) and leaves the task to be retried; it does not swallow errors.
-- **Configuration is validated at startup.** A malformed environment variable stops the server with a message naming the variable; it is never silently replaced by a default.
+- **Cover every bug fix with a regression test.** Before committing, verify locally that the test reproduces the bug on the previous code and passes with the fix. For races, use the in-process harness in `test/support/in-process-service.ts` to force the interleaving instead of relying on timing.
+- **Behavior visible to SDKs must match Temporal.** Where it intentionally differs, document the behavior in the README’s [support matrix](README.md#support-matrix).
+- **One transaction per state change.** Commit history events, workflow state, and the tasks they create together in one store call.
+- **Make retries traceable.** Log each background error with the namespace, workflow ID, run ID and event ID. Leave the task available for retry.
+- **Configuration is validated at startup.** Apply defaults to omitted variables only. Stop startup with a message naming each malformed variable.
 - **New settings are documented** in [docs/configuration.md](docs/configuration.md) or [docs/dynamic-config.md](docs/dynamic-config.md) in the same change.
 
 ## Reporting security issues
 
-Do not open a public issue for a vulnerability. Report it privately to the maintainers; see [docs/security.md](docs/security.md) for the threat model the server is designed against.
+Report vulnerabilities exclusively through a private message to the maintainers. Keep the details private. See [the security guide](docs/security.md) for the server’s threat model.

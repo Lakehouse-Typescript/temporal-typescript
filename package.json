@@ -12,7 +12,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "description": "Run a Temporal-compatible workflow server in TypeScript with durable history and task delivery.",
   "license": "Apache-2.0",

@@ -4,23 +4,23 @@ This page describes who the server trusts, which boundary enforces each trust de
 
 ## Threat model
 
-| Actor | Trusted with | Not trusted with |
+| Actor | Scope of trust | How the boundary is enforced |
 | --- | --- | --- |
-| Operator (process environment, config files) | Everything | — |
-| Other server processes in the cluster | Internal RPCs and forwarded caller identity | Nothing beyond the internal APIs |
-| Remote cluster (replication peer) | Replication snapshots it signs as itself | Speaking for another cluster, when each peer has its own key (see [Cross-cluster replication](#cross-cluster-replication)) |
-| Authenticated client or worker | The namespaces and roles its token grants | Other namespaces; internal metadata; the server's filesystem, network position, and cloud credentials |
-| Namespace administrator | Namespace configuration | Choosing where the server writes archives or which hosts it calls; Nexus external endpoints are registered by an operator |
-| Anyone who can reach a port | Nothing | Everything |
+| Operator | Full control over the server | Protect the process environment and configuration files as administrative credentials. |
+| Other server processes in the cluster | Internal RPCs and forwarded caller identity | Server identities apply only to the internal APIs. |
+| Remote cluster (replication peer) | Snapshots signed as that peer | Give each peer a separate key to bind signatures to that peer. See [Cross-cluster replication](#cross-cluster-replication). |
+| Authenticated client or worker | Namespaces and roles granted by its token | The server controls internal metadata and access to its filesystem, network, and cloud credentials. |
+| Namespace administrator | Namespace configuration | The operator chooses archival destinations, controls outbound access, and registers Nexus external endpoints. |
+| Anyone who can reach a port | Network connectivity alone grants zero privileges | Each listener applies the checks below. |
 
-With no configuration the public client, internal service, readiness, and metrics ports bind to loopback, which suits local development. Readiness endpoints return only a serving status. Set `TEMPORAL_HEALTH_HOST=0.0.0.0` for container probes or use `TEMPORAL_MATCHING_HEALTH_HOST` for the matching role. Every non-loopback bind of a client or internal port requires the protections below, and the server refuses to start without them.
+The public client, internal service, readiness, and metrics ports bind to loopback by default for local development. Readiness endpoints return only a serving status. Set `TEMPORAL_HEALTH_HOST=0.0.0.0` for container probes or use `TEMPORAL_MATCHING_HEALTH_HOST` for the matching role. The server checks the following protections at startup before opening a network-facing client or internal port.
 
 ## Network exposure
 
 | Port (default) | Purpose | Required for a non-loopback bind |
 | --- | --- | --- |
 | 7233 gRPC | Client and worker API | Authorization (`TEMPORAL_AUTH_*` or an auth module) and TLS |
-| 7243 HTTP | REST/JSON API, Nexus endpoints and callbacks, signed cluster replication | Authorization and TLS, or a trusted TLS-terminating proxy (`TEMPORAL_HTTP_API_TRUST_PROXY`) |
+| 7243 HTTP | REST/JSON API, Nexus endpoints and callbacks, signed cluster replication | Authorization plus either HTTPS or a trusted TLS-terminating proxy (`TEMPORAL_HTTP_API_TRUST_PROXY=true` and `TEMPORAL_HTTP_API_TRUSTED_PROXIES`) |
 | 7234, 7235, 7236, 7237 gRPC | Internal History, Matching, and Admin APIs | Mutual TLS and `TEMPORAL_INTERNAL_ALLOWED_CLIENT_NAMES` |
 | 9090 HTTP | Prometheus metrics | `TEMPORAL_METRICS_BEARER_TOKEN` (32 bytes or more) |
 | 7260, 7261 HTTP | Health checks | Report only serving status; set the health host setting to choose the bind address |
@@ -29,9 +29,9 @@ The public gRPC port has a smaller maximum message size than internal ports, a p
 
 ## Internal identity
 
-Internal ports accept a call only when the caller presents a client certificate signed by the internal CA (`TEMPORAL_INTERNAL_TLS_CA_FILE`) whose SAN DNS name, SAN URI, or common name is in `TEMPORAL_INTERNAL_ALLOWED_CLIENT_NAMES`. Internal TLS files default to the public gRPC TLS files; use a separate CA so a client certificate for the public API cannot call internal ports.
+Internal ports accept a call only when the caller presents a client certificate signed by the internal CA (`TEMPORAL_INTERNAL_TLS_CA_FILE`) whose SAN DNS name, SAN URI, or common name is in `TEMPORAL_INTERNAL_ALLOWED_CLIENT_NAMES`. Internal TLS files default to the public gRPC TLS files. Use a separate CA to reserve internal ports for certificates issued to cluster services.
 
-After the API role authenticates a caller, it forwards the caller's identity to History in `temporal-forwarded-principal-*` metadata, which History trusts. The public gRPC and HTTP ingress strip those keys and `temporal-principal-type` from every incoming request, so a client cannot assert an identity.
+After the API role authenticates a caller, it forwards the caller's identity to History in `temporal-forwarded-principal-*` metadata, which History trusts. The public gRPC and HTTP ingress strip those keys and `temporal-principal-type` from every incoming request. This reserves identity assertions for the authenticated API role.
 
 ## Authentication failures and rate limits
 
@@ -45,23 +45,23 @@ The server makes HTTP requests on behalf of namespaces: Nexus external endpoints
 
 - Callback destinations must match the namespace's `callback.allowedAddresses` patterns.
 - Outbound requests stay scoped to the configured destination, and redirect status codes are handled as endpoint responses.
-- Nexus forwarding never copies the caller's `Authorization`, `Cookie`, `Proxy-*`, `Forwarded`, or `X-Forwarded-*` headers, or internal identity metadata, to the handling worker or to an external endpoint.
+- Before forwarding to a worker or external endpoint, Nexus strips the caller's `Authorization`, `Cookie`, `Proxy-*`, `Forwarded`, or `X-Forwarded-*` headers and all internal identity metadata.
 - Callback URLs are checked against the Namespace's `callback.allowedAddresses` rules when registered and immediately before delivery. Private, loopback, link-local, and cloud-metadata destinations use an exact host-and-port match: `10.0.0.5:*` covers every port, while `callbacks.internal:443` covers port 443. Wildcard hostname patterns can serve public destinations. Public-destination checks resolve hostnames at connection time and inspect every DNS answer before sending; exact allow-list matches permit intentionally configured private targets. These checks cover completion callbacks and callback URLs on inbound Nexus HTTP requests.
 - Nexus HTTP proxying returns endpoint status codes and approved response headers to the HTTP caller; callback delivery applies its HTTP response policy to each returned status. Callback requests validate the address used by the socket, keeping destination checks aligned with the connection when DNS answers change.
-- Requests to Nexus external endpoints (operation start, cancel, and inbound Nexus HTTP requests proxied to an external endpoint) go through the same connection-time check. Any public destination is allowed, because only an operator can register an endpoint. A private, loopback, link-local, or cloud-metadata destination is refused unless a `TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES` rule names the host exactly; the rule syntax is the callback syntax, and a rule's port must match the URL's port (`host:*` allows any port). A wildcard host rule could never take effect, so a process that sends these requests refuses to start with one. A refused request fails the operation or cancel request without retrying. This list is separate from the callback allow-list, so letting an endpoint reach an internal host does not let namespace callbacks reach it.
-- Nexus headers a workflow sets never set connection-level headers such as `Host`, `Content-Length`, or `Transfer-Encoding` on requests to external endpoints.
+- The same connection-time checks apply when starting or cancelling Nexus operations and when proxying inbound Nexus HTTP requests to external endpoints. Only operators can register endpoints, so any public destination is allowed. For private, loopback, link-local, and cloud-metadata destinations, name the host exactly in `TEMPORAL_NEXUS_EXTERNAL_ENDPOINT_ALLOWED_ADDRESSES` and match the URL's port. Use `host:*` for all ports. The server rejects wildcard hostnames in this setting at startup. A blocked destination ends the operation or cancel request immediately, with zero retries. Namespace callbacks use their own separate allow-list.
+- The server controls connection-level headers such as `Host`, `Content-Length`, and `Transfer-Encoding` on external requests and filters these fields from workflow-supplied Nexus headers.
 
 ## Archival destinations
 
-Archival writes and reads use the server's own filesystem access and cloud credentials, so a namespace administrator must not choose an arbitrary destination. Namespaces may archive only under the default archival directories (`TEMPORAL_HISTORY_ARCHIVAL_DIRECTORY`, `TEMPORAL_VISIBILITY_ARCHIVAL_DIRECTORY`) or under a prefix listed in `TEMPORAL_ARCHIVAL_ALLOWED_URIS`, for example `file:///var/lib/temporal/archive,s3://archive-bucket/temporal`. `*` allows any destination. The check runs when a namespace is registered or updated and again before each archive operation. Custom URI schemes are served by storage providers the operator registered, so they are allowed.
+Archival reads and writes use the server's filesystem access and cloud credentials. The operator sets the destinations available to namespace administrators. Namespaces may archive only under the default archival directories (`TEMPORAL_HISTORY_ARCHIVAL_DIRECTORY`, `TEMPORAL_VISIBILITY_ARCHIVAL_DIRECTORY`) or under a prefix listed in `TEMPORAL_ARCHIVAL_ALLOWED_URIS`, for example `file:///var/lib/temporal/archive,s3://archive-bucket/temporal`. `*` allows any destination. The check runs when a namespace is registered or updated and again before each archive operation. Custom URI schemes are served by storage providers the operator registered, so they are allowed.
 
 ## Cross-cluster replication
 
 Replication requests carry a signed header covering a timestamp, a nonce, the sender cluster, the body length, and its SHA-256 digest. The receiver verifies the signature before reading the body, rejects requests outside `TEMPORAL_REPLICATION_MAX_CLOCK_SKEW`, rejects replayed nonces, caps concurrent requests, and requires HTTPS for non-loopback peers. It also rejects a body whose `senderClusterName` differs from the signed sender.
 
-Configure a separate key for each pair of clusters with `TEMPORAL_REPLICATION_CLUSTER_SECRETS`: each cluster lists every remote cluster with the key it shares with that cluster, and the two clusters of a pair configure the same key. A request that names cluster B as its sender is accepted only when it is signed with a key listed for B, so cluster A cannot use its own key to claim to be B, and a cluster cannot reuse the key it shares with this cluster to impersonate this cluster to a third one. A cluster that has its own keys is never accepted with the shared secret. A global namespace can include a remote cluster only when that cluster has its own key or the shared secret is set.
+Configure a unique key for each pair of clusters in `TEMPORAL_REPLICATION_CLUSTER_SECRETS`. On each side, list the other cluster’s name and the key the two share. For a peer with its own entry, the receiver accepts signatures only from keys listed for that peer, excluding the shared secret. This binds the identity to the pair, so a key for A and B applies only to that pair. A global namespace requires either a dedicated key or a configured shared secret for each remote cluster.
 
-`TEMPORAL_REPLICATION_SHARED_SECRET` is the legacy configuration, kept for backward compatibility: it signs requests to, and verifies requests from, remote clusters that have no entry in `TEMPORAL_REPLICATION_CLUSTER_SECRETS`. Any cluster that holds the shared secret can claim to be any cluster without its own key, and a request signed with it for one cluster is also accepted by every other cluster without its own key until its timestamp expires. Move every peer to a per-cluster key, then remove the shared secret.
+`TEMPORAL_REPLICATION_SHARED_SECRET` supports legacy peers omitted from `TEMPORAL_REPLICATION_CLUSTER_SECRETS`. It signs and verifies traffic for those peers. Any holder can claim the identity of any legacy peer. Other peers using the same shared secret can accept the same request until its timestamp expires. Move every peer to a per-cluster key, then remove the shared secret.
 
 To rotate a per-cluster key without downtime, list keys with the current key first: every listed key is accepted, and the first one signs. On both clusters of the pair, set `[old, new]`, then `[new, old]`, then `[new]`. To move a pair from the shared secret to its own key the same way, use the shared secret as `old`. `TEMPORAL_REPLICATION_PREVIOUS_SHARED_SECRETS` rotates the legacy shared secret. Requests that fail authentication while the two clusters disagree stay in the replication outbox and are retried.
 
@@ -72,11 +72,11 @@ To rotate a per-cluster key without downtime, list keys with the current key fir
 The worker controller can start workers in AWS (ECS, Lambda, AgentCore) and Google Cloud Run on behalf of namespaces.
 
 - AWS providers assume roles with the server-assigned namespace ID as the ExternalId. Configure the role trust policy to require that value with an `aws:ExternalId` condition. Set the optional legacy `role_external_id` config value to the namespace ID, or omit it and let the server supply the value.
-- The Cloud Run provider refuses to act until the operator lists allowed projects (`TEMPORAL_WORKER_CONTROLLER_GCP_ALLOWED_PROJECTS`) and, for impersonation, allowed service accounts (`TEMPORAL_WORKER_CONTROLLER_GCP_ALLOWED_SERVICE_ACCOUNTS`).
+- To enable Cloud Run, the operator lists allowed projects (`TEMPORAL_WORKER_CONTROLLER_GCP_ALLOWED_PROJECTS`) and, for impersonation, allowed service accounts (`TEMPORAL_WORKER_CONTROLLER_GCP_ALLOWED_SERVICE_ACCOUNTS`).
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately to the maintainers rather than in a public issue.
+Report vulnerabilities directly to the maintainers through a private channel.
 
 ## RPC authorization
 

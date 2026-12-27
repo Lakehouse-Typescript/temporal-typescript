@@ -1,3 +1,4 @@
+import { readBoundedBody } from '../transport/response-body.js';
 import { createHash } from 'node:crypto';
 import { temporal } from '../temporal-proto.js';
 import type {
@@ -610,27 +611,12 @@ async function readVisibilityResponseBody(response: Response, maxBytes: number):
   if (response.status === 204 || !response.body) return '';
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body.cancel().catch(() => undefined);
+    void response.body.cancel().catch(() => undefined);
     throw new RangeError(`Visibility response exceeds ${maxBytes} byte limit`);
   }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new RangeError(`Visibility response exceeds ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks, size).toString('utf8');
-  } finally {
-    reader.releaseLock();
-  }
+  const bytes = await readBoundedBody(response, maxBytes,
+    () => new RangeError(`Visibility response exceeds ${maxBytes} byte limit`));
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
 }
 
 function workflowDocumentId(key: WorkflowKey): string {

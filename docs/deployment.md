@@ -66,7 +66,7 @@ The HTTP listener serves the protobuf REST/JSON API, registered Nexus endpoints 
 
 The gRPC API also provides standalone Nexus operation executions with caller operation IDs, request idempotency, run reuse policies, start and close polling, visibility queries, cancellation, and termination.
 
-Each start request carries a link to the event that scheduled the operation (`links` for a worker, the `Nexus-Link` header for an external endpoint), and the links a handler returns are recorded on the operation's started or completed event. A workflow that completes an operation through a callback links to itself the same way. Links use the format of Temporal's server and SDKs; one that cannot be read is skipped without affecting the operation.
+Each start request carries a link to the event that scheduled the operation (`links` for a worker, the `Nexus-Link` header for an external endpoint), and the links a handler returns are recorded on the operation's started or completed event. A workflow that completes an operation through a callback links to itself the same way. Links use the format of Temporal's server and SDKs. The operation continues past malformed links and records the readable ones.
 
 Nexus handler retries use exponential backoff with a one-second initial interval and a one-hour maximum interval. Set `TEMPORAL_NEXUS_RETRY_INITIAL_INTERVAL_MS` and `TEMPORAL_NEXUS_RETRY_MAX_INTERVAL_MS` for startup values. To change the policy while the server is running, set `TEMPORAL_NEXUS_RETRY_POLICY_FILE` to a JSON file containing `initialIntervalMs` and `maximumIntervalMs`; History processes validate and reload updates within one second. Use the same policy file on every History host.
 

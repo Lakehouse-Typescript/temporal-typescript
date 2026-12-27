@@ -4,22 +4,22 @@ Run a Temporal-compatible workflow server in TypeScript with durable history and
 
 Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Embedded server](#configure-an-embedded-server) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
 Temporal supports SQLite, PostgreSQL, MySQL, Cassandra, Elasticsearch, OpenSearch, multi-host deployments, and cross-cluster replication. The [support matrix](#support-matrix) shows how each area is verified.
 
 ## Quick start
 
-The installed command is `temporal`. Its aliases are `temporal-ts` and `temporal-typescript`.
-
-Requires Node.js 22.14 or newer on 22.x, or 23.6 or newer.
+Start a local service with SQLite, verify readiness, and point an SDK worker
+at the `default` namespace. Use Node.js 22.14 or newer on 22.x, or 23.6 or newer.
 
 ```sh
 npm install --global temporal-typescript
 temporal
 ```
 
-Run `temporal --help` for command usage and configuration guidance.
+Run `temporal --help` for configuration options. `temporal-ts` and
+`temporal-typescript` are aliases for the same command.
 
 The service listens for gRPC on `127.0.0.1:7233` and for Temporal REST/JSON and Nexus HTTP traffic on `127.0.0.1:7243`, creates a `default` namespace, and stores workflow state in `./temporal.sqlite`. Point any Temporal SDK at `127.0.0.1:7233`.
 
@@ -59,9 +59,9 @@ For Node.js tests and applications, the [programmatic API](docs/embedding.md) st
 
 To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
 
-Negated Visibility filters (`!=`, `NOT IN`, `NOT STARTS_WITH`, `NOT (...)`) treat executions without the attribute differently per backend:
+For negated Visibility filters (`!=`, `NOT IN`, `NOT STARTS_WITH`, `NOT (...)`), each backend has its own rule for absent attributes.
 
-- SQL databases and Cassandra leave them out. For example, `NOT (CloseTime > '2024-01-01T00:00:00Z')` does not list open executions; add `OR CloseTime IS NULL` to include them. Negated comparisons of `KeywordList` and `Text` attributes do include them.
+- SQL databases and Cassandra usually require the attribute to be present. To include open executions, use `NOT (CloseTime > '2024-01-01T00:00:00Z') OR CloseTime IS NULL`. Negated comparisons on `KeywordList` and `Text` also include executions where the attribute is absent.
 - Elasticsearch and OpenSearch include them for custom Search Attributes and for `NOT (...)`.
 
 The AWS and Google Cloud SDKs and `cassandra-driver` are optional peer dependencies. Install the packages for your integrations alongside `temporal-typescript`, for example `npm install temporal-typescript cassandra-driver`. The cloud SDKs support `s3://` and `gs://` archival and the `aws-lambda`, `aws-ecs`, `aws-agentcore`, and `gcp-cloud-run` worker compute providers. They load when one of those integrations is used; `cassandra-driver` loads when the configuration selects Cassandra. SQLite, PostgreSQL and MySQL work with the default installation.

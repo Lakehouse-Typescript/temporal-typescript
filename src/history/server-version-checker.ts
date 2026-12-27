@@ -1,3 +1,4 @@
+import { readBoundedBody } from '../transport/response-body.js';
 import type { NativeAsyncEventStore } from '../persistence/store.js';
 import { temporalServerVersion } from '../temporal-client-compatibility.js';
 import { takeTemporalSdkVersions, recordTemporalSdkVersion } from '../transport/sdk-version-recorder.js';
@@ -160,33 +161,11 @@ export function parseStoredTemporalServerVersionInfo(value: string | undefined):
 async function readResponseBody(response: Response): Promise<string> {
   const contentLength = Number(response.headers.get('content-length') ?? 0);
   if (Number.isFinite(contentLength) && contentLength > maximumVersionResponseBytes) {
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => undefined);
     throw new RangeError('Version check response is too large');
   }
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maximumVersionResponseBytes) {
-        await reader.cancel();
-        throw new RangeError('Version check response is too large');
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const body = await readBoundedBody(response, maximumVersionResponseBytes,
+    () => new RangeError('Version check response is too large'));
   return new TextDecoder().decode(body);
 }
 

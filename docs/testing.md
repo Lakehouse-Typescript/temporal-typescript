@@ -9,7 +9,7 @@
 | `npm run test:databases` | The end-to-end, SQL and store contract suites against PostgreSQL and MySQL | The environment variables below |
 | `npm run test:integrations` | Live Cassandra and search Visibility end-to-end checks, plus split-role and two-cluster PostgreSQL tests when configured | Optional service URLs below |
 
-Tests use the Node.js test runner (`node:test`) with `tsx`, so there is no separate build step. To run one file or one test:
+The Node.js test runner (`node:test`) uses `tsx` to run TypeScript directly. Use these commands to select one file or one test.
 
 ```sh
 npx tsx --test test/activity-timeout-race.test.ts
@@ -137,7 +137,7 @@ The three changes, each found by profiling the benchmark:
 - **protobufjs's oneof setter is replaced** (`src/temporal-proto.ts`). Decoding a HistoryEvent ran `delete` on each of the ~50 fields of its `attributes` oneof, another ~15% of the CPU time.
 - **The versioning search-attribute fold cache now applies to the History service's appends** (below).
 
-The SQL stores index a run's worker-versioning search attributes on every WorkflowTaskCompleted. Doing so from the whole history made each completion cost grow with history length, so they keep a per-run fold in memory and continue it over the events appended since (`src/persistence/versioning-search-attribute-folds.ts`). Until this revision the cache continued only when the new batch began right after the batch it had cached. The History service writes a workflow task's Scheduled and Started events before its Completed event, so in the service the cache never applied and every completion re-folded the whole history. The earlier `bench:store` appended each workflow task as one batch and so measured only the case that worked. It now appends as the service does, and the cache continues over the events in between. `npm run bench:store` (`bench/store-append-scaling.ts`) measures one WorkflowTaskCompleted append on in-memory SQLite as the history grows; two runs of each version, alternated:
+The SQL stores index a run's worker-versioning search attributes on every WorkflowTaskCompleted. Doing so from the whole history made each completion cost grow with history length, so they keep a per-run fold in memory and continue it over the events appended since (`src/persistence/versioning-search-attribute-folds.ts`). Until this revision the cache continued only when the new batch began right after the batch it had cached. The History service appends Scheduled and Started before Completed. That sequence previously caused each completion to reprocess the entire history. The earlier `bench:store` appended each workflow task as one batch and so measured only the case that worked. It now appends as the service does, and the cache continues over the events in between. `npm run bench:store` (`bench/store-append-scaling.ts`) measures one WorkflowTaskCompleted append on in-memory SQLite as the history grows; two runs of each version, alternated:
 
 | History length | Before (whole-history re-fold) | Now (cached fold) |
 | --- | --- | --- |
@@ -155,7 +155,7 @@ Over the server process, a poll used to wait for the Matching task outbox proces
 | Second workflow-task poll | 21.0 – 21.9 / 32.2 – 38.0 ms | 12.6 – 13.0 / 16.0 – 17.8 ms |
 | Workflow-task completion | 6.9 – 8.8 / 13.3 – 15.9 ms | 6.9 – 8.1 / 11.2 – 15.5 ms |
 
-The processor also delivers a claimed batch four tasks at a time. Delivered one at a time, each task took about 12 ms under load (a Matching RPC and two store writes), which capped a History process at about 200 task changes a second. With 16 concurrent workflows the server process on PostgreSQL measured 25 to 30 workflows/s, with the 10-connection pool (`TEMPORAL_HISTORY_PG_POOL_SIZE`) mostly held by transactions waiting on Node between statements. That figure varied more than twofold with machine load, so it is a rough indication, not a reference.
+The processor also delivers a claimed batch four tasks at a time. Delivered one at a time, each task took about 12 ms under load (a Matching RPC and two store writes), which capped a History process at about 200 task changes a second. With 16 concurrent workflows the server process on PostgreSQL measured 25 to 30 workflows/s, with the 10-connection pool (`TEMPORAL_HISTORY_PG_POOL_SIZE`) mostly held by transactions waiting on Node between statements. Machine load changed this figure by more than a factor of two. Use it as a rough estimate.
 
 A signal is checked against the run's earlier signals by request ID. That check used to decode every event of the run on every signal; the request ID is now read at most once per event the History read cache holds (`signalRequestId` in `src/history/events.ts`). `npm run bench:signals` (`bench/signal-scaling.ts`) measures one signal through the History service on in-memory SQLite. Two runs of each version, alternated on a busy machine, gave these medians (the range over the runs):
 
@@ -165,7 +165,7 @@ A signal is checked against the run's earlier signals by request ID. That check 
 | ~2,000 events | 21.7 – 23.2 ms | 1.2 – 5.4 ms |
 | ~4,000 events | 22.2 – 66.7 ms | 1.5 – 1.7 ms |
 
-Task-start History now reuses a bounded per-run snapshot across lease transactions. A matching transaction-local version serves the cached History directly; when it advances, the lease transaction reads and validates only the new tail. SQLite and PostgreSQL bind the version and page reads to the lease transaction, and Cassandra also checks that the History branch remains the same across a tail read. Task snapshots share the existing 64 MB History LRU budget, and a full transaction read remains the fallback when continuity cannot be verified. The history-scaling portion of `npm run bench` measures workflow-task completion after polling; use its results alongside lease-poll latency when comparing task-start read changes. Treat all numbers as relative: compare a change against a run on the same machine, not against these tables. `npm run bench` goes through gRPC and concurrent pollers, so its numbers vary more between runs than `bench:store`'s.
+Task-start History now reuses a bounded per-run snapshot across lease transactions. A matching transaction-local version serves the cached History directly; when it advances, the lease transaction reads and validates only the new tail. SQLite and PostgreSQL bind the version and page reads to the lease transaction, and Cassandra also checks that the History branch remains the same across a tail read. Task snapshots share the existing 64 MB History LRU budget, and a full transaction read handles gaps in history continuity. The history-scaling portion of `npm run bench` measures workflow-task completion after polling; use its results alongside lease-poll latency when comparing task-start read changes. For a relative comparison, measure the baseline and the change on the same machine. `npm run bench` goes through gRPC and concurrent pollers, so its numbers vary more between runs than `bench:store`'s.
 
 To profile, run `node --import tsx --cpu-prof --cpu-prof-dir=<dir> bench/workflow-throughput.ts` and open the `.cpuprofile` in Chrome DevTools.
 
@@ -173,4 +173,4 @@ To profile, run `node --import tsx --cpu-prof --cpu-prof-dir=<dir> bench/workflo
 
 - Prefer driving behavior through the public gRPC API, as the end-to-end and in-process tests do, over calling private methods.
 - A regression test should fail without the fix: check this by reverting the fix locally before committing.
-- Tests must not depend on wall-clock timing beyond short, bounded waits for timers that are due; use the in-process harness to control interleavings instead of sleeping.
+- Use the in-process harness to control interleavings. Keep wall-clock waits short, bounded, and limited to timers that are due.

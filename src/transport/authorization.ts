@@ -1,3 +1,4 @@
+import { readBoundedBody } from './response-body.js';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -525,34 +526,11 @@ async function fetchJwksResponse(
 ): Promise<Response> {
   const response = await fetch(url, options);
   if (response.status !== 200 || !response.body) {
-    if (response.status !== 200) await response.body?.cancel().catch(() => undefined);
+    if (response.status !== 200) void response.body?.cancel().catch(() => undefined);
     return response;
   }
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new JwksResponseTooLargeError(maxBytes);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const body = await readBoundedBody(response, maxBytes, () => new JwksResponseTooLargeError(maxBytes));
   return new Response(body, { status: response.status, statusText: response.statusText });
 }
 
