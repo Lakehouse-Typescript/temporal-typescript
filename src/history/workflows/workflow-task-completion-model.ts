@@ -9,6 +9,7 @@ import { status } from '@grpc/grpc-js';
 import type { temporal as Temporal } from '@temporalio/proto';
 import { temporal } from '../../temporal-proto.js';
 import type {
+  ActivityExecutionStateRecord,
   LeasedTask,
   NewTask,
   WorkflowRecord,
@@ -109,6 +110,8 @@ export interface WorkflowTaskCompletionDraft {
   readonly eagerActivitySchedules: EagerActivitySchedule[];
   /** Activities the completion requested cancellation of; these are not dispatched eagerly. */
   readonly eagerActivityCancelScheduledEventIds: Set<number>;
+  /** Attempts observed when deciding whether to cancel immediately or wait for a running worker. */
+  activityCancellationStates?: Map<number, ActivityExecutionStateRecord | undefined>;
   /** Updates the completion's messages rejected; their callback deliveries are discarded. */
   readonly rejectedWorkflowUpdateIds: Set<string>;
 }

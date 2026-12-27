@@ -9,7 +9,7 @@
  *
  * Ordering: a completion is computed from a read of history and committed with the leased task; a commit that loses
  * a race with a concurrent append (WorkflowHistoryConflictError) is recomputed up to three times, except for
- * speculative and paginated completions, whose state a retry cannot rebuild.
+ * speculative and paginated completions. Activity-only conflicts are handled before releasing the page buffer.
  *
  * Phases: respondWorkflowTaskCompletedOnce resolves the task, checks pagination, answers query tasks and merges
  * pages; completeWorkflowTask then classifies the task, drafts its events, applies its commands and messages,
@@ -29,6 +29,7 @@ import {
   type WorkflowStatus,
 } from '../../domain.js';
 import type { WorkflowQueryCompletion, WorkflowStickyQueueUpdate } from '../../persistence/store.js';
+import { ActivityStateConflictError } from '../../persistence/activity-commit.js';
 import {
   decodeHistoryEvent,
   durationMilliseconds,
@@ -141,7 +142,7 @@ export class WorkflowTaskCompletion {
    * worker was running the task). The failed commit wrote nothing and left the task leased, and
    * command processing before the commit only reads, so the completion is rebuilt against the new
    * history: the new event is kept and a follow-up workflow task is scheduled for it. Paginated and
-   * speculative completions hold state that a retry cannot rebuild, so they are not retried.
+   * speculative completions keep their retry state only inside completeLeasedWorkflowTask.
    */
   async respondWorkflowTaskCompleted(request: ApiRequest<Temporal.api.workflowservice.v1.IRespondWorkflowTaskCompletedRequest>): Promise<unknown> {
     const token = taskTokenString(request.taskToken ?? new Uint8Array());
@@ -152,7 +153,8 @@ export class WorkflowTaskCompletion {
       try {
         return await this.respondWorkflowTaskCompletedOnce(request);
       } catch (error) {
-        if (!retryable || attempt >= 3 || !(error instanceof WorkflowHistoryConflictError)) throw error;
+        if (!retryable || attempt >= 3 || !(error instanceof WorkflowHistoryConflictError) ||
+          error instanceof ActivityStateConflictError) throw error;
       }
     }
   }
@@ -180,18 +182,29 @@ export class WorkflowTaskCompletion {
     lease: LeasedWorkflowTask,
     paginationSettings: WorkflowTaskCompletionPaginationSettings,
   ): Promise<unknown> {
-    const record = await this.loadOpenWorkflowForCompletion(request, lease);
+    let record = await this.loadOpenWorkflowForCompletion(request, lease);
     if (request.intermediatePage) {
       await this.bufferIntermediateCompletionPage(request, lease, record, paginationSettings);
       return {};
     }
     const finalCommands = this.mergeFinalCompletionPage(request, lease.task);
     try {
-      const bufferedWorkflowEvents = lease.speculativeTask
-        ? [] : await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record));
-      return await this.completeWorkflowTask({
-        request, ...lease, record, paginationSettings, bufferedWorkflowEvents, ...finalCommands,
-      });
+      // A changed activity attempt leaves History untouched. Retry before releasing merged
+      // pages, while the commands and any restored speculative lease are still available.
+      for (let attempt = 0; ; attempt++) {
+        const bufferedWorkflowEvents = lease.speculativeTask
+          ? [] : await this.host.asyncStore.listBufferedWorkflowEvents(this.host.key(record));
+        try {
+          return await this.completeWorkflowTask({
+            request, ...lease, record, paginationSettings, bufferedWorkflowEvents, ...finalCommands,
+          });
+        } catch (error) {
+          if (!(error instanceof ActivityStateConflictError) || attempt >= 3) throw error;
+          // Rollback installs a new lease object with a renewed deadline. Claiming checks identity.
+          if (lease.speculativeTask) lease = await this.resolveLeasedWorkflowTask(request);
+          record = await this.loadOpenWorkflowForCompletion(request, lease);
+        }
+      }
     } finally {
       this.host.workflowTaskCompletionPagination.clearWorkflowTask(lease.task);
       finalCommands.releasePageBuffer();
@@ -711,6 +724,7 @@ export class WorkflowTaskCompletion {
         return { scheduled: true, cancelRequested: false, pending: false, isRunning: false };
       }
       const executionState = await this.host.asyncStore.getActivityExecutionState(key, scheduledEventId);
+      (draft.activityCancellationStates ??= new Map()).set(scheduledEventId, executionState);
       return {
         scheduled: true,
         cancelRequested: false,
@@ -1134,6 +1148,11 @@ export class WorkflowTaskCompletion {
     const reportedProblemsUpdate = await this.workflowTaskProblemThreshold(record.namespaceId) > 0 ? [] : undefined;
     const queryCompletions = await this.workflowTaskQueryCompletions(ctx);
     if (speculativeTask) this.claimSpeculativeTask(token, speculativeTask, rollback);
+    const activityCondition = draft.activityCancellationStates && {
+      nextEventId: record.nextEventId,
+      stateTransitionCount: record.stateTransitionCount,
+      attempts: draft.activityCancellationStates,
+    };
     let saved: boolean;
     let successorReuseReservation: BusinessIdReuseReservation | undefined;
     try {
@@ -1147,6 +1166,7 @@ export class WorkflowTaskCompletion {
           this.host.key(record),
           draft.events,
           {
+            activityCondition,
             newTasks: draft.newTasks,
             status: finalStatus,
             successorWorkflow,
@@ -1161,6 +1181,7 @@ export class WorkflowTaskCompletion {
         );
       } else {
         saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, draft.events, {
+          activityCondition,
           newTasks: draft.newTasks,
           status: finalStatus,
           invalidateTasks: draft.taskInvalidations,

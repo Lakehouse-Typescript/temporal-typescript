@@ -25,6 +25,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { types } from 'cassandra-driver';
+import { assertActivityAttempt, needsActivityStateCheck } from './activity-commit.js';
 import type {
   CassandraConnectionConfig,
 } from './cassandra.js';
@@ -2526,6 +2527,14 @@ export class CassandraPrimaryHistoryRuntime implements CassandraPrimaryHistoryRu
     if (!execution) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
     const decodedRecord = await this.executions.getWorkflowRecord(executionKey);
     if (!decodedRecord) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
+    const condition = mutableStateUpdate?.activityCondition;
+    if (condition && needsActivityStateCheck(condition, decodedRecord.nextEventId, decodedRecord.stateTransitionCount)) {
+      for (const [id, expected] of condition.attempts ?? []) {
+        const state = getCassandraActivityExecutionState(execution.maps, key, id);
+        const token = state && await this.activityMetadata.getActivityTaskToken(key, id);
+        assertActivityAttempt(decodedRecord.nextEventId, id, expected, state && token ? { ...state, workerTaskToken: token } : state);
+      }
+    }
     if (isWorkflowTaskBufferableHistoryBatch(events) &&
       (requestedStatus === undefined || requestedStatus === 'running' || requestedStatus === 'paused') &&
       (decodedRecord.transientWorkflowTask || workflowTaskHistoryState(await this.historyReads.listHistory(key)) === 'started')) {

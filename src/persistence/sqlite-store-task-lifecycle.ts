@@ -16,6 +16,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { ActivityTimeoutConflictError, assertWorkflowVersion, WorkflowBufferedEventsConflictError } from '../domain.js';
+import { type ActivityCommitCondition, assertActivityAttempt, needsActivityStateCheck } from './activity-commit.js';
 import { byteArrayListsEqual, eventAttributes, historyEventId } from '../history/events.js';
 import {
   matchingTaskFairnessFinish,
@@ -1321,6 +1322,15 @@ export class SQLiteTaskLifecycleStore {
     `).run(taskToken, Date.now());
   }
 
+  private checkActivityCondition(key: WorkflowKey, condition: ActivityCommitCondition): void {
+    const workflow = this.host.getWorkflow(key);
+    if (!workflow) throw new Error(`Unknown workflow execution ${key.workflowId}/${key.runId}`);
+    if (!needsActivityStateCheck(condition, workflow.nextEventId, workflow.stateTransitionCount)) return;
+    for (const [id, expected] of condition.attempts ?? []) {
+      assertActivityAttempt(workflow.nextEventId, id, expected, this.host.getActivityExecutionState(key, id));
+    }
+  }
+
   completeTaskAndAppendHistory(
     taskToken: string,
     key: WorkflowKey,
@@ -1402,6 +1412,7 @@ export class SQLiteTaskLifecycleStore {
         const workflow = this.host.getWorkflow(key);
         if (!workflow) return false;
       }
+      if (options.activityCondition) this.checkActivityCondition(key, options.activityCondition);
       if (expectedBufferedWorkflowEvents !== undefined) {
         const bufferedRows = this.host.statement(`SELECT event_data FROM workflow_buffered_events
           WHERE namespace_id = ? AND workflow_id = ? AND run_id = ? ORDER BY sequence_id`)
@@ -1566,6 +1577,7 @@ export class SQLiteTaskLifecycleStore {
     } = options;
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const transaction = this.host.db.transaction(() => {
+      if (options.activityCondition) this.checkActivityCondition(key, options.activityCondition);
       if (stickyTaskQueueUpdate !== undefined) this.host.updateStickyTaskQueueInsideTransaction(key, stickyTaskQueueUpdate);
       historyLimitExceeded = this.host.appendHistoryInsideTransaction(key, events, newTasks, status, successorWorkflow,
         versioningRevisionNumber, versioningTransition);

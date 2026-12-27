@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { ActivityCommitCondition } from './activity-commit.js';
 import type {
   LeasedTask,
   CallbackDeliveryRecord,
@@ -447,6 +448,8 @@ export interface CompleteTaskOptions {
   expectedWorkflowVersion?: Pick<WorkflowRecord, 'nextEventId' | 'stateTransitionCount'>;
   /** The activity state that must still hold when a leased timeout commits. */
   activityTimeoutCheck?: { kind: 'unstarted' } | { kind: 'heartbeat'; updatedAt: number | undefined } | undefined;
+  /** Validate the History and activity state used to decide a cancellation or retry. */
+  activityCondition?: ActivityCommitCondition | undefined;
   /** Execution that owns the completing task when it differs from the workflow receiving appended history. */
   taskKey?: WorkflowKey | undefined;
   /** Tasks to create. */
@@ -488,7 +491,7 @@ export interface CompleteTaskOptions {
  * task row or token, so this is the part of {@link CompleteTaskOptions} that does not concern the completed task.
  */
 export type CompleteSpeculativeWorkflowTaskOptions = Pick<CompleteTaskOptions,
-  | 'newTasks' | 'status' | 'successorWorkflow' | 'stickyTaskQueueUpdate' | 'invalidateTasks'
+  | 'newTasks' | 'status' | 'successorWorkflow' | 'stickyTaskQueueUpdate' | 'invalidateTasks' | 'activityCondition'
   | 'versioningRevisionNumber' | 'versioningTransition' | 'reportedProblemsUpdate'
   | 'workflowTaskAttemptsSinceLastSuccessUpdate' | 'workflowTaskHeartbeatStartedAtUpdate'>;
 

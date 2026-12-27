@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { WorkflowHistoryConflictError } from '../src/domain.js';
 import { CassandraHistoryTaskLeaseStore } from '../src/persistence/cassandra-history-task-leases.js';
 import { CassandraHistoryTaskStore, type CassandraHistoryTaskInput } from '../src/persistence/cassandra-history-tasks.js';
 import { encodeCassandraWorkflowStartTask } from '../src/persistence/cassandra-history-task-codec.js';
 import { createFakeHistoryRuntime } from './support/cassandra-fake.js';
-import { markerEvent, workflowStart } from './support/history-contract-fixtures.js';
+import { markerEvent, newNamespace, workflowKey, workflowStart } from './support/history-contract-fixtures.js';
 
 function transferTask(taskId: bigint, key: { namespaceId: string; workflowId: string; runId: string }): CassandraHistoryTaskInput {
   return encodeCassandraWorkflowStartTask(
@@ -42,6 +43,23 @@ test('a child-close task can append to its parent and completes the child-owned 
   } finally {
     await runtime.close();
   }
+});
+
+test('Cassandra rejects a stale activity decision before appending speculative events', async t => {
+  const { runtime } = await createFakeHistoryRuntime();
+  t.after(() => runtime.close());
+  const namespace = await runtime.ensureNamespace(newNamespace());
+  const key = workflowKey(namespace.id, 'activity-condition');
+  await runtime.startWorkflow(workflowStart(key, { scheduleWorkflowTask: true }));
+  const before = await runtime.getWorkflow(key);
+  assert.ok(before);
+  await runtime.setActivityExecutionState({
+    ...key, scheduledEventId: 2, attempt: 1, state: 'started', requestId: 'worker-start', startedAt: Date.now(),
+  });
+  await assert.rejects(runtime.completeSpeculativeWorkflowTaskAndAppendHistory(key, [markerEvent(3)], {
+    activityCondition: { ...before, attempts: new Map([[2, undefined]]) },
+  }), WorkflowHistoryConflictError);
+  assert.equal((await runtime.listHistory(key)).length, 2);
 });
 
 test('Cassandra History task lease reads keep blob payloads as Buffers', async () => {

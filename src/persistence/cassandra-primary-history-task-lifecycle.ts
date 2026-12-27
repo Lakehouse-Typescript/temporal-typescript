@@ -424,6 +424,7 @@ export class CassandraPrimaryTaskLifecycle {
       );
       const activityPauseMutation = await this.host.prepareActivityPauseCompletionMutation(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
+        activityCondition: options.activityCondition,
         ...(leased.task.kind === 'workflow' && currentLease.task.scheduledEventId === workflow.transientWorkflowTask?.scheduledEventId
           ? { transientWorkflowTaskHistory: null } : {}),
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
@@ -568,6 +569,7 @@ export class CassandraPrimaryTaskLifecycle {
         : [];
       const activityResetStateStatements = this.activityResetStateStatements(key, mutation);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
+        activityCondition: options.activityCondition,
         ...(lookup.taskKind === 'timeout' && lookup.timeoutType === 'workflow-task' &&
           workflow.transientWorkflowTask?.startedEventId === lookup.triggerEventId ? { transientWorkflowTaskHistory: null } : {}),
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
@@ -630,6 +632,7 @@ export class CassandraPrimaryTaskLifecycle {
     return this.host.withWorkflowWriteLock(key, async () => {
       const invalidationMutations = await this.host.prepareTaskInvalidationMutations(key, invalidateTasks);
       const mutableStateUpdate: CassandraWorkflowHistoryMutableStateUpdate = {
+        activityCondition: options.activityCondition,
         ...(successorWorkflow === undefined ? {} : { successorWorkflow }),
         ...(stickyTaskQueueUpdate === undefined ? {} : { stickyTaskQueueUpdate }),
         ...(versioningRevisionNumber === undefined ? {} : { versioningRevisionNumber }),

@@ -9,6 +9,7 @@ import { cassandraInt64, type CassandraStatement } from './cassandra.js';
 import type { CassandraHistoryTaskLease } from './cassandra-history-task-leases.js';
 import type { CassandraDecodedWorkflowRecord } from './cassandra-workflow-record-codec.js';
 import type { WorkflowStickyQueueUpdate } from './store.js';
+import type { ActivityCommitCondition } from './activity-commit.js';
 import type {
   WorkflowKey,
   WorkflowVersioningTransitionUpdate,
@@ -42,6 +43,7 @@ export function replicationNumber(value: unknown, field: string, minimum = 0): n
 }
 
 export interface CassandraWorkflowHistoryMutableStateUpdate {
+  activityCondition?: ActivityCommitCondition | undefined;
   transientWorkflowTaskHistory?: { attempt: number; events: Uint8Array[] } | null;
   stickyTaskQueueUpdate?: WorkflowStickyQueueUpdate | null;
   versioningRevisionNumber?: number;

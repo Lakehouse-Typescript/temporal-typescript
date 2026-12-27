@@ -669,6 +669,7 @@ export class TimeoutProcessor {
           const retryTasks = resetPlan.tasks;
           const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, [], {
             activityTimeoutCheck,
+            activityCondition: { nextEventId: record.nextEventId },
             newTasks: retryTasks,
             invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },
             queryCompletions: [],
@@ -729,12 +730,11 @@ export class TimeoutProcessor {
       });
       retryTasks.push(...activityScheduleToCloseTimeoutTasks(record, task.scheduledEventId, scheduleTime,
         options.scheduleToCloseTimeout, options.startDelay));
-      // This commit appends no events, so the optimistic nextEventId check cannot fence it. Instead it replaces all
-      // of the activity's timeout tasks (this one included) and completes the leased attempt: a worker response
-      // or another timeout for the same attempt that commits later finds its task gone, and one that committed
-      // first already completed this task, so this commit reports `false`.
+      // Check for cancellation even without new events. Replacing the old timeouts and
+      // completing the lease in this commit also prevents a second retry of the same attempt.
       const saved = await this.host.asyncStore.completeTaskAndAppendHistory(task.taskToken, record, [], {
         activityTimeoutCheck,
+        activityCondition: { nextEventId: record.nextEventId },
         newTasks: retryTasks,
         status: standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
         invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },

@@ -9,8 +9,8 @@
  * Ordering: started events are built inside the store's task-start transaction; responses verify the activity lease
  * and complete the activity's timeout tasks in the same commit, which fences a concurrently processed timeout. A
  * response that closes the activity invalidates them (activityTerminalTimeoutInvalidation). One that moves it to
- * another attempt (a retry, or a requeue after a pause) appends no events, so the nextEventId check cannot fence
- * it; it replaces them instead (replaceActivityTimeoutsForScheduledEventId), which runs before the commit's new
+ * another attempt explicitly checks nextEventId for concurrent cancellation even when it writes no events.
+ * It replaces the activity timeouts (replaceActivityTimeoutsForScheduledEventId) before the commit's new
  * tasks are written, so the next attempt's schedule-to-start timeout and the re-added schedule-to-close timeout
  * (activityScheduleToCloseTimeoutTasks) survive it.
  */
@@ -1331,6 +1331,7 @@ export class ActivityTasks {
             pendingReset, record.nextEventId, true);
           const retryTasks = resetPlan.tasks;
           const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, [], {
+            activityCondition: { nextEventId: record.nextEventId },
             newTasks: retryTasks,
             invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },
             queryCompletions: [],
@@ -1386,6 +1387,7 @@ export class ActivityTasks {
       // Replacing the activity's timeout tasks fences a timeout of this attempt that is being processed
       // concurrently: it can no longer schedule a second retry or overwrite this failure (see the file header).
       const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, [], {
+        activityCondition: { nextEventId: record.nextEventId },
         newTasks: retryTasks,
         status: standalone && this.host.activityPauseRequested(history) ? 'paused' : undefined,
         queryCompletions: [],
@@ -1584,6 +1586,7 @@ export class ActivityTasks {
             pendingReset, record.nextEventId, true);
           const retryTasks = resetPlan.tasks;
           const saved = await this.host.asyncStore.completeTaskAndAppendHistory(token, task, [], {
+            activityCondition: { nextEventId: record.nextEventId },
             newTasks: retryTasks,
             invalidateTasks: { kind: 'activity', scheduledEventId: task.scheduledEventId, startedEventId: 0 },
             queryCompletions: [],

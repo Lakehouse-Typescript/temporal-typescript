@@ -6,7 +6,7 @@
  * PostgreSQL and MySQL.
  */
 import assert from 'node:assert/strict';
-import type { MatchingTaskSnapshot, NewTask, WorkflowKey } from '../src/domain.js';
+import { WorkflowHistoryConflictError, type MatchingTaskSnapshot, type NewTask, type WorkflowKey } from '../src/domain.js';
 import { EventType, historyEvent } from '../src/history/events.js';
 import { workflowHistoryShardId } from '../src/history/history-shards.js';
 import type { HistoryTaskRecord, NativeAsyncEventStore } from '../src/persistence/store.js';
@@ -122,6 +122,40 @@ historyContract('refreshHistoryTasks rejects stale state and preserves only runn
     assert.equal(await store.countQueuedTasks(namespace.id, 'activity-queue', 'activity'), 0);
     assert.equal((await store.getTaskByToken(leased.taskToken))?.id, leased.id);
   });
+
+historyContract('a stale activity decision leaves the lease and History intact', async ({ store, namespace }) => {
+  const key = workflowKey(namespace.id, 'activity-condition');
+  await store.startWorkflow(workflowStart(key));
+  await store.appendHistory(key, [markerEvent(2)], [activity(key, 2)]);
+  const lease = await store.leaseTask(namespace.id, 'activity-queue', 'activity', 'worker', 60_000);
+  assert.ok(lease);
+  const before = await store.getWorkflow(key);
+  assert.ok(before);
+  const started = { ...key, scheduledEventId: 2, state: 'started' as const, attempt: 1, requestId: 'worker-start' };
+  await store.setActivityExecutionState(started);
+  const stale = {
+    nextEventId: before.nextEventId, stateTransitionCount: before.stateTransitionCount,
+    attempts: new Map([[2, undefined]]),
+  };
+  await assert.rejects(store.completeSpeculativeWorkflowTaskAndAppendHistory(key, [markerEvent(3)], {
+    activityCondition: stale,
+  }), WorkflowHistoryConflictError);
+  await assert.rejects(store.completeTaskAndAppendHistory(lease.taskToken, key, [], {
+    activityCondition: stale, activityExecutionStateUpdate: null,
+  }), WorkflowHistoryConflictError);
+  await store.appendHistory(key, [markerEvent(3)]);
+  await assert.rejects(store.completeTaskAndAppendHistory(lease.taskToken, key, [], {
+    activityCondition: { nextEventId: before.nextEventId }, newTasks: [activity(key, 2)],
+  }), WorkflowHistoryConflictError);
+  assert.equal((await store.getTaskByToken(lease.taskToken))?.id, lease.id);
+  assert.equal((await store.getActivityExecutionState(key, 2))?.state, 'started');
+  assert.equal(await store.countQueuedTasks(namespace.id, 'activity-queue', 'activity'), 0);
+  assert.equal((await store.listHistory(key)).length, 3);
+  // An unrelated transition alone must not invalidate the attempt we actually checked.
+  assert.equal(await store.completeTaskAndAppendHistory(lease.taskToken, key, [markerEvent(4)], {
+    activityCondition: { ...stale, nextEventId: 4, attempts: new Map([[2, started]]) },
+  }), true);
+});
 
 historyContract('tasks are leased once, completed by token, and expired leases are requeued', async ({ store, namespace }) => {
   const key = workflowKey(namespace.id, 'activities');

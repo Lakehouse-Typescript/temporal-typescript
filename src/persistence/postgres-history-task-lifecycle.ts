@@ -18,6 +18,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { type ActivityCommitCondition, assertActivityAttempt, needsActivityStateCheck } from './activity-commit.js';
 import { postgresWorkflowHistoryReadVersion } from './relational-history-read-version.js';
 import {
   type ActivityExecutionStateRecord,
@@ -72,6 +73,8 @@ import {
 } from './postgres-history-rows.js';
 import { postgresWorkflowFilterSql } from './postgres-history-visibility.js';
 import type { PostgresHistoryStoreHost } from './postgres-history-store-host.js';
+
+type CompletionWorkflowRow = Pick<WorkflowRow, 'next_event_id' | 'state_transition_count'>;
 
 /**
  * Mirrors the candidate query's task queue filter: internal tasks such as timers use the empty
@@ -728,6 +731,28 @@ export class PostgresTaskLifecycleStore {
     });
   }
 
+  private async lockWorkflowForCompletion(client: PoolClient, key: WorkflowKey): Promise<CompletionWorkflowRow | undefined> {
+    const result = await client.query<CompletionWorkflowRow>(
+      `SELECT next_event_id, state_transition_count FROM workflow_executions
+        WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
+      [key.namespaceId, key.workflowId, key.runId]);
+    return result.rows[0];
+  }
+
+  private async checkActivityCondition(
+    client: PoolClient,
+    key: WorkflowKey,
+    workflow: CompletionWorkflowRow,
+    condition: ActivityCommitCondition,
+  ): Promise<void> {
+    const nextEventId = Number(workflow.next_event_id);
+    const count = workflow.state_transition_count === null ? undefined : Number(workflow.state_transition_count);
+    if (!needsActivityStateCheck(condition, nextEventId, count)) return;
+    for (const [id, expected] of condition.attempts ?? []) {
+      assertActivityAttempt(nextEventId, id, expected, await this.host.getActivityExecutionStateInsideTransaction(client, key, id));
+    }
+  }
+
   async completeTaskAndAppendHistory(
     taskToken: string,
     key: WorkflowKey,
@@ -770,12 +795,7 @@ export class PostgresTaskLifecycleStore {
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const completionResult = await this.host.coordinator.withOwnedShardsTransaction(shardIds, async client => {
       await this.host.assertNamespaceCanProgress(client, key.namespaceId);
-      const workflowResult = await client.query<{
-        status: string; next_event_id: string | number; state_transition_count: string | number | null;
-      }>(`SELECT status, next_event_id, state_transition_count FROM workflow_executions
-        WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
-      [key.namespaceId, key.workflowId, key.runId]);
-      const workflow = workflowResult.rows[0];
+      const workflow = await this.lockWorkflowForCompletion(client, key);
       if (!workflow) return false;
       if (taskInfo.task_kind === 'workflow-query' && !taskInfo.query_id) return false;
       const queryIds = [...new Set([
@@ -837,10 +857,8 @@ export class PostgresTaskLifecycleStore {
         const row = result.rows[0];
         if ((row ? Number(row.updated_at) : undefined) !== check.updatedAt) throw new ActivityTimeoutConflictError();
       }
+      if (options.activityCondition) await this.checkActivityCondition(client, key, workflow, options.activityCondition);
       if (expectedBufferedWorkflowEvents !== undefined) {
-        await client.query(`SELECT 1 FROM workflow_executions
-          WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 FOR UPDATE`,
-        [key.namespaceId, key.workflowId, key.runId]);
         const bufferedRows = await client.query<{ event_data: Buffer }>(`SELECT event_data FROM workflow_buffered_events
           WHERE namespace_id = $1 AND workflow_id = $2 AND run_id = $3 ORDER BY sequence_id`,
         [key.namespaceId, key.workflowId, key.runId]);
@@ -1008,6 +1026,11 @@ export class PostgresTaskLifecycleStore {
     let historyLimitExceeded: WorkflowHistoryLimitExceededError | undefined;
     const completionResult = await this.host.coordinator.withOwnedShardsTransaction(shardIds, async client => {
       await this.host.assertNamespaceCanProgress(client, key.namespaceId);
+      if (options.activityCondition) {
+        const workflow = await this.lockWorkflowForCompletion(client, key);
+        if (!workflow) return false;
+        await this.checkActivityCondition(client, key, workflow, options.activityCondition);
+      }
       if (stickyTaskQueueUpdate !== undefined) {
         await this.host.updateStickyTaskQueueInsideTransaction(client, key, stickyTaskQueueUpdate, false);
       }
