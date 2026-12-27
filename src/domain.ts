@@ -834,11 +834,11 @@ export interface WorkerHeartbeatGroupRecord {
 }
 
 export function workerHeartbeatGroupExpiryScanTime(group: WorkerHeartbeatGroupRecord): number | null {
-  const times = [
-    ...(group.state === 'active' && group.leaseExpiresAt !== null ? [group.leaseExpiresAt] : []),
-    ...group.pendingExpiryRuns.map(run => run.leaseExpiresAt),
-  ];
-  return times.length ? Math.min(...times) : null;
+  let earliest = group.state === 'active' ? group.leaseExpiresAt : null;
+  for (const run of group.pendingExpiryRuns) {
+    if (earliest === null || run.leaseExpiresAt < earliest) earliest = run.leaseExpiresAt;
+  }
+  return earliest;
 }
 
 export interface TaskQueuePollerRecord {

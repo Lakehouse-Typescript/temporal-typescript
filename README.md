@@ -33,6 +33,28 @@ Wait for `{"status":"SERVING"}`. The [operations guide](docs/operations.md)
 explains the checks for split deployments. Press Ctrl+C to stop the local
 service and restart it in the same directory to reuse the SQLite state.
 
+For a script, bound the wait and verify the response body before
+starting the worker. This command retries connection failures during
+startup and exits successfully once the service reports `SERVING`.
+
+```sh
+node --input-type=module <<'JS'
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const signal = AbortSignal.timeout(30_000);
+while (true) {
+  try {
+    const response = await fetch('http://127.0.0.1:7260/healthz', { signal });
+    const { status } = await response.json();
+    if (response.ok && status === 'SERVING') break;
+  } catch (error) {
+    if (error.cause?.code !== 'ECONNREFUSED') throw error;
+  }
+  await sleep(250, undefined, { signal });
+}
+JS
+```
+
 For Node.js tests and applications, the [programmatic API](docs/embedding.md) starts and closes the service in the current process.
 
 To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.

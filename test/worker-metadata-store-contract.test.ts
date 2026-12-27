@@ -131,6 +131,15 @@ function group(
   return { ...base, expiryScanAt: workerHeartbeatGroupExpiryScanTime(base) };
 }
 
+test('the earliest active or pending lease determines the next expiry scan', () => {
+  const pendingExpiryRuns = [30_000, 0, 20_000].map(leaseExpiresAt => ({
+    runId: String(leaseExpiresAt), heartbeatTimeoutMs: 5_000, leaseExpiresAt, activityTaskTokens: [],
+  }));
+  assert.equal(group('ns', 'key', 1, { pendingExpiryRuns }).expiryScanAt, 0);
+  assert.equal(group('ns', 'key', 1, { pendingExpiryRuns: pendingExpiryRuns.slice(2) }).expiryScanAt, 10_000);
+  assert.equal(group('ns', 'key', 1, { state: 'expired' }).expiryScanAt, null);
+});
+
 function groupKeys(groups: readonly WorkerHeartbeatGroupRecord[]): string[] {
   return groups.map(item => `${item.workerGroupingKey}#${item.revision}@${item.expiryScanAt}`);
 }
