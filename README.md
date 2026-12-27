@@ -23,6 +23,16 @@ Run `temporal --help` for command usage and configuration guidance.
 
 The service listens for gRPC on `127.0.0.1:7233` and for Temporal REST/JSON and Nexus HTTP traffic on `127.0.0.1:7243`, creates a `default` namespace, and stores workflow state in `./temporal.sqlite`. Point any Temporal SDK at `127.0.0.1:7233`.
 
+In a second terminal, check readiness before starting a worker.
+
+```sh
+curl --fail http://127.0.0.1:7260/healthz
+```
+
+Wait for `{"status":"SERVING"}`. The [operations guide](docs/operations.md)
+explains the checks for split deployments. Press Ctrl+C to stop the local
+service and restart it in the same directory to reuse the SQLite state.
+
 For Node.js tests and applications, the [programmatic API](docs/embedding.md) starts and closes the service in the current process.
 
 To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
