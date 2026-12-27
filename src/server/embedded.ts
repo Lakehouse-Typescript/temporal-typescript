@@ -88,7 +88,7 @@ export interface TemporalServer {
   close(): Promise<void>;
 }
 
-export async function startTemporalServer(options: TemporalServerOptions = {}): Promise<TemporalServer> {
+export async function startTemporalServer(options: TemporalServerOptions = {}): Promise<TemporalServer & AsyncDisposable> {
   const environment = { ...process.env, ...serverEnvironment(options.config ?? {}) };
   const resources = new StartupResources();
   let shutdown: (() => Promise<void>) | undefined;
@@ -196,7 +196,7 @@ export async function startTemporalServer(options: TemporalServerOptions = {}): 
       const { driver, databasePath } = config.persistence;
       console.log(`Temporal TypeScript background worker started using ${driver === 'sqlite' ? databasePath : driver}`);
     }
-    return { close: shutdown };
+    return { close: shutdown, [Symbol.asyncDispose]: shutdown };
   } catch (error) {
     if (shutdown) {
       await shutdown().catch(cleanupError => console.error('Startup cleanup failed', cleanupError));

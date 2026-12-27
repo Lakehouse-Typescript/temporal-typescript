@@ -105,6 +105,10 @@ The end-to-end suite (`test/e2e.test.ts`) starts the real server process and dri
 
 ## Configure an embedded server
 
+In TypeScript, `await using server = await startTemporalServer({ config })`
+keeps the service alive for the enclosing scope. Scope exit and an explicit
+`server.close()` share the same shutdown promise.
+
 `startTemporalServer({ config: { TEMPORAL_HTTP_PORT: 7243,
 TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds: 30000 } } })` accepts numeric
 ports from 1 through 65,535 and a shutdown duration from 1,000 through

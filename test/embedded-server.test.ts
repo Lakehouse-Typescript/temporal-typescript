@@ -73,7 +73,8 @@ test('imports and runs independent servers without changing process state', { ti
     const secondAddresses = await reserveServerAddresses();
     const firstConfig = configuration(firstAddresses, firstDirectory.path);
     const secondConfig = configuration(secondAddresses, secondDirectory.path);
-    first = await startTemporalServer({ config: firstConfig });
+    const owned = await startTemporalServer({ config: firstConfig });
+    first = owned;
     second = await startTemporalServer({ config: secondConfig });
     firstClient = workflowClient(firstAddresses.frontendAddress);
     secondClient = workflowClient(secondAddresses.frontendAddress);
@@ -91,7 +92,7 @@ test('imports and runs independent servers without changing process state', { ti
     assert.equal(nexusCallbackUrl('default', secondNexus),
       `http://${secondAddresses.httpAddress}/namespaces/default/nexus/callback`);
 
-    const closing = first.close();
+    const closing = owned[Symbol.asyncDispose]();
     assert.strictEqual(first.close(), closing);
     await closing;
     const health = await fetch(`http://${secondAddresses.healthAddress}/healthz`);
