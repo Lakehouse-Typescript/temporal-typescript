@@ -73,6 +73,7 @@ import {
 } from '../../matching/matching-protocol.js';
 import {
   type ActiveMatchingWorkerPoll,
+  activityScheduledEvent,
   historyState,
   isWorkerNexusTaskKind,
   standaloneActivityWorkflowType,
@@ -560,6 +561,7 @@ export class InternalHistoryRpcs {
 
       let eligible = true;
       let history: Uint8Array[] | undefined;
+      let activitySchedule: Temporal.api.history.v1.IActivityTaskScheduledEventAttributes | null | undefined;
       if (kind === 'workflow') {
         history = await this.host.asyncStore.listHistory(task);
         if (await this.tryAutoResetBadBinaryWorkflowTask(taskNamespace, task, workflow, history)) {
@@ -596,9 +598,9 @@ export class InternalHistoryRpcs {
           continue;
         }
         history = await this.host.asyncStore.listHistory(task);
-        const scheduled = history?.find(data => historyEventId(data) === task.scheduledEventId);
-        const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
-        if (!this.host.workerCanStartSessionActivity(workflow, history ?? [], attrs ?? {}, sessionInfo)) eligible = false;
+        const scheduled = activityScheduledEvent(history, task.scheduledEventId);
+        activitySchedule = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
+        if (!this.host.workerCanStartSessionActivity(workflow, history, activitySchedule ?? {}, sessionInfo)) eligible = false;
       }
       if (eligible && (kind === 'workflow' || kind === 'workflow-query' || kind === 'activity')) {
         // A bad-binary check can perform storage reads before versioning is evaluated.
@@ -610,11 +612,9 @@ export class InternalHistoryRpcs {
 
       if (decisions[task.id]?.dropReason) continue;
       if (eligible && kind === 'activity') {
-        const scheduled = history?.find(data => historyEventId(data) === task.scheduledEventId);
-        const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
-        const options = attrs
-          ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, attrs, history ?? [])
-          : attrs;
+        const options = activitySchedule
+          ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, activitySchedule, history ?? [])
+          : activitySchedule;
         decisions[task.id] = { eligible: true, leaseMs: this.host.activityLeaseDuration(options) };
       } else {
         decisions[task.id] = { eligible };

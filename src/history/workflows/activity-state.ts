@@ -55,6 +55,7 @@ import {
   closedActivityScheduledEventIds,
   failureIsRetryable,
   goZeroTimestampNanoseconds,
+  latestActivityCancelRequest,
   retryPolicyWithDefaults,
   standaloneActivityWorkflowType,
   type WorkflowActivityHistoryIndex,
@@ -208,15 +209,7 @@ export class ActivityState {
     scheduledEventId: number,
     historyIndex?: WorkflowActivityHistoryIndex,
   ): boolean {
-    if (historyIndex) return historyIndex.hasCancelRequest(scheduledEventId);
-    for (let index = history.length - 1; index >= 0; index--) {
-      const data = history[index]!;
-      if (historyEventType(data) === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED &&
-        Number(eventAttributes(data, 'activityTaskCancelRequestedEventAttributes')?.scheduledEventId ?? 0) === scheduledEventId) {
-        return true;
-      }
-    }
-    return false;
+    return historyIndex?.hasCancelRequest(scheduledEventId) ?? Boolean(latestActivityCancelRequest(history, scheduledEventId));
   }
 
   workerCommandTaskForActivity(
@@ -337,10 +330,9 @@ export class ActivityState {
     scheduled: ActivityScheduledAttributes,
     history: readonly Uint8Array[],
   ): EffectiveActivityOptions {
-    const started = history[0];
-    const startAttributes = started ? eventAttributes(started, 'workflowExecutionStartedEventAttributes') : undefined;
-    const originalStartDelay = record.workflowType === standaloneActivityWorkflowType
-      ? startAttributes?.firstWorkflowTaskBackoff
+    const started = record.workflowType === standaloneActivityWorkflowType ? history[0] : undefined;
+    const originalStartDelay = started
+      ? eventAttributes(started, 'workflowExecutionStartedEventAttributes')?.firstWorkflowTaskBackoff
       : undefined;
     return {
       ...scheduled,

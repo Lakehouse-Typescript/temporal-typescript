@@ -53,6 +53,7 @@ import {
   WorkflowActivityHistoryIndex,
   workflowPriorityFromHistory,
   activityScheduledAt,
+  activityScheduledEvent,
 } from './workflow-service-support.js';
 import type { EffectiveActivityOptions } from './activity-state.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
@@ -584,13 +585,12 @@ export class ActivityOperations {
     }
     return (await this.host.pendingActivitiesAsync(history, this.host.key(record))).flatMap(activity => {
       const scheduledEventId = Number(activity.scheduledEventId ?? 0);
-      const event = history.find(data => historyEventId(data) === scheduledEventId);
-      const scheduled = event ? eventAttributes(event, 'activityTaskScheduledEventAttributes') : undefined;
-      if (!scheduled) return [];
       const typeName = String((activity.activityType as Record<string, unknown> | undefined)?.name ?? '');
       if (selector.activityId && activity.activityId !== selector.activityId) return [];
       if (selector.activityType && typeName !== selector.activityType) return [];
-      return [{ scheduledEventId, scheduled }];
+      const event = activityScheduledEvent(history, scheduledEventId);
+      const scheduled = event ? eventAttributes(event, 'activityTaskScheduledEventAttributes') : undefined;
+      return scheduled ? [{ scheduledEventId, scheduled }] : [];
     });
   }
 
@@ -763,7 +763,7 @@ export class ActivityOperations {
     const reset = storedActivityReset(resetData);
     const key = this.host.key(record);
     const previousExecutionState = await this.host.asyncStore.getActivityExecutionState(key, oldScheduledEventId);
-    const oldScheduleEvent = history.find(data => historyEventId(data) === oldScheduledEventId);
+    const oldScheduleEvent = activityScheduledEvent(history, oldScheduledEventId);
     const scheduled = oldScheduleEvent ? eventAttributes(oldScheduleEvent, 'activityTaskScheduledEventAttributes') : undefined;
     if (!scheduled) throw new RpcError(status.FAILED_PRECONDITION, 'Activity execution has no scheduled event to reset');
     const originalOptions = reset.restoreOriginalOptions
@@ -1520,7 +1520,7 @@ export class ActivityOperations {
   ): Promise<WorkflowActivityResetPlan> {
     const reset = storedActivityReset(resetData);
     const key = this.host.key(record);
-    const scheduledEvent = scheduledEventOverride ?? history.find(data => historyEventId(data) === scheduledEventId);
+    const scheduledEvent = scheduledEventOverride ?? activityScheduledEvent(history, scheduledEventId);
     const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
     if (!scheduled || !scheduledEvent) throw new RpcError(status.FAILED_PRECONDITION, 'Activity has no scheduled event to reset');
     const [options, pause] = await Promise.all([

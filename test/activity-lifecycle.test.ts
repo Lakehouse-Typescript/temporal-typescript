@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { temporal } from '../src/temporal-proto.js';
 import {
   command,
   decodePayloads,
@@ -385,6 +386,35 @@ test('heartbeats store their details for describe and report no cancel, pause, o
     await expectRpcError(driver.rpc('recordActivityTaskHeartbeatById', {
       workflowId: 'heartbeat', runId, activityId: 'a1', details: jsonPayloads({ progress: 3 }),
     }), status.NOT_FOUND);
+  });
+});
+
+test('task-token heartbeats skip unrelated activity payloads and observe new cancellations by schedule', async t => {
+  await withDriver(NAMESPACE, async driver => {
+    const workflowId = 'heartbeat-schedules';
+    const { taskQueue } = await driver.startAndComplete(workflowId, [
+      command.scheduleActivity('running'),
+      command.scheduleActivity('other', { taskQueue: { name: 'other-queue' } }),
+    ]);
+    const running = await driver.pollActivityTask(ACTIVITY_QUEUE);
+    const other = await driver.pollActivityTask('other-queue');
+    const heartbeat = (task: RpcResponse) => driver.rpc('recordActivityTaskHeartbeat', { taskToken: task.taskToken });
+    assert.equal((await heartbeat(running)).cancelRequested, false);
+
+    const task = await wakeWorkflow(driver, workflowId, taskQueue);
+    await driver.completeWorkflowTask(task, [command.requestCancelActivity(Number(other.scheduledEventId))]);
+    assert.equal((await heartbeat(other)).cancelRequested, true);
+    const decode = t.mock.method(temporal.api.history.v1.HistoryEvent, 'decode');
+    assert.equal((await heartbeat(running)).cancelRequested, false);
+    const decodedSchedules = decode.mock.calls.flatMap(({ result }) =>
+      result?.activityTaskScheduledEventAttributes ? [result.activityTaskScheduledEventAttributes.activityId] : []);
+    assert.deepEqual(decodedSchedules, ['running']);
+    assert.ok(!decode.mock.calls.some(({ result }) => result?.workflowExecutionStartedEventAttributes));
+    decode.mock.restore();
+
+    const next = await wakeWorkflow(driver, workflowId, taskQueue);
+    await driver.completeWorkflowTask(next, [command.requestCancelActivity(Number(running.scheduledEventId))]);
+    assert.equal((await heartbeat(running)).cancelRequested, true);
   });
 });
 

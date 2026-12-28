@@ -209,7 +209,6 @@ export class PendingTimerStartedEventIndex {
 type WorkflowActivityHistoryEntry =
   | { kind: 'scheduled' }
   | { kind: 'started'; eventId: number; startedAt: number }
-  | { kind: 'cancel-requested'; data: Uint8Array }
   | {
     kind: 'outcome';
     eventType: number;
@@ -236,6 +235,34 @@ function isActivityOutcomeType(type: number): boolean {
     type === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
     type === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT ||
     type === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED;
+}
+
+/** Full History is numbered from one. Partial histories may put the schedule at a different offset. */
+export function activityScheduledEvent(history: readonly Uint8Array[], scheduledEventId: number): Uint8Array | undefined {
+  const indexed = history[scheduledEventId - 1];
+  if (indexed) {
+    const { eventId, eventType } = historyEventHeader(indexed);
+    if (eventId === scheduledEventId) return eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED ? indexed : undefined;
+  }
+  return history.find(data => historyEventId(data) === scheduledEventId &&
+    historyEventType(data) === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED);
+}
+
+/** A cancellation can only follow its schedule. Skip unrelated activity payloads, including results. */
+export function latestActivityCancelRequest(
+  history: readonly Uint8Array[],
+  scheduledEventId: number,
+): Uint8Array | undefined {
+  for (let index = history.length - 1; index >= 0; index--) {
+    const data = history[index]!;
+    const { eventId, eventType } = historyEventHeader(data);
+    if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED && eventId === scheduledEventId) break;
+    if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED &&
+      Number(eventAttributes(data, 'activityTaskCancelRequestedEventAttributes')?.scheduledEventId ?? 0) === scheduledEventId) {
+      return data;
+    }
+  }
+  return undefined;
 }
 
 /** Incrementally indexes scheduled activities, attempts, outcomes, and cancellation state for a workflow history. */
@@ -274,16 +301,6 @@ export class WorkflowActivityHistoryIndex {
   hasCancelRequest(scheduledEventId: number): boolean {
     this.processNewEvents();
     return this.cancelRequestedScheduledEventIds.has(scheduledEventId);
-  }
-
-  latestActivityCancelRequestedEvent(scheduledEventId: number): Uint8Array | undefined {
-    this.processNewEvents();
-    const entries = this.entriesByScheduledEventId.get(scheduledEventId) ?? [];
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index]!;
-      if (entry.kind === 'cancel-requested') return entry.data;
-    }
-    return undefined;
   }
 
   scheduledEvent(scheduledEventId: number): Uint8Array | undefined {
@@ -460,7 +477,6 @@ export class WorkflowActivityHistoryIndex {
     if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED) {
       const scheduledEventId = Number(eventAttributes(data, 'activityTaskCancelRequestedEventAttributes')?.scheduledEventId ?? 0);
       this.cancelRequestedScheduledEventIds.add(scheduledEventId);
-      this.appendEntry(scheduledEventId, { kind: 'cancel-requested', data });
       return;
     }
     if (!isActivityOutcomeType(eventType)) return;
@@ -1173,7 +1189,7 @@ export function isWorkflowHeartbeatNotificationInputEvent(eventData: Uint8Array)
 }
 
 export function workflowStartedSerializationContext(
-  history: Uint8Array[],
+  history: readonly Uint8Array[],
 ): Temporal.api.nexus.v1.IPropagatedSerializationContext | null | undefined {
   const startedEvent = history.find(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
   return startedEvent

@@ -14,7 +14,9 @@ import {
 } from '../src/history/events.js';
 import { taskStartTransactionHistory } from '../src/history/workflows/task-start-history.js';
 import { WorkerRegistry, type WorkerRegistryHost } from '../src/history/workflows/workers.js';
-import { historyState } from '../src/history/workflows/workflow-service-support.js';
+import {
+  activityScheduledEvent, historyState, latestActivityCancelRequest,
+} from '../src/history/workflows/workflow-service-support.js';
 import { type WorkflowUpdateState, workflowUpdateStateFromHistory } from '../src/history/workflow-update-state.js';
 import { indexWorkflowUpdateHistory } from '../src/history/workflow-update-protocol.js';
 import { WorkflowUpdates, type WorkflowUpdatesHost } from '../src/history/workflows/workflow-updates.js';
@@ -62,6 +64,30 @@ test('historyState scanning backward agrees with the forward scan', () => {
       bareEvent(index + 1, workflowTaskEventTypes[random(workflowTaskEventTypes.length)]!));
     assert.equal(historyState(events), historyStateForward(events));
   }
+});
+
+test('activity lookups check schedule IDs and types across full, partial and growing History', () => {
+  const schedule = (eventId: number) => historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+    'activityTaskScheduledEventAttributes', { activityId: 'reused' });
+  const cancel = (eventId: number, scheduledEventId: number) => historyEvent(eventId,
+    EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED, 'activityTaskCancelRequestedEventAttributes', { scheduledEventId });
+  const first = schedule(2);
+  const second = schedule(4);
+  const request = cancel(3, 2);
+  const history = [bareEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED), first, request, second];
+  const partial = [first, request, second, bareEvent(8, EventType.EVENT_TYPE_MARKER_RECORDED)];
+  for (const events of [history, history.slice(1), partial]) {
+    assert.equal(activityScheduledEvent(events, 2), first);
+    assert.equal(activityScheduledEvent(events, 4), second);
+    assert.equal(activityScheduledEvent(events, 3), undefined);
+    assert.equal(activityScheduledEvent(events, 9), undefined);
+    assert.equal(latestActivityCancelRequest(events, 2), request);
+    assert.equal(latestActivityCancelRequest(events, 4), undefined);
+  }
+  const latest = cancel(6, 4);
+  history.push(cancel(5, 4), latest);
+  assert.equal(latestActivityCancelRequest(history, 4), latest);
+  assert.equal(latestActivityCancelRequest(history.slice(2), 2), request);
 });
 
 test('session info comes from the last workflow task started, else from the inherited session', () => {

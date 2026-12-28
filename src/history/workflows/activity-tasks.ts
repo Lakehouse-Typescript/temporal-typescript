@@ -49,7 +49,6 @@ import {
 import { type ApiRequest, RpcError } from '../../transport/grpc.js';
 import type { ProtoMessage } from '../../transport/proto-types.js';
 import {
-  historyEventType,
   isOpenWorkflow,
   required,
   taskTokenBytes,
@@ -63,6 +62,9 @@ import { parseChasmActivityTaskId, taskIdFromChasmActivityTaskToken } from '../.
 import type { OnRpcCancelled } from '../../matching/matching-service.js';
 import { toActivityTaskQueueResponse } from '../../matching/matching-protocol.js';
 import {
+  activityScheduledAt,
+  activityScheduledEvent,
+  latestActivityCancelRequest,
   RetryState,
   standaloneActivityWorkflowType,
   truncateWorkflowFailure,
@@ -89,9 +91,16 @@ async function retryHistoryConflicts<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Older runs stored activity starts in History instead of a separate execution record. */
+function runningLegacyActivityStart(history: readonly Uint8Array[], scheduledEventId: number): Uint8Array | undefined {
+  const index = new WorkflowActivityHistoryIndex(history);
+  return index.isAttemptRunning(scheduledEventId) ? index.latestActivityStart(scheduledEventId) : undefined;
+}
+
 /** Members of TemporalWorkflowService that ActivityTasks uses; see WorkflowServiceHost. */
 export type ActivityTasksHost = Pick<WorkflowServiceHost,
   | 'activityChasmCoordinator' | 'activityLeaseDuration' | 'activityOptionsForAsync' | 'activityPauseRequested' | 'activityRetryPlan' | 'activityTimeoutTasksAsync' | 'applyStandaloneActivityResetAsync' | 'assertRequestTaskNamespace' | 'assertWorkerVersioningWorkflowApisEnabled' | 'asyncStore' | 'canWorkerLeaseTaskAsync' | 'clearPendingActivityResetMutation' | 'deployments' | 'getNamespaceAsync' | 'getStandaloneActivityRecordAsync' | 'historyClient' | 'historyServiceError' | 'key' | 'matchingClient' | 'matchingServiceError' | 'matchingTaskQueue' | 'nextWorkflowTask' | 'observeTaskQueuePoller' | 'observeWorkerBuildIdPoller' | 'pendingActivitiesAsync' | 'pollerScalingDecision' | 'requiredAsyncTaskStartTransaction' | 'requiredTaskStartTransaction' | 'resolveExecutionAsync' | 'retainedActivityExecutionState' | 'scheduledActivityExecutionState' | 'standaloneActivityWorkflowId' | 'taskStartTransactionHistoryView' | 'waitForTask' | 'withPollerScalingDecision' | 'workerBuildIdPollOptions' | 'workerCanStartSessionActivity' | 'workerPollCancellation' | 'workerSessionInfoForPollRequest' | 'workflowActivityResetTasksAsync' | 'workflowRules' | 'workflowTaskCompletionPaginationConfigProvider' | 'workflowTaskScheduledEventFromHistory' | 'workflowWrites'
+  | 'workflowTaskHistoryView'
 >;
 
 type ActivityByIdRequest = ApiRequest<
@@ -252,10 +261,7 @@ export class ActivityTasks {
           workflow.runId !== workflowKey.runId) return false;
         const store = this.host.requiredAsyncTaskStartTransaction(transaction);
         const history = await this.host.taskStartTransactionHistoryView(store, workflow);
-        const canceled = history.some(data =>
-          historyEventType(data) === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED &&
-          Number(eventAttributes(data, 'activityTaskCancelRequestedEventAttributes')?.scheduledEventId ?? 0) === task.scheduledEventId,
-        );
+        const canceled = latestActivityCancelRequest(history, task.scheduledEventId);
         if (workflow.status !== 'running' || canceled || await this.host.workflowRules.applyActivityStartRulesAsync(
           namespace.id, task, workflow, transaction, undefined, undefined, history,
         ) ||
@@ -271,12 +277,11 @@ export class ActivityTasks {
           `eager:${randomUUID()}`,
           async (task, workflow, transaction) => {
             const store = this.host.requiredAsyncTaskStartTransaction(transaction);
-            const scheduled = (workflow ? await this.host.taskStartTransactionHistoryView(store, workflow) : await store.listHistory(task))
-              .find(data => historyEventId(data) === task.scheduledEventId);
+            const history = workflow ? await this.host.taskStartTransactionHistoryView(store, workflow) : await store.listHistory(task);
+            const scheduled = activityScheduledEvent(history, task.scheduledEventId);
             const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
             return this.host.activityLeaseDuration(attrs && workflow
-              ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, attrs,
-                await this.host.taskStartTransactionHistoryView(store, workflow), store)
+              ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, attrs, history, store)
               : attrs);
           },
           (task, workflow, eventId, now, transaction) => this.buildActivityTaskStartedEventAsync(
@@ -334,8 +339,9 @@ export class ActivityTasks {
     // Matching leases can be handed off repeatedly without starting an activity.
     const activityAttempt = Math.max(1, previousExecution?.attempt ?? 1);
     const history = await this.host.taskStartTransactionHistoryView(transaction, workflow);
-    const scheduled = history.find(data => historyEventId(data) === task.scheduledEventId);
-    const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
+    const scheduledEvent = activityScheduledEvent(history, task.scheduledEventId);
+    const schedule = scheduledEvent ? decodeHistoryEvent(scheduledEvent) : undefined;
+    const attrs = schedule?.activityTaskScheduledEventAttributes;
     if (!this.host.workerCanStartSessionActivity(workflow, history, attrs ?? {}, sessionInfo)) {
       throw new RpcError(status.FAILED_PRECONDITION,
         'session activity is waiting for a session worker to bind the workflow');
@@ -343,7 +349,7 @@ export class ActivityTasks {
     const options = attrs
       ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, attrs, history, transaction)
       : undefined;
-    const scheduledAt = scheduled ? timestampMilliseconds(decodeHistoryEvent(scheduled).eventTime) : task.availableAt ?? now;
+    const scheduledAt = schedule ? timestampMilliseconds(schedule.eventTime) : task.availableAt ?? now;
     const currentAttemptScheduledTime = previousExecution?.nextAttemptScheduleTime ?? task.availableAt ?? scheduledAt;
     const timeoutTasks: NewTask[] = [];
     const startToCloseMs = durationMilliseconds(options?.startToCloseTimeout);
@@ -404,16 +410,19 @@ export class ActivityTasks {
     leased: { task: LeasedTask; workflow: WorkflowRecord; eventId: number },
     namespaceName: string,
   ): Promise<Record<string, unknown>> {
-    const history = await this.host.asyncStore.listHistory(leased.task);
-    const scheduledEvent = history.find(data => historyEventId(data) === leased.task.scheduledEventId);
-    const startedEvent = history.find(data => historyEventId(data) === leased.eventId);
-    const attrs = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+    const history = await this.host.workflowTaskHistoryView(leased.task);
+    const scheduledEvent = activityScheduledEvent(history, leased.task.scheduledEventId);
+    const schedule = scheduledEvent ? decodeHistoryEvent(scheduledEvent) : undefined;
+    const attrs = schedule?.activityTaskScheduledEventAttributes;
     const options = attrs
       ? await this.host.activityOptionsForAsync(leased.workflow, leased.task.scheduledEventId, attrs, history)
       : attrs;
-    const scheduledTime = scheduledEvent ? decodeHistoryEvent(scheduledEvent).eventTime : timestamp(leased.task.availableAt ?? Date.now());
+    const scheduledTime = schedule ? schedule.eventTime : timestamp(leased.task.availableAt ?? Date.now());
     const heartbeat = await this.host.asyncStore.getActivityHeartbeat(this.host.key(leased.workflow), leased.task.scheduledEventId);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(leased.workflow), leased.task.scheduledEventId);
+    // Deferred starts already carry the start time in execution state and have no History event yet.
+    const startedAt = executionState?.state === 'started' ? executionState.startedAt : undefined;
+    const startedEvent = startedAt === undefined ? history.find(data => historyEventId(data) === leased.eventId) : undefined;
     const propagatedNexusSerializationContext = leased.workflow.workflowType === standaloneActivityWorkflowType
       ? workflowStartedSerializationContext(history) : undefined;
     return {
@@ -429,9 +438,9 @@ export class ActivityTasks {
       input: attrs?.input,
       scheduledTime,
       currentAttemptScheduledTime: timestamp(executionState?.currentAttemptScheduledTime ??
-        (scheduledEvent ? timestampMilliseconds(decodeHistoryEvent(scheduledEvent).eventTime) : leased.task.availableAt ?? Date.now())),
-      startedTime: executionState?.state === 'started' && executionState.startedAt !== undefined
-        ? timestamp(executionState.startedAt)
+        (schedule ? timestampMilliseconds(schedule.eventTime) : leased.task.availableAt ?? Date.now())),
+      startedTime: startedAt !== undefined
+        ? timestamp(startedAt)
         : startedEvent ? decodeHistoryEvent(startedEvent).eventTime : timestamp(),
       attempt: Math.max(1, executionState?.attempt ?? 1),
       scheduleToCloseTimeout: options?.scheduleToCloseTimeout,
@@ -493,7 +502,7 @@ export class ActivityTasks {
       if (workflow.status !== 'running') return false;
       const store = this.host.requiredAsyncTaskStartTransaction(transaction);
       const history = await this.host.taskStartTransactionHistoryView(store, workflow);
-      const scheduled = history.find(data => historyEventId(data) === task.scheduledEventId);
+      const scheduled = activityScheduledEvent(history, task.scheduledEventId);
       const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
       if (!this.host.workerCanStartSessionActivity(workflow, history, attrs ?? {}, sessionInfo)) return false;
       return !await this.host.workflowRules.applyActivityStartRulesAsync(
@@ -524,7 +533,7 @@ export class ActivityTasks {
       async (task, workflow, transaction) => {
         const store = this.host.requiredAsyncTaskStartTransaction(transaction);
         const history = workflow ? await this.host.taskStartTransactionHistoryView(store, workflow) : await store.listHistory(task);
-        const scheduled = history.find(data => historyEventId(data) === task.scheduledEventId);
+        const scheduled = activityScheduledEvent(history, task.scheduledEventId);
         const attrs = scheduled ? eventAttributes(scheduled, 'activityTaskScheduledEventAttributes') : undefined;
         const options = attrs && workflow
           ? await this.host.activityOptionsForAsync(workflow, task.scheduledEventId, attrs, history, store)
@@ -677,16 +686,14 @@ export class ActivityTasks {
         workerPrincipal,
       );
     }
-    const history = await this.host.asyncStore.listHistory(task);
-    const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
+    const history = await this.host.workflowTaskHistoryView(task);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
-    const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(task.scheduledEventId) : undefined;
-    const legacyStartedIsCurrent = Boolean(legacyStarted && activityHistoryIndex.isAttemptRunning(task.scheduledEventId));
+    const legacyStarted = executionState ? undefined : runningLegacyActivityStart(history, task.scheduledEventId);
     const startedEvent = executionState?.state === 'started'
       ? this.activityStartedEventFromExecutionState(executionState, record.nextEventId)
       : undefined;
     const startedEventId = startedEvent ? record.nextEventId
-      : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
+      : legacyStarted ? historyEventId(legacyStarted) : 0;
     const eventId = record.nextEventId + (startedEvent ? 1 : 0);
     const event = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 'activityTaskCompletedEventAttributes', {
       result: request.result,
@@ -813,7 +820,6 @@ export class ActivityTasks {
         throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
       }
       const history = await this.host.asyncStore.listHistory(key);
-      const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
       const pendingActivity = (await this.host.pendingActivitiesAsync(history, key))
         .find(activity => String(activity.activityId ?? '') === activityId);
       if (!pendingActivity) {
@@ -838,11 +844,9 @@ export class ActivityTasks {
         { ...mutation, expectedStateTransitionCount: record.stateTransitionCount ?? 0 },
       );
       const executionState = await this.host.asyncStore.getActivityExecutionState(key, scheduledEventId);
-      const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(scheduledEventId) : undefined;
-      const legacyStartedIsCurrent = Boolean(legacyStarted &&
-        activityHistoryIndex.isAttemptRunning(scheduledEventId));
+      const legacyStarted = executionState ? undefined : runningLegacyActivityStart(history, scheduledEventId);
       if (outcome.kind === 'heartbeat') {
-        if (executionState?.state !== 'started' && !legacyStartedIsCurrent) {
+        if (executionState?.state !== 'started' && !legacyStarted) {
           throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
         }
         if (await this.activityPayloadExceedsLimit(record.namespaceId, outcome.details)) {
@@ -870,7 +874,7 @@ export class ActivityTasks {
           } : {}),
         });
         if (heartbeatResult === 'retry') continue;
-        const cancelRequested = activityHistoryIndex.hasCancelRequest(scheduledEventId);
+        const cancelRequested = Boolean(latestActivityCancelRequest(history, scheduledEventId));
         const activityReset = !cancelRequested && await this.host.asyncStore.hasActivityExecutionRequest(
           key, 'reset-pending', String(scheduledEventId),
         );
@@ -879,7 +883,8 @@ export class ActivityTasks {
           : Boolean((await this.host.asyncStore.getActivityPause(key, scheduledEventId))?.paused);
         return { cancelRequested, activityPaused, activityReset };
       }
-      const scheduled = activityHistoryIndex.scheduledAttributes(scheduledEventId);
+      const scheduledEvent = activityScheduledEvent(history, scheduledEventId);
+      const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
       const standalone = record.workflowType === standaloneActivityWorkflowType;
       const pause = outcome.kind === 'failed' && !standalone
         ? await this.host.asyncStore.getActivityPause(key, scheduledEventId) : undefined;
@@ -889,12 +894,13 @@ export class ActivityTasks {
         ? await this.normalizeActivityFailure(record.namespaceId, outcome.failure, outcome.lastHeartbeatDetails)
         : undefined;
       const failure = normalizedFailure?.failure;
-      const cancelRequested = activityHistoryIndex.hasCancelRequest(scheduledEventId);
+      const latestCancelRequestedEvent = latestActivityCancelRequest(history, scheduledEventId);
+      const cancelRequested = Boolean(latestCancelRequestedEvent);
       const resetAttemptCount = Boolean(pause?.resetAttempts);
       const attemptForRetry = resetAttemptCount ? 1
         : Math.max(1, Number(executionState?.attempt ?? pendingActivity.attempt ?? 1));
       const lastAttemptCompleteTime = Date.now();
-      const scheduleTime = activityHistoryIndex.scheduledAt(scheduledEventId) ?? record.startTime;
+      const scheduleTime = scheduledEvent ? activityScheduledAt(history, scheduledEvent) : record.startTime;
       const scheduleToCloseTimeout = durationMilliseconds(options?.scheduleToCloseTimeout);
       const retryExpirationTime = scheduleToCloseTimeout > 0 ? scheduleTime + scheduleToCloseTimeout : undefined;
       const retryPlan = normalizedFailure
@@ -910,7 +916,7 @@ export class ActivityTasks {
       // As in Temporal, completing an attempt that never started records a started event first.
       const startedEvent = executionState?.state === 'started'
         ? this.activityStartedEventFromExecutionState(executionState, record.nextEventId)
-        : legacyStartedIsCurrent || outcome.kind === 'canceled'
+        : legacyStarted || outcome.kind === 'canceled'
           ? undefined
           : historyEvent(record.nextEventId, EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED, 'activityTaskStartedEventAttributes', {
             scheduledEventId,
@@ -920,9 +926,8 @@ export class ActivityTasks {
             ...(executionState?.lastFailure ? { lastFailure: executionState.lastFailure } : {}),
           });
       const startedEventId = startedEvent ? record.nextEventId
-        : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
+        : legacyStarted ? historyEventId(legacyStarted) : 0;
       const eventId = record.nextEventId + (startedEvent ? 1 : 0);
-      const latestCancelRequestedEvent = activityHistoryIndex.latestActivityCancelRequestedEvent(scheduledEventId);
       const event = outcome.kind === 'failed'
         ? historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED,
           'activityTaskFailedEventAttributes', {
@@ -1068,8 +1073,7 @@ export class ActivityTasks {
       }
 
       if (outcome.kind === 'canceled') {
-        const hasCancelRequest = activityHistoryIndex.hasCancelRequest(scheduledEventId);
-        if (!hasCancelRequest) {
+        if (!cancelRequested) {
           const pendingReset = await this.host.asyncStore.getActivityExecutionRequestData(
             key, 'reset-pending', String(scheduledEventId),
           );
@@ -1109,7 +1113,7 @@ export class ActivityTasks {
 
         const pause = standalone ? undefined : await this.host.asyncStore.getActivityPause(key, scheduledEventId);
         const startedAt = executionState?.state === 'started' ? executionState.startedAt ?? 0 : 0;
-        if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt && !hasCancelRequest) {
+        if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt && !cancelRequested) {
           const nextAttemptScheduledAt = Date.now();
           const options = scheduled
             ? await this.host.activityOptionsForAsync(record, scheduledEventId, scheduled, history)
@@ -1264,7 +1268,6 @@ export class ActivityTasks {
     const failure = normalized.failure;
     const lastHeartbeatDetails = normalized.lastHeartbeatDetails;
     const history = await this.host.asyncStore.listHistory(task);
-    const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
     if (lastHeartbeatDetails) {
       const details = temporal.api.common.v1.Payloads.encode(
         temporal.api.common.v1.Payloads.create(lastHeartbeatDetails),
@@ -1273,11 +1276,10 @@ export class ActivityTasks {
         throw new RpcError(status.NOT_FOUND, 'Activity task token was completed by another worker');
       }
     }
-    const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
+    const scheduledEvent = activityScheduledEvent(history, task.scheduledEventId);
     const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
-    const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(task.scheduledEventId) : undefined;
-    const legacyStartedIsCurrent = Boolean(legacyStarted && activityHistoryIndex.isAttemptRunning(task.scheduledEventId));
+    const legacyStarted = executionState ? undefined : runningLegacyActivityStart(history, task.scheduledEventId);
     const options = scheduled
       ? await this.host.activityOptionsForAsync(record, task.scheduledEventId, scheduled, history)
       : undefined;
@@ -1287,8 +1289,8 @@ export class ActivityTasks {
       (await this.host.asyncStore.getActivityPause(this.host.key(record), task.scheduledEventId))?.resetAttempts,
     );
     const attemptForRetry = resetAttemptCount ? 1 : Math.max(1, executionState?.attempt ?? task.attempt);
-    const cancelRequested = activityHistoryIndex.hasCancelRequest(task.scheduledEventId);
-    const scheduleTime = activityHistoryIndex.scheduledAt(task.scheduledEventId) ?? record.startTime;
+    const cancelRequested = Boolean(latestActivityCancelRequest(history, task.scheduledEventId));
+    const scheduleTime = scheduledEvent ? activityScheduledAt(history, scheduledEvent) : record.startTime;
     const scheduleToCloseTimeout = durationMilliseconds(options?.scheduleToCloseTimeout);
     const retryExpirationTime = scheduleToCloseTimeout > 0 ? scheduleTime + scheduleToCloseTimeout : undefined;
     const lastAttemptCompleteTime = Date.now();
@@ -1305,7 +1307,7 @@ export class ActivityTasks {
       ? this.activityStartedEventFromExecutionState(executionState, record.nextEventId)
       : undefined;
     const startedEventId = startedEvent ? record.nextEventId
-      : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
+      : legacyStarted ? historyEventId(legacyStarted) : 0;
     const eventId = record.nextEventId + (startedEvent ? 1 : 0);
     const event = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED, 'activityTaskFailedEventAttributes', {
       failure,
@@ -1551,17 +1553,15 @@ export class ActivityTasks {
       );
     }
     const history = await this.host.asyncStore.listHistory(task);
-    const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
     const executionState = await this.host.asyncStore.getActivityExecutionState(this.host.key(record), task.scheduledEventId);
-    const legacyStarted = !executionState ? activityHistoryIndex.latestActivityStart(task.scheduledEventId) : undefined;
-    const legacyStartedIsCurrent = Boolean(legacyStarted && activityHistoryIndex.isAttemptRunning(task.scheduledEventId));
+    const legacyStarted = executionState ? undefined : runningLegacyActivityStart(history, task.scheduledEventId);
     const startedEvent = executionState?.state === 'started'
       ? this.activityStartedEventFromExecutionState(executionState, record.nextEventId)
       : undefined;
     const startedEventId = startedEvent ? record.nextEventId
-      : legacyStartedIsCurrent ? historyEventId(legacyStarted!) : 0;
+      : legacyStarted ? historyEventId(legacyStarted) : 0;
     const eventId = record.nextEventId + (startedEvent ? 1 : 0);
-    const latestCancelRequested = activityHistoryIndex.latestActivityCancelRequestedEvent(task.scheduledEventId);
+    const latestCancelRequested = latestActivityCancelRequest(history, task.scheduledEventId);
     const event = historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED, 'activityTaskCanceledEventAttributes', {
       details: request.details,
       latestCancelRequestedEventId: latestCancelRequested ? historyEventId(latestCancelRequested) : 0,
@@ -1571,7 +1571,7 @@ export class ActivityTasks {
       workerVersion: request.workerVersion,
     });
     const standalone = record.workflowType === standaloneActivityWorkflowType;
-    if (!activityHistoryIndex.hasCancelRequest(task.scheduledEventId)) {
+    if (!latestCancelRequested) {
       const pendingReset = await this.host.asyncStore.getActivityExecutionRequestData(
         this.host.key(record), 'reset-pending', String(task.scheduledEventId),
       );
@@ -1611,8 +1611,7 @@ export class ActivityTasks {
     }
     const pause = !standalone ? await this.host.asyncStore.getActivityPause(this.host.key(record), task.scheduledEventId) : undefined;
     const startedAt = executionState?.state === 'started' ? executionState.startedAt ?? 0 : 0;
-    if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt &&
-      !activityHistoryIndex.hasCancelRequest(task.scheduledEventId)) {
+    if (pause && pause.pausedAt > 0 && pause.pausedAt >= startedAt && !latestCancelRequested) {
       const nextAttemptScheduledAt = Date.now();
       const nextTask: NewTask = {
         ...this.host.key(record),
@@ -1622,7 +1621,7 @@ export class ActivityTasks {
         availableAt: nextAttemptScheduledAt,
         attempt: pause.resetAttempts ? 0 : Math.max(0, (executionState?.attempt ?? task.attempt) - 1),
       };
-      const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
+      const scheduledEvent = activityScheduledEvent(history, task.scheduledEventId);
       const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
       const activityExecutionStateUpdate: ActivityExecutionStateRecord = {
         ...this.host.key(record),
@@ -1781,10 +1780,10 @@ export class ActivityTasks {
         );
         return { cancelRequested: true, activityPaused: false, activityReset: false };
       }
-      const history = await this.host.asyncStore.listHistory(task);
-      const activityHistoryIndex = new WorkflowActivityHistoryIndex(history);
-      const scheduledEvent = activityHistoryIndex.scheduledEvent(task.scheduledEventId);
+      const history = await this.host.workflowTaskHistoryView(task);
+      const scheduledEvent = activityScheduledEvent(history, task.scheduledEventId);
       const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
+      const cancelRequested = Boolean(latestActivityCancelRequest(history, task.scheduledEventId));
       const details = temporal.api.common.v1.Payloads.encode(
         temporal.api.common.v1.Payloads.create(request.details ?? { payloads: [] }),
       ).finish();
@@ -1810,7 +1809,6 @@ export class ActivityTasks {
           });
         }
       }
-      const cancelRequested = activityHistoryIndex.hasCancelRequest(task.scheduledEventId);
       const activityReset = !cancelRequested &&
         await this.host.asyncStore.hasActivityExecutionRequest(this.host.key(record), 'reset-pending', String(task.scheduledEventId));
       const activityPaused = record.workflowType === standaloneActivityWorkflowType
