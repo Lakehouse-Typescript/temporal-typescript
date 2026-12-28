@@ -37,6 +37,7 @@
     "!dist/**/*.map",
     "docs/",
     "README.md",
+    "FEATURES.md",
     "LICENSE"
   ],
   "engines": {
@@ -99,7 +100,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/temporal-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/temporal-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/temporal-typescript/issues"
   },
