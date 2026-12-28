@@ -1,7 +1,7 @@
 /**
  * Run with node --import tsx bench/activity-heartbeat-scaling.ts [samples].
  * Keep an activity running while other activities finish. Seed their History
- * outside the timed loop, then send heartbeats by token and by ID over loopback gRPC.
+ * outside the timed loop, then send heartbeats and describe the workflow over loopback gRPC.
  */
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -26,6 +26,7 @@ await withDriver(namespace, async driver => {
   const methods = [
     ['recordActivityTaskHeartbeat', { taskToken: task.taskToken }],
     ['recordActivityTaskHeartbeatById', { workflowId, runId, activityId: task.activityId }],
+    ['describeWorkflowExecution', { execution: { workflowId, runId } }],
   ] as const;
   let seeded = 0;
   let heartbeats = 0;
@@ -46,11 +47,18 @@ await withDriver(namespace, async driver => {
     for (const [method, target] of methods) {
       const times: number[] = [];
       for (let i = -warmup; i < samples; i++) {
-        const request = { ...target, details: jsonPayloads(++heartbeats) };
+        const request = method === 'describeWorkflowExecution' ? target : { ...target, details: jsonPayloads(++heartbeats) };
         const start = performance.now();
         const result = await driver.rpc(method, request);
         if (i >= 0) times.push(performance.now() - start);
-        assert.equal(result.cancelRequested, false);
+        if (method === 'describeWorkflowExecution') {
+          assert.equal(Number(result.workflowExecutionInfo.historyLength), next + events.length - 1);
+          assert.equal(result.pendingActivities.length, 1);
+          assert.equal(result.pendingActivities[0].activityId, 'running');
+          assert.deepEqual(decodePayloads(result.pendingActivities[0].heartbeatDetails), [heartbeats]);
+        } else {
+          assert.equal(result.cancelRequested, false);
+        }
       }
       const saved = store.getActivityHeartbeat(key, Number(task.scheduledEventId));
       assert.ok(saved);

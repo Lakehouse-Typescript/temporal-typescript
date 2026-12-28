@@ -819,8 +819,8 @@ export class ActivityTasks {
       if (!record || !isOpenWorkflow(record.status)) {
         throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
       }
-      const history = await this.host.asyncStore.listHistory(key);
-      const pendingActivity = (await this.host.pendingActivitiesAsync(history, key))
+      const historyView = await this.host.workflowTaskHistoryView(key);
+      const pendingActivity = (await this.host.pendingActivitiesAsync(historyView, key))
         .find(activity => String(activity.activityId ?? '') === activityId);
       if (!pendingActivity) {
         throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
@@ -844,7 +844,7 @@ export class ActivityTasks {
         { ...mutation, expectedStateTransitionCount: record.stateTransitionCount ?? 0 },
       );
       const executionState = await this.host.asyncStore.getActivityExecutionState(key, scheduledEventId);
-      const legacyStarted = executionState ? undefined : runningLegacyActivityStart(history, scheduledEventId);
+      const legacyStarted = executionState ? undefined : runningLegacyActivityStart(historyView, scheduledEventId);
       if (outcome.kind === 'heartbeat') {
         if (executionState?.state !== 'started' && !legacyStarted) {
           throw new RpcError(status.NOT_FOUND, `Running activity ${activityId} was not found`);
@@ -874,7 +874,7 @@ export class ActivityTasks {
           } : {}),
         });
         if (heartbeatResult === 'retry') continue;
-        const cancelRequested = Boolean(latestActivityCancelRequest(history, scheduledEventId));
+        const cancelRequested = Boolean(latestActivityCancelRequest(historyView, scheduledEventId));
         const activityReset = !cancelRequested && await this.host.asyncStore.hasActivityExecutionRequest(
           key, 'reset-pending', String(scheduledEventId),
         );
@@ -883,6 +883,7 @@ export class ActivityTasks {
           : Boolean((await this.host.asyncStore.getActivityPause(key, scheduledEventId))?.paused);
         return { cancelRequested, activityPaused, activityReset };
       }
+      const history = [...historyView];
       const scheduledEvent = activityScheduledEvent(history, scheduledEventId);
       const scheduled = scheduledEvent ? eventAttributes(scheduledEvent, 'activityTaskScheduledEventAttributes') : undefined;
       const standalone = record.workflowType === standaloneActivityWorkflowType;

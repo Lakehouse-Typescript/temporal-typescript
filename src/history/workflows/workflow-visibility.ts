@@ -92,7 +92,7 @@ export type WorkflowVisibilityHost = Pick<WorkflowServiceHost,
   | 'historyPageMaxEvents' | 'key' | 'nexusCircuitBreaker' | 'pendingActivitiesAsync'
   | 'pendingChildExecutions' | 'requireNamespaceByIdAsync' | 'resolveExecutionAsync'
   | 'searchAttributeValueSizeLimitForNamespace'
-  | 'visibilityReader' | 'workflowExecutionVersioningInfo'
+  | 'visibilityReader' | 'workflowExecutionVersioningInfo' | 'workflowTaskHistoryView'
 >;
 
 /** temporal.server.api.adminservice.v1.ListExecutionsRequest (CountExecutionsRequest has no paging fields). */
@@ -119,6 +119,23 @@ function executionFilterTimestampMilliseconds(value: unknown, field: string): nu
   return timestampValue.seconds * 1_000 + timestampValue.nanos / 1_000_000;
 }
 
+// Activity details use the full History separately. These high-volume events cannot affect any of
+// the remaining Describe fields, so discard them once before the workflow, child and Nexus scans.
+const ignoredWorkflowInfoEvents = new Set<number>([
+  EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+  EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+  EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+  EventType.EVENT_TYPE_MARKER_RECORDED,
+  EventType.EVENT_TYPE_TIMER_STARTED,
+  EventType.EVENT_TYPE_TIMER_FIRED,
+  EventType.EVENT_TYPE_TIMER_CANCELED,
+]);
+
 export class WorkflowVisibility {
   constructor(private readonly host: WorkflowVisibilityHost) {}
 
@@ -126,15 +143,16 @@ export class WorkflowVisibility {
     assertRunIdFormat(request.execution?.runId);
     const { record } = await this.host.resolveExecutionAsync(request);
     const key = this.host.key(record);
-    const [history, namespace] = await Promise.all([
-      this.host.asyncStore.listHistory(key),
+    const [fullHistory, namespace] = await Promise.all([
+      this.host.workflowTaskHistoryView(key),
       this.host.requireNamespaceByIdAsync(record.namespaceId),
     ]);
+    const history = fullHistory.filter(data => !ignoredWorkflowInfoEvents.has(historyEventType(data)));
     const maximumSearchAttributeValueSizeBytes = this.host.searchAttributeValueSizeLimitForNamespace(namespace.name);
     const maximumAutoResetPoints = this.host.autoResetPointsLimitForNamespace(namespace.name);
     const startedEvent = history.find(data => historyEventId(data) === 1);
     const started = startedEvent ? eventAttributes(startedEvent, 'workflowExecutionStartedEventAttributes') : undefined;
-    const pendingPromise = this.host.pendingActivitiesAsync(history, key, undefined, true);
+    const pendingPromise = this.host.pendingActivitiesAsync(fullHistory, key, undefined, true);
     const pendingNexusOperationsPromise = this.pendingNexusOperations(history, key);
     const callbacksPromise = this.host.callbacks.workflowCallbackInfosAsync(key);
     const autoResetPoints = workflowAutoResetPointsFromHistory(
@@ -153,6 +171,7 @@ export class WorkflowVisibility {
       isOpenWorkflow(record.status) ? this.host.asyncStore.listBufferedWorkflowEvents(key) : [],
     ]);
     const requestIdInfos = this.requestIdInfos(record, history, bufferedEvents);
+    const historyWithBuffered = bufferedEvents.length ? history.concat(bufferedEvents) : history;
     return {
       executionConfig: {
         taskQueue: { name: record.taskQueue, kind: temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
@@ -168,7 +187,7 @@ export class WorkflowVisibility {
         closeTime: record.closeTime ? timestamp(record.closeTime) : undefined,
         status: workflowStatus(record.status),
         historyLength: record.nextEventId - 1,
-        historySizeBytes: record.historySizeBytes ?? history.reduce((size, event) => size + event.byteLength, 0),
+        historySizeBytes: record.historySizeBytes ?? fullHistory.reduce((size, event) => size + event.byteLength, 0),
         ...(record.stateTransitionCount === undefined ? {} : { stateTransitionCount: record.stateTransitionCount }),
         taskQueue: record.taskQueue,
         // As in Temporal: the start time plus the first workflow task backoff (start delay, cron, retry).
@@ -190,7 +209,7 @@ export class WorkflowVisibility {
         priority: workflowPriorityFromHistory(history),
       },
       pendingActivities: pending,
-      pendingChildren: this.host.pendingChildExecutions(bufferedEvents.length ? history.concat(bufferedEvents) : history),
+      pendingChildren: this.host.pendingChildExecutions(historyWithBuffered),
       pendingWorkflowTask: taskState === 'none' ? undefined : {
         state: taskState === 'started' ? 2 : 1,
         scheduledEventId: lastScheduled ? historyEventId(lastScheduled) : 0,
@@ -207,7 +226,7 @@ export class WorkflowVisibility {
       pendingNexusOperations,
       workflowExtendedInfo: {
         ...this.workflowLifetimeInfo(record, startedEvent),
-        cancelRequested: [...history, ...bufferedEvents]
+        cancelRequested: historyWithBuffered
           .some(data => historyEventType(data) === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED),
         requestIdInfos,
         ...(pauseInfo ? { pauseInfo } : {}),

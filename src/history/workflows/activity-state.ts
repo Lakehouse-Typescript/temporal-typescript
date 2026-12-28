@@ -3,9 +3,8 @@
  * requests, effective activity options, retry delays and plans, worker-command tasks for activities, pending
  * activity views, and workflow rules applied to activities.
  *
- * State: owns none. Everything it reads or mutates lives on TemporalWorkflowService and is reached through the host
- * (see WorkflowServiceHost); calls to other components also go through the host, i.e. through the service's
- * delegating methods.
+ * State: retains only a projection of each frozen History view while it is reachable. Pauses, buffered events
+ * and execution state are read through the host on every request.
  *
  * Ordering: helpers that take a task-start transaction read through it, so a task start sees its own commit's
  * activity state.
@@ -32,6 +31,7 @@ import {
   durationMilliseconds,
   eventAttributes,
   EventType,
+  historyEventHeader,
   historyEventId,
   timestamp,
 } from '../events.js';
@@ -107,7 +107,15 @@ export type ActivityStateHost = Pick<WorkflowServiceHost,
   | 'workflowTaskCompletionPaginationConfigProvider'
 >;
 
+interface PendingActivityHistory {
+  readonly scheduledEventIds: readonly number[];
+  readonly events: readonly Uint8Array[];
+  readonly workflowTaskFailures: readonly Uint8Array[];
+}
+
 export class ActivityState {
+  private readonly pendingByHistory = new WeakMap<readonly Uint8Array[], PendingActivityHistory>();
+
   constructor(private readonly host: ActivityStateHost) {}
 
   retainedActivityExecutionState(
@@ -450,14 +458,15 @@ export class ActivityState {
     key?: WorkflowKey,
     transaction?: TaskStartTransactionContext,
   ): Record<string, unknown>[] {
+    const pending = key ? this.pendingActivityHistory(history) : undefined;
     const pauses = new Map<number, ActivityPauseRecord>();
-    if (key) {
-      for (const scheduledEventId of this.pendingActivityPauseLookupIds(history)) {
+    if (key && pending) {
+      for (const scheduledEventId of pending.scheduledEventIds) {
         const pause = this.host.requiredTaskStartTransaction(transaction).getActivityPause(key, scheduledEventId);
         if (pause) pauses.set(scheduledEventId, pause);
       }
     }
-    const activities = this.pendingActivitiesWithPauses(history, key, pauses);
+    const activities = this.pendingActivitiesWithPauses(pending?.events ?? history, key, pauses);
     if (key && transaction) {
       for (const activity of activities) {
         const scheduledEventId = Number(activity.scheduledEventId ?? 0);
@@ -473,14 +482,14 @@ export class ActivityState {
   }
 
   async pendingActivitiesAsync(
-    history: Uint8Array[],
+    history: readonly Uint8Array[],
     key?: WorkflowKey,
     transaction?: AsyncTaskStartTransactionContext,
     includeDetails = false,
   ): Promise<Record<string, unknown>[]> {
     const store = transaction ?? this.host.asyncStore;
-    const scheduledEventIds = key ? this.pendingActivityPauseLookupIds(history) : [];
-    const pauseRows = await mapLimit(scheduledEventIds, activityStateReadConcurrency, async scheduledEventId => {
+    const pending = key ? this.pendingActivityHistory(history) : undefined;
+    const pauseRows = await mapLimit(pending?.scheduledEventIds ?? [], activityStateReadConcurrency, async scheduledEventId => {
       const pause = await store.getActivityPause(key!, scheduledEventId);
       return pause ? [scheduledEventId, pause] as const : undefined;
     });
@@ -488,7 +497,7 @@ export class ActivityState {
       (entry): entry is readonly [number, ActivityPauseRecord] => entry !== undefined,
     ));
     const scheduledEventsById = includeDetails && key ? new Map<number, Uint8Array>() : undefined;
-    let activities = this.pendingActivitiesWithPauses(history, key, pauses, scheduledEventsById);
+    let activities = this.pendingActivitiesWithPauses(pending?.events ?? history, key, pauses, scheduledEventsById);
     if (key && !transaction && activities.length > 0) {
       // An activity that closed while a workflow task runs is no longer pending, though its close is still buffered.
       const closed = closedActivityScheduledEventIds(await this.host.asyncStore.listBufferedWorkflowEvents(key));
@@ -530,7 +539,8 @@ export class ActivityState {
                   ? Promise.resolve(undefined)
                   : this.host.asyncStore.getTaskState(key, scheduledEventId, 'activity'),
               ]);
-              const scheduledAt = activityScheduledAt(history, scheduledEvent);
+              // Only a workflow task failure can carry a reset. Avoid rescanning the whole run per activity.
+              const scheduledAt = activityScheduledAt(pending?.workflowTaskFailures ?? history, scheduledEvent);
               const scheduleToCloseMs = durationMilliseconds(options.scheduleToCloseTimeout);
               const state = statesById.get(scheduledEventId);
               const priority = options.priority ?? scheduled.priority;
@@ -635,33 +645,49 @@ export class ActivityState {
     };
   }
 
-  private pendingActivityPauseLookupIds(history: Uint8Array[]): number[] {
-    const pendingIds = new Set<number>();
-    const canceledIds = new Set<number>();
+  /**
+   * Group attempts by schedule, not activity ID (which can be reused). A terminal outcome discards the
+   * whole group. Cancellation can be caused by a pause, so replay it with the current pause record.
+   * A frozen History view is replaced on append. Transaction-local mutable arrays must be scanned anew.
+   */
+  private pendingActivityHistory(history: readonly Uint8Array[]): PendingActivityHistory {
+    const cached = this.pendingByHistory.get(history);
+    if (cached) return cached;
+    const bySchedule = new Map<number, Uint8Array[]>();
+    const workflowTaskFailures: Uint8Array[] = [];
     for (const data of history) {
-      const eventType = historyEventType(data);
-      if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
-        pendingIds.add(historyEventId(data));
-        continue;
+      const { eventType, eventId } = historyEventHeader(data);
+      if (eventType === EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED) {
+        workflowTaskFailures.push(data);
+      } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
+        bySchedule.set(eventId, [data]);
+      } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED ||
+        eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED) {
+        const attrs = eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED
+          ? eventAttributes(data, 'activityTaskStartedEventAttributes')
+          : eventAttributes(data, 'activityTaskCancelRequestedEventAttributes');
+        bySchedule.get(Number(attrs?.scheduledEventId ?? 0))?.push(data);
+      } else if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED ||
+        eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
+        eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT ||
+        eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED) {
+        const attrs = activityOutcomeAttributes(data);
+        const id = Number(attrs?.scheduledEventId ?? 0);
+        if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED ||
+          attrs?.retryState === RetryState.RETRY_STATE_IN_PROGRESS) {
+          bySchedule.get(id)?.push(data);
+        } else {
+          bySchedule.delete(id);
+        }
       }
-      if (eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED &&
-        eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED &&
-        eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT &&
-        eventType !== EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED) continue;
-      const attrs = activityOutcomeAttributes(data);
-      const scheduledEventId = Number(attrs?.scheduledEventId ?? 0);
-      if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED && scheduledEventId > 0) {
-        canceledIds.add(scheduledEventId);
-      }
-      if ((eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
-        eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) &&
-        Number(attrs?.retryState ?? RetryState.RETRY_STATE_UNSPECIFIED) === RetryState.RETRY_STATE_IN_PROGRESS) {
-        continue;
-      }
-      pendingIds.delete(scheduledEventId);
     }
-    for (const scheduledEventId of canceledIds) pendingIds.add(scheduledEventId);
-    return [...pendingIds];
+    const pending = {
+      scheduledEventIds: [...bySchedule.keys()],
+      events: [...bySchedule.values()].flat(),
+      workflowTaskFailures,
+    };
+    if (Object.isFrozen(history)) this.pendingByHistory.set(history, pending);
+    return pending;
   }
 
   pendingActivitiesWithPauses(

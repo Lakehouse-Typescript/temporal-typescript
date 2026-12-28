@@ -2427,7 +2427,7 @@ export class TemporalWorkflowService {
   }
 
   private pendingActivitiesAsync(
-    history: Uint8Array[],
+    history: readonly Uint8Array[],
     key?: WorkflowKey,
     transaction?: AsyncTaskStartTransactionContext,
     includeDetails = false,
