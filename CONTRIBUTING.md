@@ -16,7 +16,7 @@ TEMPORAL_TEST_POSTGRES_URL=... TEMPORAL_TEST_MYSQL_URL=... npm run test:database
 ## Expectations
 
 - **Cover every bug fix with a regression test.** Before committing, verify locally that the test reproduces the bug on the previous code and passes with the fix. For races, use the in-process harness in `test/support/in-process-service.ts` to force the interleaving instead of relying on timing.
-- **Behavior visible to SDKs must match Temporal.** Where it intentionally differs, document the behavior in the README’s [support matrix](README.md#support-matrix).
+- **Behavior visible to SDKs must match Temporal.** Where it intentionally differs, document the behavior in the [support matrix](docs/usage.md#support-matrix).
 - **One transaction per state change.** Commit history events, workflow state, and the tasks they create together in one store call.
 - **Make retries traceable.** Log each background error with the namespace, workflow ID, run ID and event ID. Leave the task available for retry.
 - **Configuration is validated at startup.** Apply defaults to omitted variables only. Stop startup with a message naming each malformed variable.
