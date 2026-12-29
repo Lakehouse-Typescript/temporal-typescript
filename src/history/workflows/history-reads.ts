@@ -156,77 +156,45 @@ export class HistoryReads {
     const reverseCursorBeforeEventId = reverseToken?.beforeEventId;
     const offset = forwardToken?.offset ?? 0;
     const pageSize = boundedPageSize(request.maximumPageSize, 1_000, 10_000, 'maximumPageSize');
-    const storagePaged = !reverse && filterType !== 2;
-    const storageReversePaged = reverse && filterType !== 2;
-    const reverseBeforeEventId = reverseCursorBeforeEventId ?? (storageReversePaged
-      ? Math.max(1, initialRecord.nextEventId - offset)
-      : undefined);
-    const storageCloseEvent = filterType === 2;
-    const filteredHistory = async (): Promise<Uint8Array[]> => {
-      const events = archivedHistoryArchiver
-        ? (await archivedHistoryArchiver.get(key))?.events ?? []
-        : await this.host.asyncStore.listHistory(key);
-      const filtered = filterType === 2
-        ? events.filter(event => terminalEvents.has(historyEventType(event)))
-        : events;
-      const ordered = reverse ? [...filtered].reverse() : filtered;
-      return reverseBeforeEventId === undefined
-        ? ordered
-        : ordered.filter(event => historyEventId(event) < reverseBeforeEventId);
-    };
-    let historyChangeVersion = await this.host.asyncStore.getWorkflowHistoryChangeVersion(key);
-    let ordered: Uint8Array[] = [];
+    const closeOnly = filterType === 2;
+    const storagePaged = !reverse && !closeOnly;
+    const reverseBeforeEventId = reverseCursorBeforeEventId ?? Math.max(1, initialRecord.nextEventId);
+    const watch = request.waitNewEvent && !reverse && isOpenWorkflow(record.status) && !archivedHistoryArchiver;
+    let historyChangeVersion = watch ? await this.host.asyncStore.getWorkflowHistoryChangeVersion(key) : undefined;
     let pageData: Uint8Array[] = [];
-    let totalEvents = 0;
-    let hasEventsAfterOffset = false;
     let hasMore = false;
     const readHistoryPage = async (): Promise<void> => {
-      if (storagePaged) {
-        const fetchCount = Math.min(pageSize, this.host.historyPageMaxEvents) + 1;
-        ordered = archivedHistoryArchiver
-          ? await archivedHistoryPage(archivedHistoryArchiver, key, offset, fetchCount)
-          : await this.host.asyncStore.listHistoryPage(key, offset, fetchCount);
-        pageData = this.boundedHistoryPage(ordered, 0, pageSize);
-        hasEventsAfterOffset = ordered.length > 0;
-        hasMore = ordered.length > pageData.length;
+      if (closeOnly) {
+        // A forward cursor is an event ID in the full History, even when a client switches to CLOSE_EVENT.
+        // Applying the offset to a one-element filtered array would hide the result after the first page.
+        const lastEventId = record.nextEventId - 1;
+        const lastEvent = !isOpenWorkflow(record.status) && lastEventId > offset &&
+          (!reverse || lastEventId < reverseBeforeEventId)
+          ? archivedHistoryArchiver
+            ? (await archivedHistoryPageReverse(archivedHistoryArchiver, key, lastEventId + 1, 1))[0]
+            : await this.host.asyncStore.getHistoryEvent(key, lastEventId)
+          : undefined;
+        pageData = lastEvent && terminalEvents.has(historyEventType(lastEvent)) ? [lastEvent] : [];
         return;
       }
-      if (storageReversePaged && reverseBeforeEventId !== undefined) {
-        const fetchCount = Math.min(pageSize, this.host.historyPageMaxEvents) + 1;
+      const fetchCount = Math.min(pageSize, this.host.historyPageMaxEvents) + 1;
+      let ordered: Uint8Array[];
+      if (reverse) {
         ordered = archivedHistoryArchiver
           ? await archivedHistoryPageReverse(archivedHistoryArchiver, key, reverseBeforeEventId, fetchCount)
           : await this.host.asyncStore.listHistoryPageReverse(key, reverseBeforeEventId, fetchCount);
-        pageData = this.boundedHistoryPage(ordered, 0, pageSize);
-        hasEventsAfterOffset = ordered.length > 0;
-        hasMore = ordered.length > pageData.length;
-        return;
-      }
-      if (storageCloseEvent) {
-        ordered = [];
-        if (!isOpenWorkflow(record.status)) {
-          const lastEventId = Math.max(0, record.nextEventId - 1);
-          const lastEvent = lastEventId > 0
-            ? archivedHistoryArchiver
-              ? (await archivedHistoryPageReverse(archivedHistoryArchiver, key, lastEventId + 1, 1))[0]
-              : await this.host.asyncStore.getHistoryEvent(key, lastEventId)
-            : undefined;
-          if (lastEvent && terminalEvents.has(historyEventType(lastEvent)) &&
-            (reverseBeforeEventId === undefined || historyEventId(lastEvent) < reverseBeforeEventId)) {
-            ordered = [lastEvent];
-          }
-        }
       } else {
-        ordered = await filteredHistory();
+        ordered = archivedHistoryArchiver
+          ? await archivedHistoryPage(archivedHistoryArchiver, key, offset, fetchCount)
+          : await this.host.asyncStore.listHistoryPage(key, offset, fetchCount);
       }
-      totalEvents = ordered.length;
-      pageData = this.boundedHistoryPage(ordered, offset, pageSize);
-      hasEventsAfterOffset = offset < totalEvents;
-      hasMore = offset + pageData.length < ordered.length;
+      pageData = this.boundedHistoryPage(ordered, 0, pageSize);
+      hasMore = ordered.length > pageData.length;
     };
     await readHistoryPage();
-    if (request.waitNewEvent && !reverse && !hasEventsAfterOffset && isOpenWorkflow(record.status)) {
+    if (historyChangeVersion !== undefined && !pageData.length) {
       const deadline = monotonicNow() + this.host.pollTimeoutMs;
-      while (!signal?.aborted && monotonicNow() < deadline && !hasEventsAfterOffset && isOpenWorkflow(record.status)) {
+      while (!signal?.aborted && monotonicNow() < deadline && !pageData.length && isOpenWorkflow(record.status)) {
         await this.host.asyncStore.waitForWorkflowHistoryChange(key, historyChangeVersion,
           Math.min(1_000, deadline - monotonicNow()), signal);
         if (signal?.aborted) break;
@@ -237,7 +205,7 @@ export class HistoryReads {
         await readHistoryPage();
       }
     }
-    if (storagePaged && !archivedHistoryArchiver && !hasMore) {
+    if (storagePaged && !archivedHistoryArchiver && !hasMore && isOpenWorkflow(record.status)) {
       // History can advance while the final page is being read. Refresh before adding transient tasks so a
       // committed event cannot be replaced by an older transient event with the same ID.
       const refreshRecord = async (): Promise<void> => {
@@ -262,7 +230,7 @@ export class HistoryReads {
       }
     }
     // Transient events are included only on the last page and do not advance the persisted-history cursor.
-    const suffix = includeTransient && !reverse && filterType !== 2 && !hasMore && !archivedHistoryArchiver
+    const suffix = includeTransient && storagePaged && !hasMore && !archivedHistoryArchiver
       ? await this.transientTaskHistory(record, pageData.at(-1)) : [];
     const expectedSuffixId = offset + pageData.length + 1;
     const validSuffix = suffix.length > 0 && historyEventId(suffix[0]!) === expectedSuffixId &&
@@ -288,7 +256,7 @@ export class HistoryReads {
       let startedEvent = pageData.find(data => historyEventId(data) === 1);
       if (!startedEvent) {
         startedEvent = archivedHistoryArchiver
-          ? (await archivedHistoryArchiver.get(key))?.events.find(data => historyEventId(data) === 1)
+          ? (await archivedHistoryPage(archivedHistoryArchiver, key, 0, 1))[0]
           : await this.host.asyncStore.getHistoryEvent(key, 1);
       }
       if (startedEvent) propagatedNexusSerializationContext = workflowStartedSerializationContext([startedEvent]);

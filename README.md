@@ -1,31 +1,36 @@
-# Temporal TypeScript — Durable workflow server for Node.js
+# Temporal TypeScript
 
-Run a Temporal-compatible server with persistent workflow history and task delivery. Connect Temporal SDK clients and workers over gRPC. Start with SQLite and choose a shared store for multi-host deployments.
+Run a Temporal-compatible server in Node.js. Your SDK clients start workflows and workers pick up tasks over gRPC. The server saves workflow history in SQLite locally or in a shared database across hosts.
 
 Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npmjs.com/package/temporal-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Storage and deployment guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From a fresh directory, install and start the server.
+Install the CLI, then run `temporal` in a fresh directory. The server creates `temporal.sqlite` there to keep your workflow history.
 
 ```sh
 npm install --global temporal-typescript
 temporal
 ```
 
-In a second terminal, check readiness.
+In a second terminal, check that the server is ready.
 
 ```sh
 curl --fail http://127.0.0.1:7260/healthz
 ```
 
-When the response is `{"status":"SERVING"}`, point a Temporal SDK worker at `127.0.0.1:7233` in the `default` namespace. REST and Nexus HTTP requests use `127.0.0.1:7243`.
+When the health check returns `{"status":"SERVING"}`, connect your client or worker.
 
-Press Ctrl+C to stop the service. Start it in the same directory to resume from `temporal.sqlite`. Run `temporal --help` for configuration options.
+| Connection | Local address |
+| --- | --- |
+| Temporal SDK over gRPC | `127.0.0.1:7233` in the `default` namespace |
+| REST and Nexus over HTTP | `127.0.0.1:7243` |
+
+Press Ctrl+C in the first terminal to stop the service. Run `temporal` in the same directory to pick up the saved history. Use `temporal --help` for configuration options.
 
 ## Support matrix
 
-The [backend and deployment matrix](docs/usage.md#support-matrix) covers SQLite, PostgreSQL, MySQL and Cassandra persistence, Elasticsearch and OpenSearch visibility, split roles and cross-cluster replication.
+The [deployment matrix](docs/usage.md#support-matrix) lists persistence options for SQLite, PostgreSQL, MySQL and Cassandra. It also covers Elasticsearch and OpenSearch visibility, running server roles on separate hosts and cross-cluster replication.
 
 ## Configure an embedded server
 

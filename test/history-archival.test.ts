@@ -9,7 +9,10 @@ import {
   type ArchivalStore,
 } from '../src/history/archival-service.js';
 import { ArchiveObjectStoreProviderRegistry, type ArchiveObjectStore } from '../src/history/archive-storage.js';
-import type { RpcError } from '../src/transport/grpc.js';
+import { RpcError } from '../src/transport/grpc.js';
+import { EventType, historyEvent } from '../src/history/events.js';
+import { StoredHistoryArchiver } from '../src/history/history-archival.js';
+import { HistoryReads, type HistoryReadsHost } from '../src/history/workflows/history-reads.js';
 import { parseVisibilityQueryExpression } from '../src/visibility-query.js';
 
 const { ArchivalState } = temporal.api.enums.v1;
@@ -207,4 +210,40 @@ test('archived History is read in bounded pages and a truncated History is rejec
 
   const truncated = archivalService(namespaceWith(), { store: store(10) }).service;
   await assert.rejects(truncated.readArchivedWorkflowHistory(key, 20), /History ended before event 11/);
+});
+
+test('archived CLOSE_EVENT reads the first and last pages for Nexus context and result', async t => {
+  const namespace = namespaceWith();
+  const key = { namespaceId: namespace.id, workflowId: 'receipt', runId: '79ab0d46-2214-48a6-91c4-3770cb751315' };
+  const archiver = new StoredHistoryArchiver(memoryObjectStore());
+  const context = { endpoint: 'settlements', service: 'Report', operation: 'collect' };
+  const events = [
+    historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 'workflowExecutionStartedEventAttributes',
+      { propagatedNexusSerializationContext: context }),
+    ...Array.from({ length: 766 }, (_, i) => historyEvent(i + 2, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+      'workflowExecutionSignaledEventAttributes', { requestId: String(i) })),
+    historyEvent(768, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, 'workflowExecutionCompletedEventAttributes', {}),
+  ];
+  await archiver.archive(key, { ...closedWorkflow(key.workflowId, 0), ...key, nextEventId: 769 }, events);
+  const full = t.mock.method(archiver, 'get');
+  const first = t.mock.method(archiver, 'listHistoryPage');
+  const last = t.mock.method(archiver, 'listHistoryPageReverse');
+  const reads = new HistoryReads({
+    resolveExecutionAsync: async () => { throw new RpcError(status.NOT_FOUND, 'archived'); },
+    getNamespaceAsync: async () => namespace,
+    archival: { archivalEnabled: () => true, historyArchiverForNamespace: () => archiver },
+    key: () => key,
+    historyPageMaxEvents: 1_000,
+    historyPageMaxBytes: 1_000_000,
+    asyncStore: { getWorkflowHistoryChangeVersion: async () => 0 },
+  } as unknown as HistoryReadsHost);
+  const result = await reads.getWorkflowExecutionHistory({
+    namespace: namespace.name, execution: { workflowId: key.workflowId, runId: key.runId },
+    historyEventFilterType: temporal.api.enums.v1.HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT,
+  }) as { history: { events: Array<{ eventId: unknown }> }; propagatedNexusSerializationContext: typeof context };
+  assert.deepEqual(result.history.events.map(event => Number(event.eventId)), [768]);
+  assert.equal(result.propagatedNexusSerializationContext.operation, context.operation);
+  assert.equal(full.mock.callCount(), 0);
+  assert.deepEqual(first.mock.calls.map(call => call.arguments), [[key, 0, 1]]);
+  assert.deepEqual(last.mock.calls.map(call => call.arguments), [[key, 769, 1]]);
 });

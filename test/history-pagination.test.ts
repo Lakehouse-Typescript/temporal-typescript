@@ -214,6 +214,36 @@ test('a history page token from one run is rejected for a different run', async 
     });
   });
 
+test('a forward cursor switches to CLOSE_EVENT after signal retries and still finds the result', async t => {
+  await withDriver('history-signal-receipt', async driver => {
+    const workflowId = 'settled';
+    const runId = await driver.start(workflowId);
+    const execution = { workflowId, runId };
+    for (const receipt of ['9007199254740993', '9007199254740994', '9007199254740995']) {
+      await signal(driver, workflowId, receipt);
+      await signal(driver, workflowId, receipt);
+    }
+    const first = await driver.rpc('getWorkflowExecutionHistory', { execution, maximumPageSize: 2 });
+    assert.deepEqual(pageEventIds(first), [1, 2]);
+    const nextPageToken = tokenOf(first);
+    assert.ok(nextPageToken.length);
+    const task = await driver.pollWorkflowTask(workflowId + '-queue');
+    await driver.completeWorkflowTask(task, [command.completeWorkflow('309.00')]);
+
+    const versions = t.mock.method(driver.harness.store, 'getWorkflowHistoryChangeVersion');
+    const result = await driver.rpc('getWorkflowExecutionHistory', {
+      execution: { workflowId }, nextPageToken, historyEventFilterType: CLOSE_EVENT, waitNewEvent: true,
+    });
+    assert.deepEqual(eventNames(pageEvents(result)), ['WORKFLOW_EXECUTION_COMPLETED']);
+    assert.deepEqual(decodePayloads(pageEvents(result)[0]!.workflowExecutionCompletedEventAttributes.result), ['309.00']);
+    assert.equal(tokenOf(result).length, 0);
+    const rest = await driver.rpc('getWorkflowExecutionHistory', { execution, nextPageToken });
+    assert.deepEqual(pageEventIds(rest), [3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(pageEventIds(result), [8]);
+    assert.equal(versions.mock.callCount(), 0);
+  });
+});
+
 test('the CLOSE_EVENT filter returns only the close event of a closed run and nothing for a running one', async () => {
   await withDriver('history-close-filter', async driver => {
     const runningRunId = await driver.start('still-running');

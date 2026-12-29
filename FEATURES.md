@@ -6,6 +6,7 @@
 
 - Connect Temporal SDK clients and workers over gRPC or embed a server with `startTemporalServer`.
 - Keep workflow history and deliver tasks across restarts, including durable timers, activities and signals.
+- Retry a signal with its original request ID and follow the same run through paged history. Pass a forward page token with `CLOSE_EVENT` to read the terminal result after that cursor. Paged archives fetch the opening context and final result directly.
 
 ## Choose storage and search
 
