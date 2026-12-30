@@ -2,7 +2,7 @@
 
 Run a Temporal-compatible server in Node.js. Your SDK clients start workflows and workers pick up tasks over gRPC. The server saves workflow history in SQLite locally or in a shared database across hosts.
 
-Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npmjs.com/package/temporal-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Storage and deployment guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npmjs.com/package/temporal-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Storage and deployment guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -35,5 +35,11 @@ The [deployment matrix](docs/usage.md#support-matrix) lists persistence options 
 ## Configure an embedded server
 
 Use `startTemporalServer({ config })` to run the service inside a Node.js application. The [embedding guide](docs/embedding.md) covers startup and shutdown.
+
+## Command line
+
+Use `temporal --help` for options and `temporal --version` to check the installed version.
+
+Set `TEMPORAL_ADDRESS` to choose the listener. When you change the port, use the same address for the worker and client so both reach the workflow history you started with.
 
 [Configuration](docs/configuration.md) · [Deployment](docs/deployment.md) · [Operations](docs/operations.md) · [Security](docs/security.md)
