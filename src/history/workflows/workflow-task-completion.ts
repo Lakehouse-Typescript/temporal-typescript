@@ -65,6 +65,7 @@ import {
   WorkflowTaskFailedCause,
   enumSymbolForValue,
   historyState,
+  PendingActivityIndex,
   PendingTimerStartedEventIndex,
   resetWorkflowTaskAttemptCauses,
   timeoutTypeEnumValues,
@@ -699,15 +700,15 @@ export class WorkflowTaskCompletion {
     let protocolHistory: Uint8Array[] | undefined;
     const getProtocolHistory = (): Uint8Array[] =>
       protocolHistory ??= [...currentHistory, ...draft.events];
-    let activityHistoryIndex: WorkflowActivityHistoryIndex | undefined;
-    const getActivityHistoryIndex = (): WorkflowActivityHistoryIndex =>
-      activityHistoryIndex ??= new WorkflowActivityHistoryIndex(getProtocolHistory());
+    let pendingActivities: PendingActivityIndex | undefined;
     const isActivityIdPending = (activityId: string): boolean => {
-      return getActivityHistoryIndex().has(activityId);
+      pendingActivities ??= new PendingActivityIndex(getProtocolHistory());
+      return pendingActivities.has(activityId);
     };
+    let cancellationHistory: WorkflowActivityHistoryIndex | undefined;
     let bufferedActivityCloses: Set<number> | undefined;
     const getActivityCancellationState = async (scheduledEventId: number): Promise<WorkflowActivityCancellationState> => {
-      const index = getActivityHistoryIndex();
+      const index = cancellationHistory ??= new WorkflowActivityHistoryIndex(getProtocolHistory());
       if (!index.hasScheduledEvent(scheduledEventId)) {
         return { scheduled: false, cancelRequested: false, pending: false, isRunning: false };
       }

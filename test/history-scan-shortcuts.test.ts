@@ -15,7 +15,7 @@ import {
 import { taskStartTransactionHistory } from '../src/history/workflows/task-start-history.js';
 import { WorkerRegistry, type WorkerRegistryHost } from '../src/history/workflows/workers.js';
 import {
-  activityScheduledEvent, historyState, latestActivityCancelRequest,
+  activityScheduledEvent, historyState, latestActivityCancelRequest, PendingActivityIndex,
 } from '../src/history/workflows/workflow-service-support.js';
 import { type WorkflowUpdateState, workflowUpdateStateFromHistory } from '../src/history/workflow-update-state.js';
 import { indexWorkflowUpdateHistory } from '../src/history/workflow-update-protocol.js';
@@ -277,4 +277,105 @@ test('a remembered header is returned for its event bytes without parsing', () =
   assert.ok(Object.isFrozen(remembered), 'a shared header cannot be changed by a caller');
   // Other arrays, even with the same bytes, are parsed.
   assert.notEqual(historyEventHeader(event.slice()), remembered);
+});
+
+const scheduleActivity = (eventId: number, activityId: string, session = false) =>
+  historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 'activityTaskScheduledEventAttributes', {
+    activityId, ...(session ? { sessionOptions: { workflowSession: {} } } : {}),
+  }, 1_000);
+const completeActivity = (eventId: number, scheduledEventId: number) =>
+  historyEvent(eventId, EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 'activityTaskCompletedEventAttributes',
+    { scheduledEventId }, 1_000);
+
+test('polling and scheduling skip closed activity payloads across cached History appends', t => {
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const record = {} as WorkflowRecord;
+  const scheduled = scheduleActivity(1, 'reusable', true);
+  const started = historyEvent(2, EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+    'activityTaskStartedEventAttributes', { scheduledEventId: 1 });
+  const outcome = completeActivity(3, 1);
+  const history = [scheduled, started, outcome];
+  for (const event of history) {
+    rememberHistoryEventHeader(event, historyEventHeader(event));
+  }
+  const decode = t.mock.method(temporal.api.history.v1.HistoryEvent, 'decode');
+  assert.ok(workers.workerCanStartWorkflowSessionTask(record, Object.freeze(history)));
+  assert.deepEqual(decode.mock.calls.map(call => call.arguments[0]), [outcome]);
+  decode.mock.resetCalls();
+  const extended = [...history, scheduleActivity(4, 'running')];
+  const index = new PendingActivityIndex(extended);
+  assert.equal(index.has('reusable'), false);
+  assert.equal(index.has('running'), true);
+  assert.ok(workers.workerCanStartWorkflowSessionTask(record, extended));
+  assert.ok(decode.mock.calls.every(call => !history.includes(call.arguments[0] as Uint8Array)));
+});
+
+test('session ownership and duplicate IDs follow the schedule through retries, cancellation and reuse', () => {
+  const { RetryState } = temporal.api.enums.v1;
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const record = { stickyTaskQueue: 'owner' } as WorkflowRecord;
+  const history = [scheduleActivity(2, 'a', true), scheduleActivity(3, 'b', true), scheduleActivity(4, 'ordinary')];
+  const index = new PendingActivityIndex(history);
+  const check = (active: number[], a: boolean, b: boolean) => {
+    assert.equal(index.has('a'), a);
+    assert.equal(index.has('b'), b);
+    assert.equal(index.has('ordinary'), true);
+    assert.deepEqual(workers.workflowSessionActivityScheduledEventIds(history), active);
+    assert.equal(workers.workerCanStartWorkflowSessionTask(record, history), active.length === 0);
+    assert.equal(workers.workerCanStartWorkflowSessionTask(record, history, { workerQueue: 'other' }), active.length === 0);
+    assert.equal(workers.workerCanStartWorkflowSessionTask(record, history, { workerQueue: 'owner' }), true);
+  };
+  check([2, 3], true, true);
+  history.push(
+    historyEvent(5, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED, 'activityTaskFailedEventAttributes',
+      { scheduledEventId: 2, retryState: RetryState.RETRY_STATE_IN_PROGRESS }),
+    historyEvent(6, EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, 'activityTaskTimedOutEventAttributes',
+      { scheduledEventId: 3, retryState: RetryState.RETRY_STATE_IN_PROGRESS }),
+    historyEvent(7, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+      'activityTaskCancelRequestedEventAttributes', { scheduledEventId: 2 }),
+  );
+  check([2, 3], true, true);
+  history.push(historyEvent(8, EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+    'activityTaskCanceledEventAttributes', { scheduledEventId: 2 }));
+  check([3], false, true);
+  history.push(scheduleActivity(9, 'a', true), historyEvent(10, EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+    'activityTaskTimedOutEventAttributes', { scheduledEventId: 3, retryState: RetryState.RETRY_STATE_TIMEOUT }));
+  check([9], true, false);
+  history.push(historyEvent(11, EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED, 'activityTaskFailedEventAttributes',
+    { scheduledEventId: 9, retryState: RetryState.RETRY_STATE_NON_RETRYABLE_FAILURE }));
+  check([], false, false);
+});
+
+test('uncached activity outcome bytes can change between reads', () => {
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const outcome = completeActivity(3, 1);
+  const history = [scheduleActivity(1, 'session', true), scheduleActivity(2, 'other'), outcome];
+  assert.deepEqual(workers.workflowSessionActivityScheduledEventIds(history), []);
+  outcome.set(completeActivity(3, 2));
+  assert.deepEqual(workers.workflowSessionActivityScheduledEventIds(history), [1]);
+});
+
+test('cached pending schedules share only the activity ID and session placement across reads', t => {
+  const pending = scheduleActivity(1, 'charge', true);
+  rememberHistoryEventHeader(pending, historyEventHeader(pending));
+  const decode = t.mock.method(temporal.api.history.v1.HistoryEvent, 'decode');
+  assert.equal(new PendingActivityIndex([pending]).has('charge'), true);
+  assert.deepEqual(new PendingActivityIndex([pending, scheduleActivity(2, 'ship')]).sessionScheduledEventIds(), [1]);
+  assert.equal(decode.mock.calls.filter(call => call.arguments[0] === pending).length, 1);
+  const mutable = scheduleActivity(1, 'a');
+  assert.equal(new PendingActivityIndex([mutable]).has('a'), true);
+  mutable.set(scheduleActivity(1, 'b'));
+  assert.equal(new PendingActivityIndex([mutable]).has('b'), true);
+});
+
+test('a matching queue still requires the session binding to agree on exclusive ownership', () => {
+  const workers = new WorkerRegistry({} as WorkerRegistryHost);
+  const record = { stickyTaskQueue: 'owner' } as WorkflowRecord;
+  const sessionInfo = { workerQueue: 'owner', exclusiveWorker: true };
+  const history = [historyEvent(1, EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+    'workflowExecutionStartedEventAttributes', { inheritedSessionInfo: sessionInfo })];
+  assert.equal(workers.workerCanStartWorkflowSessionTask(record, history, { workerQueue: 'owner' }), false);
+  assert.equal(workers.workerCanStartWorkflowSessionTask(record, history, sessionInfo), true);
+  history.push(historyEvent(2, EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED, 'workflowTaskStartedEventAttributes', {}));
+  assert.equal(workers.workerCanStartWorkflowSessionTask(record, history), true);
 });

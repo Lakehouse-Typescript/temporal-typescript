@@ -500,6 +500,48 @@ export function activityOutcomeAttributes(
     event.activityTaskTimedOutEventAttributes ?? event.activityTaskCanceledEventAttributes ?? undefined;
 }
 
+interface ActivityScheduleIdentity {
+  readonly activityId: string;
+  readonly workflowSession: boolean;
+}
+
+// Only the History cache's immutable bytes can be reused across reads. Never retain decoded inputs or results.
+const rememberedActivitySchedules = new WeakMap<Uint8Array, ActivityScheduleIdentity>();
+const rememberedActivityCloses = new WeakMap<Uint8Array, number | null>();
+
+export function activityScheduleIdentity(data: Uint8Array): ActivityScheduleIdentity {
+  const remembered = rememberedActivitySchedules.get(data);
+  if (remembered) {
+    return remembered;
+  }
+  const attrs = decodeHistoryEvent(data).activityTaskScheduledEventAttributes;
+  const identity = {
+    activityId: String(attrs?.activityId ?? ''),
+    workflowSession: Boolean(attrs?.sessionOptions?.workflowSession),
+  };
+  if (rememberedHeaders.has(data)) {
+    rememberedActivitySchedules.set(data, Object.freeze(identity));
+  }
+  return identity;
+}
+
+/** For an activity outcome, the schedule it closes, or null when another attempt is pending. */
+export function closedActivityScheduledEventId(data: Uint8Array, eventType: number): number | null {
+  const remembered = rememberedActivityCloses.get(data);
+  if (remembered !== undefined) {
+    return remembered;
+  }
+  const attrs = activityOutcomeAttributes(data);
+  const retrying = (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
+    eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) &&
+    attrs?.retryState === temporal.api.enums.v1.RetryState.RETRY_STATE_IN_PROGRESS;
+  const id = retrying ? null : Number(attrs?.scheduledEventId ?? 0);
+  if (rememberedHeaders.has(data)) {
+    rememberedActivityCloses.set(data, id);
+  }
+  return id;
+}
+
 const rememberedSignalRequestIds = new WeakMap<Uint8Array, string>();
 
 /**

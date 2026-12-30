@@ -29,6 +29,8 @@ import type { NativeAsyncEventStore } from '../../persistence/store.js';
 import type { WorkflowExecutionLimits } from '../workflow-task-completion-pagination.js';
 import {
   activityOutcomeAttributes,
+  activityScheduleIdentity,
+  closedActivityScheduledEventId,
   decodeHistoryEvent,
   durationMilliseconds,
   eventAttributes,
@@ -265,10 +267,76 @@ export function latestActivityCancelRequest(
   return undefined;
 }
 
+/**
+ * Scheduling and session routing need only open schedules. Drop closed schedules by event ID before decoding
+ * any inputs. The same command batch can append cancellations and reuse an activity ID between lookups.
+ */
+export class PendingActivityIndex {
+  private readonly schedules = new Map<number, Uint8Array>();
+  private countsById?: Map<string, number>;
+  private processed = 0;
+
+  constructor(private readonly history: readonly Uint8Array[]) {}
+
+  has(activityId: string): boolean {
+    this.advance();
+    if (!this.countsById) {
+      this.countsById = new Map();
+      for (const data of this.schedules.values()) {
+        this.adjustCount(data, 1);
+      }
+    }
+    return this.countsById.has(activityId);
+  }
+
+  sessionScheduledEventIds(): number[] {
+    this.advance();
+    const ids: number[] = [];
+    for (const [id, data] of this.schedules) {
+      if (activityScheduleIdentity(data).workflowSession) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  private adjustCount(data: Uint8Array, delta: 1 | -1): void {
+    if (!this.countsById) {
+      return;
+    }
+    const id = activityScheduleIdentity(data).activityId;
+    const count = (this.countsById.get(id) ?? 0) + delta;
+    if (count === 0) {
+      this.countsById.delete(id);
+    } else {
+      this.countsById.set(id, count);
+    }
+  }
+
+  private advance(): void {
+    for (; this.processed < this.history.length; this.processed++) {
+      const data = this.history[this.processed]!;
+      const { eventId, eventType } = historyEventHeader(data);
+      if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
+        this.schedules.set(eventId, data);
+        this.adjustCount(data, 1);
+      } else if (this.schedules.size && isActivityOutcomeType(eventType)) {
+        const id = closedActivityScheduledEventId(data, eventType);
+        if (id === null) {
+          continue;
+        }
+        const schedule = this.schedules.get(id);
+        if (schedule) {
+          this.schedules.delete(id);
+          this.adjustCount(schedule, -1);
+        }
+      }
+    }
+  }
+}
+
 /** Incrementally indexes scheduled activities, attempts, outcomes, and cancellation state for a workflow history. */
 export class WorkflowActivityHistoryIndex {
-  private readonly activityIdByScheduledEventId = new Map<number, string>();
-  private readonly scheduledEventIdsByActivityId = new Map<string, Set<number>>();
   private readonly scheduledEventIds = new Set<number>();
   private readonly cancelRequestedScheduledEventIds = new Set<number>();
   private readonly entriesByScheduledEventId = new Map<number, WorkflowActivityHistoryEntry[]>();
@@ -287,11 +355,6 @@ export class WorkflowActivityHistoryIndex {
   private processedEventCount = 0;
 
   constructor(private readonly history: readonly Uint8Array[]) {}
-
-  has(activityId: string): boolean {
-    this.processNewEvents();
-    return (this.scheduledEventIdsByActivityId.get(activityId)?.size ?? 0) > 0;
-  }
 
   hasScheduledEvent(scheduledEventId: number): boolean {
     this.processNewEvents();
@@ -442,19 +505,11 @@ export class WorkflowActivityHistoryIndex {
     }
     if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
       const attributes = eventAttributes(data, 'activityTaskScheduledEventAttributes');
-      const activityId = String(attributes?.activityId ?? '');
       const scheduledEventId = historyEventId(data);
       this.scheduledEventsByScheduledEventId.set(scheduledEventId, data);
       if (attributes) this.scheduledAttributesByScheduledEventId.set(scheduledEventId, attributes);
       this.scheduledEventIds.add(scheduledEventId);
       this.appendEntry(scheduledEventId, { kind: 'scheduled' });
-      this.activityIdByScheduledEventId.set(scheduledEventId, activityId);
-      let scheduledEventIds = this.scheduledEventIdsByActivityId.get(activityId);
-      if (!scheduledEventIds) {
-        scheduledEventIds = new Set();
-        this.scheduledEventIdsByActivityId.set(activityId, scheduledEventIds);
-      }
-      scheduledEventIds.add(scheduledEventId);
       return;
     }
     if (eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED) {
@@ -510,15 +565,6 @@ export class WorkflowActivityHistoryIndex {
     if (startedEventId > (this.maximumClosedStartedEventIds.get(scheduledEventId) ?? 0)) {
       this.maximumClosedStartedEventIds.set(scheduledEventId, startedEventId);
     }
-    if ((eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED ||
-      eventType === EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) &&
-      Number(attrs?.retryState ?? RetryState.RETRY_STATE_UNSPECIFIED) === RetryState.RETRY_STATE_IN_PROGRESS) return;
-    const activityId = this.activityIdByScheduledEventId.get(scheduledEventId);
-    if (activityId === undefined) return;
-    this.activityIdByScheduledEventId.delete(scheduledEventId);
-    const scheduledEventIds = this.scheduledEventIdsByActivityId.get(activityId);
-    scheduledEventIds?.delete(scheduledEventId);
-    if (scheduledEventIds?.size === 0) this.scheduledEventIdsByActivityId.delete(activityId);
   }
 
   private appendEntry(scheduledEventId: number, entry: WorkflowActivityHistoryEntry): void {

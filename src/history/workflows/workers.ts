@@ -28,7 +28,6 @@ import {
   type WorkflowRecord,
 } from '../../domain.js';
 import {
-  activityOutcomeAttributes,
   decodeHistoryEvent,
   eventAttributes,
   EventType,
@@ -53,7 +52,7 @@ import {
 import { workerDeploymentPollOptions } from '../deployments/worker-deployment-records.js';
 import { parseVisibilityQueryExpression, VisibilityQueryError } from '../../visibility-query.js';
 import { workflowHistoryShardId } from '../history-shards.js';
-import { RetryState, mergeWorkerConfigLayers, type WorkerConfigLayer } from './workflow-service-support.js';
+import { PendingActivityIndex, mergeWorkerConfigLayers, type WorkerConfigLayer } from './workflow-service-support.js';
 import type { WorkflowServiceHost } from './workflow-service-host.js';
 
 /** Members of TemporalWorkflowService that WorkerRegistry uses; see WorkflowServiceHost. */
@@ -239,46 +238,17 @@ export class WorkerRegistry {
     history: readonly Uint8Array[],
     workerSessionInfo?: SessionInfo,
   ): boolean {
-    let lastStarted: Uint8Array | undefined;
-    let workflowStarted: Uint8Array | undefined;
-    const pendingSessionActivities = new Set<number>();
-    for (const data of history) {
-      const type = historyEventType(data);
-      if (type === EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED) lastStarted = data;
-      if (type === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED && historyEventId(data) === 1) {
-        workflowStarted = data;
-      }
-      if (type === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
-        const attrs = eventAttributes(data, 'activityTaskScheduledEventAttributes');
-        if (attrs?.sessionOptions?.workflowSession) pendingSessionActivities.add(historyEventId(data));
-        continue;
-      }
-      if (type !== EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) continue;
-      const attributes = activityOutcomeAttributes(data);
-      const scheduledEventId = Number(attributes?.scheduledEventId ?? 0);
-      const retryState = Number(attributes?.retryState ?? 0);
-      if (type === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED ||
-        type === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED ||
-        retryState !== RetryState.RETRY_STATE_IN_PROGRESS) pendingSessionActivities.delete(scheduledEventId);
-    }
-    const sessionInfo = lastStarted
-      ? eventAttributes(lastStarted, 'workflowTaskStartedEventAttributes')?.sessionInfo
-      : workflowStarted
-        ? eventAttributes(workflowStarted, 'workflowExecutionStartedEventAttributes')?.inheritedSessionInfo
-        : undefined;
-    const binding = sessionInfo?.workerQueue && record.stickyTaskQueue === sessionInfo.workerQueue
-      ? sessionInfo
-      : undefined;
+    const binding = this.workflowSessionBinding(record, history);
     if (binding && (!workerSessionInfo?.workerQueue ||
       workerSessionInfo.workerQueue !== binding.workerQueue ||
-      Boolean(workerSessionInfo.exclusiveWorker) !== Boolean(binding.exclusiveWorker))) return false;
-    if (pendingSessionActivities.size > 0 &&
-      (!workerSessionInfo?.workerQueue ||
-        record.stickyTaskQueue && workerSessionInfo.workerQueue !== record.stickyTaskQueue)) return false;
-    return true;
+      Boolean(workerSessionInfo.exclusiveWorker) !== Boolean(binding.exclusiveWorker))) {
+      return false;
+    }
+    if (workerSessionInfo?.workerQueue &&
+      (!record.stickyTaskQueue || workerSessionInfo.workerQueue === record.stickyTaskQueue)) {
+      return true;
+    }
+    return this.workflowSessionActivityScheduledEventIds(history).length === 0;
   }
 
   workerCanStartSessionActivity(
@@ -309,26 +279,7 @@ export class WorkerRegistry {
   }
 
   workflowSessionActivityScheduledEventIds(history: readonly Uint8Array[]): number[] {
-    const pending = new Set<number>();
-    for (const data of history) {
-      const type = historyEventType(data);
-      if (type === EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) {
-        const attrs = eventAttributes(data, 'activityTaskScheduledEventAttributes');
-        if (attrs?.sessionOptions?.workflowSession) pending.add(historyEventId(data));
-        continue;
-      }
-      if (type !== EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED &&
-        type !== EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT) continue;
-      const attributes = activityOutcomeAttributes(data);
-      const scheduledEventId = Number(attributes?.scheduledEventId ?? 0);
-      const retryState = Number(attributes?.retryState ?? 0);
-      if (type === EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED ||
-        type === EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED ||
-        retryState !== RetryState.RETRY_STATE_IN_PROGRESS) pending.delete(scheduledEventId);
-    }
-    return [...pending];
+    return new PendingActivityIndex(history).sessionScheduledEventIds();
   }
 
   async sessionWorkerActivityState(
