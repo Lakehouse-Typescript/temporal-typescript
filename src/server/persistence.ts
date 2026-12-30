@@ -142,7 +142,7 @@ export async function openHistoryPersistence(
     : await openDatabase('History', 'sqlite', persistence.databasePath, () => new SQLiteEventStore(
       persistence.databasePath, cluster.name, cluster.initialFailoverVersion,
       cluster.failoverVersionIncrement, matchingTaskOutboxMode, history.shardCount,
-      undefined, undefined, workflowVisibilityOutboxMode, visibility.projectionTarget));
+      undefined, history.shardLeaseMs, workflowVisibilityOutboxMode, visibility.projectionTarget));
   if (sqliteStore) registerCleanup?.(() => sqliteStore.close());
   const usesCassandraPrimary = persistence.driver === 'cassandra' && serviceRole !== 'api' && serviceRole !== 'matching';
   const cassandra = persistence.cassandraHistoryShadowWriteEnabled || usesCassandraPrimary
@@ -161,6 +161,7 @@ export async function openHistoryPersistence(
       cassandra.CassandraPrimaryHistoryRuntime.connect(connection, {
         coordinator: {
           historyShardCount: history.shardCount,
+          leaseMs: history.shardLeaseMs,
           serviceAddress: history.serviceAdvertiseAddress,
           backgroundProcessor: roles.runsBackgroundProcessors,
         },
@@ -177,6 +178,7 @@ export async function openHistoryPersistence(
       initialFailoverVersion: cluster.initialFailoverVersion,
       failoverVersionIncrement: cluster.failoverVersionIncrement,
       historyShardCount: history.shardCount,
+      leaseMs: history.shardLeaseMs,
       matchingTaskOutboxMode: 'enabled' as const,
       workflowVisibilityOutboxMode,
       workflowVisibilityOutboxTarget: visibility.projectionTarget,

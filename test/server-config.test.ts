@@ -74,6 +74,7 @@ test('an empty environment yields the single-process SQLite defaults', () => {
     serviceTarget: '127.0.0.1:7236',
     serviceAdvertiseAddress: '127.0.0.1:7236',
     shardCount: DEFAULT_HISTORY_SHARD_COUNT,
+    shardLeaseMs: 15_000,
     singleSessionWorkers: false,
     multiSessionWorkers: false,
   });
@@ -172,6 +173,7 @@ test('explicit settings override the defaults', () => {
     TEMPORAL_CLUSTER_NAME: ' east ',
     TEMPORAL_CLUSTER_ID: 'cluster-east',
     TEMPORAL_HISTORY_SHARD_COUNT: '16',
+    TEMPORAL_HISTORY_SHARD_LEASE_MS: '4500',
     TEMPORAL_HTTP_PORT: '8443',
     TEMPORAL_HTTP_TLS_CERT_FILE: '/tls/cert.pem',
     TEMPORAL_HTTP_TLS_KEY_FILE: '/tls/key.pem',
@@ -194,6 +196,7 @@ test('explicit settings override the defaults', () => {
   assert.equal(config.cluster.defaultNamespaceName, 'orders');
   assert.equal(config.cluster.regionId, 'us-east-1');
   assert.equal(config.history.shardCount, 16);
+  assert.equal(config.history.shardLeaseMs, 4_500);
   assert.equal(config.http.tlsEnabled, true);
   assert.equal(config.cluster.httpAddress, 'https://127.0.0.1:8443');
   assert.deepEqual(config.http.trustedProxies, ['10.0.0.0/8', '192.168.0.0/16']);
@@ -273,6 +276,8 @@ test('invalid settings stop startup with the variable named', () => {
       'TEMPORAL_MATCHING_DATABASE must be a separate SQLite file from TEMPORAL_DATABASE'],
     [{ TEMPORAL_MATCHING_TARGETS: ' , ' }, 'TEMPORAL_MATCHING_TARGETS must contain at least one host:port address'],
     [{ TEMPORAL_MATCHING_HOST_LEASE_MS: '2999' }, 'TEMPORAL_MATCHING_HOST_LEASE_MS must be an integer of at least 3000'],
+    [{ TEMPORAL_HISTORY_SHARD_LEASE_MS: '2999' }, 'TEMPORAL_HISTORY_SHARD_LEASE_MS must be an integer of at least 3000'],
+    [{ TEMPORAL_HISTORY_SHARD_LEASE_MS: '3000.5' }, 'TEMPORAL_HISTORY_SHARD_LEASE_MS must be an integer of at least 3000'],
     [{ TEMPORAL_HISTORY_SHARD_COUNT: '0' }, /^History shard count must be a positive safe integer/],
     [{ TEMPORAL_WORKFLOW_UPDATE_LIMITS: '{' }, 'TEMPORAL_WORKFLOW_UPDATE_LIMITS must contain valid JSON'],
     [{ TEMPORAL_HTTP_PORT: '70000' }, 'TEMPORAL_HTTP_PORT must be at most 65535'],

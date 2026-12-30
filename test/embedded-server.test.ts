@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import Database from 'better-sqlite3';
 import { nexusCallbackUrl } from '../src/history/nexus/nexus-http.js';
 import { serverEnvironment } from '../src/server/embedded.js';
 import { parseServerConfig } from '../src/server/config.js';
@@ -44,6 +45,16 @@ function configuration(addresses: ServerAddresses, directory: string): TemporalS
   };
 }
 
+function assertShardLease(directory: string, startedAt: number, duration: number): void {
+  const db = new Database(join(directory, 'history.sqlite'), { readonly: true });
+  try {
+    const until = db.prepare<[], number>('SELECT lease_until FROM history_shards WHERE shard_id = 1').pluck().get();
+    assert.ok(typeof until === 'number' && until >= startedAt + duration && until <= Date.now() + duration);
+  } finally {
+    db.close();
+  }
+}
+
 function listen(server: Server, address: string): Promise<void> {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -71,11 +82,14 @@ test('imports and runs independent servers without changing process state', { ti
   try {
     const firstAddresses = await reserveServerAddresses();
     const secondAddresses = await reserveServerAddresses();
-    const firstConfig = configuration(firstAddresses, firstDirectory.path);
-    const secondConfig = configuration(secondAddresses, secondDirectory.path);
+    const firstConfig = { ...configuration(firstAddresses, firstDirectory.path), TEMPORAL_HISTORY_SHARD_LEASE_MS: 3_000 };
+    const secondConfig = { ...configuration(secondAddresses, secondDirectory.path), TEMPORAL_HISTORY_SHARD_LEASE_MS: '30000' };
+    const startedAt = Date.now();
     const owned = await startTemporalServer({ config: firstConfig });
     first = owned;
     second = await startTemporalServer({ config: secondConfig });
+    assertShardLease(firstDirectory.path, startedAt, 3_000);
+    assertShardLease(secondDirectory.path, startedAt, 30_000);
     firstClient = workflowClient(firstAddresses.frontendAddress);
     secondClient = workflowClient(secondAddresses.frontendAddress);
 
@@ -189,6 +203,18 @@ test('embedded listener ports and durations use the CLI representation', () => {
   }
   for (const milliseconds of [999, 1_000.1, 600_001]) {
     assert.throws(() => serverEnvironment({ TEMPORAL_SHUTDOWN_TIMEOUT: { milliseconds } }), TypeError);
+  }
+});
+
+test('embedded lease durations use milliseconds and share CLI validation', () => {
+  const settings = serverEnvironment({ TEMPORAL_HISTORY_SHARD_LEASE_MS: 3_000, TEMPORAL_MATCHING_HOST_LEASE_MS: 5_000 });
+  assert.deepEqual(settings, { TEMPORAL_HISTORY_SHARD_LEASE_MS: '3000', TEMPORAL_MATCHING_HOST_LEASE_MS: '5000' });
+  const config = parseServerConfig(settings);
+  assert.equal(config.history.shardLeaseMs, 3_000);
+  assert.equal(config.matching.hostLeaseMs, 5_000);
+  for (const value of [2_999, 3_000.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => serverEnvironment({ TEMPORAL_HISTORY_SHARD_LEASE_MS: value }), TypeError);
+    assert.throws(() => serverEnvironment({ TEMPORAL_MATCHING_HOST_LEASE_MS: value }), TypeError);
   }
 });
 

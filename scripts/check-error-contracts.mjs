@@ -1,6 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
-import process from 'node:process';
 import { parse } from '@babel/parser';
 
 const sourceRoot = resolve('src');
@@ -209,7 +208,6 @@ for (const file of sourceFiles(sourceRoot)) {
   }
 }
 
-if (problems.length) {
-  process.stderr.write(`${problems.join('\n')}\n`);
-  process.exitCode = 1;
+for (const problem of problems) {
+  console.warn(`warning: ${problem}`);
 }

@@ -34,6 +34,7 @@ const configurableSettings = [
   'TEMPORAL_METRICS_ENABLED', 'TEMPORAL_METRICS_HOST', 'TEMPORAL_METRICS_PORT', 'TEMPORAL_METRICS_BEARER_TOKEN',
   'TEMPORAL_PERSISTENCE_DRIVER', 'TEMPORAL_DATABASE', 'TEMPORAL_DATABASE_URL',
   'TEMPORAL_MATCHING_PERSISTENCE_DRIVER', 'TEMPORAL_MATCHING_DATABASE', 'TEMPORAL_MATCHING_DATABASE_URL',
+  'TEMPORAL_HISTORY_SHARD_LEASE_MS', 'TEMPORAL_MATCHING_HOST_LEASE_MS',
   'TEMPORAL_CLUSTER_NAME', 'TEMPORAL_CLUSTER_ADDRESS', 'TEMPORAL_CLUSTER_HTTP_ADDRESS',
   'TEMPORAL_NEXUS_CALLBACK_URL', 'TEMPORAL_VERSION_CHECK_DISABLED', 'TEMPORAL_SHUTDOWN_TIMEOUT',
   'TEMPORAL_DYNAMIC_CONFIG_FILE_PATH', 'TEMPORAL_CHASM_MODULES',
@@ -42,7 +43,7 @@ const configurableSettings = [
 /** Per-instance overrides for listener, persistence, and server settings. */
 export type TemporalServerConfig = {
   readonly [Key in (typeof configurableSettings)[number]]?: string | undefined |
-    (Key extends `${string}_PORT` ? number
+    (Key extends `${string}_PORT` | `${string}_LEASE_MS` ? number
       : Key extends 'TEMPORAL_SHUTDOWN_TIMEOUT' ? { readonly milliseconds: number }
       : Key extends 'TEMPORAL_METRICS_ENABLED' | 'TEMPORAL_VERSION_CHECK_DISABLED' ? boolean
       : Key extends 'TEMPORAL_MATCHING_TARGETS' | 'TEMPORAL_CHASM_MODULES' ? readonly string[]
@@ -67,6 +68,8 @@ export function serverEnvironment(config: TemporalServerConfig): Record<string, 
       }
       settings[key] = value.map(item => item.trim()).join(',');
     } else if (key.endsWith('_PORT') && typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535) {
+      settings[key] = String(value);
+    } else if (key.endsWith('_LEASE_MS') && typeof value === 'number' && Number.isSafeInteger(value) && value >= 3_000) {
       settings[key] = String(value);
     } else if (key === 'TEMPORAL_SHUTDOWN_TIMEOUT' && value && typeof value === 'object' && 'milliseconds' in value &&
         Number.isSafeInteger(value.milliseconds) && value.milliseconds >= 1_000 && value.milliseconds <= 600_000) {

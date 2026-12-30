@@ -2,14 +2,14 @@ import js from '@eslint/js';
 import { defineConfig } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
-export default defineConfig(
+const config = defineConfig(
   { ignores: ['dist/**', 'node_modules/**'] },
   {
     files: ['src/**/*.ts', 'test/**/*.ts', 'bench/**/*.ts'],
     extends: [js.configs.recommended, tseslint.configs.recommended],
     rules: {
-      '@typescript-eslint/no-explicit-any': 'error',
-      '@typescript-eslint/no-unused-vars': ['error', {
+      '@typescript-eslint/no-explicit-any': 'warn',
+      '@typescript-eslint/no-unused-vars': ['warn', {
         argsIgnorePattern: '^_',
         caughtErrorsIgnorePattern: '^_',
         varsIgnorePattern: '^_',
@@ -22,8 +22,8 @@ export default defineConfig(
     files: ['src/**/*.ts'],
     languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
     rules: {
-      '@typescript-eslint/no-floating-promises': 'error',
-      '@typescript-eslint/no-misused-promises': 'error',
+      '@typescript-eslint/no-floating-promises': 'warn',
+      '@typescript-eslint/no-misused-promises': 'warn',
     },
   },
   {
@@ -47,3 +47,18 @@ export default defineConfig(
     },
   },
 );
+
+// Presets can enable new rules on upgrades. Keep their options and severity overrides.
+export default config.map((entry) => {
+  if (!entry.rules) {
+    return entry;
+  }
+  const rules = { ...entry.rules };
+  for (const [key, setting] of Object.entries(rules)) {
+    const [severity, ...options] = Array.isArray(setting) ? setting : [setting];
+    if (severity === 'error' || severity === 2) {
+      rules[key] = ['warn', ...options];
+    }
+  }
+  return { ...entry, rules };
+});

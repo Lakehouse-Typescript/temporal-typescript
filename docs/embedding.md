@@ -33,6 +33,8 @@ The optional `config` object supplies per-instance overrides using the setting n
 
 The server uses the usual CLI defaults for omitted settings. When running multiple instances, give each one distinct listener addresses and persistence locations. The Nexus callback base defaults to each instance's advertised cluster HTTP address and can be set with `TEMPORAL_NEXUS_CALLBACK_URL`.
 
+Each instance can set `TEMPORAL_HISTORY_SHARD_LEASE_MS` and `TEMPORAL_MATCHING_HOST_LEASE_MS` as a number or string in milliseconds. Both default to `15000` and accept integers from `3000` upwards. Shorter leases let another process take ownership sooner after a crash and increase renewal frequency. The matching host setting applies to PostgreSQL, MySQL and Cassandra.
+
 ## Lifecycle
 
 Importing the package leaves the process running as usual. Starting a server binds its configured network listeners and logs through the host's console. The API leaves process environment variables, console methods, and signal handlers unchanged.

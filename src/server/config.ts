@@ -95,6 +95,7 @@ export interface HistoryConfig {
   serviceTarget: string;
   serviceAdvertiseAddress: string;
   shardCount: number;
+  shardLeaseMs: number;
   workflowUpdateLimitProvider: WorkflowUpdateLimitProvider;
   /** TEMPORAL_ENABLE_SINGLE_SESSION_WORKERS */
   singleSessionWorkers: boolean;
@@ -183,6 +184,14 @@ function requireSqlDatabaseUrl(setting: string, url: string | undefined): void {
   if (scheme && !/^(?:postgres|postgresql|socket|mysql2?)$/i.test(scheme)) {
     throw new Error(`${setting} must be a PostgreSQL or MySQL connection string, not ${scheme}://`);
   }
+}
+
+function leaseDurationMs(env: Environment, setting: 'TEMPORAL_HISTORY_SHARD_LEASE_MS' | 'TEMPORAL_MATCHING_HOST_LEASE_MS'): number {
+  const value = Number(env[setting] ?? 15_000);
+  if (!Number.isSafeInteger(value) || value < 3_000) {
+    throw new Error(`${setting} must be an integer of at least 3000`);
+  }
+  return value;
 }
 
 /** Reads and validates the server settings; throws on the first invalid value. */
@@ -309,10 +318,7 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
     host.hostname() + '-' + host.pid + '-' + host.randomUUID();
   const matchingServiceAdvertiseAddress = env.TEMPORAL_MATCHING_SERVICE_ADVERTISE_ADDRESS?.trim() ||
     matchingAddress.replace(/^0\.0\.0\.0:/, host.hostname() + ':');
-  const matchingHostLeaseMs = Number(env.TEMPORAL_MATCHING_HOST_LEASE_MS ?? 15_000);
-  if (!Number.isSafeInteger(matchingHostLeaseMs) || matchingHostLeaseMs < 3_000) {
-    throw new Error('TEMPORAL_MATCHING_HOST_LEASE_MS must be an integer of at least 3000');
-  }
+  const matchingHostLeaseMs = leaseDurationMs(env, 'TEMPORAL_MATCHING_HOST_LEASE_MS');
   const historyAddress = env.TEMPORAL_HISTORY_ADDRESS ?? '127.0.0.1:7234';
   const historyTarget = env.TEMPORAL_HISTORY_TARGET ?? (serviceRole === 'all'
     ? historyAddress.replace(/^0\.0\.0\.0:/, '127.0.0.1:')
@@ -329,6 +335,7 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
   const failoverVersionIncrement = Number(env.TEMPORAL_FAILOVER_VERSION_INCREMENT ?? 1);
   const historyShardCount = Number(env.TEMPORAL_HISTORY_SHARD_COUNT ?? DEFAULT_HISTORY_SHARD_COUNT);
   validateHistoryShardCount(historyShardCount);
+  const historyShardLeaseMs = leaseDurationMs(env, 'TEMPORAL_HISTORY_SHARD_LEASE_MS');
   const workflowUpdateLimitProvider = workflowUpdateLimitProviderFromJson(env.TEMPORAL_WORKFLOW_UPDATE_LIMITS);
   const namespaceDeleteDelayMs = Number(env.TEMPORAL_NAMESPACE_DELETE_DELAY_MS ?? 0);
   // Settings read where they are used: a malformed one stops the server here rather than falling back later.
@@ -456,6 +463,7 @@ export function parseServerConfig(env: Environment, host: HostIdentity = process
       serviceTarget: historyServiceTarget,
       serviceAdvertiseAddress: historyServiceAdvertiseAddress,
       shardCount: historyShardCount,
+      shardLeaseMs: historyShardLeaseMs,
       workflowUpdateLimitProvider,
       singleSessionWorkers: envBoolean('TEMPORAL_ENABLE_SINGLE_SESSION_WORKERS', false, env),
       multiSessionWorkers: envBoolean('TEMPORAL_ENABLE_MULTI_SESSION_WORKERS', false, env),
