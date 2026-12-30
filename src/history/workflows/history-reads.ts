@@ -191,6 +191,18 @@ export class HistoryReads {
       pageData = this.boundedHistoryPage(ordered, 0, pageSize);
       hasMore = ordered.length > pageData.length;
     };
+    const refreshForPoll = async (): Promise<void> => {
+      const refreshed = await this.host.asyncStore.getWorkflow(key);
+      if (!refreshed) {
+        throw new RpcError(status.NOT_FOUND, 'Workflow execution was deleted while waiting for history');
+      }
+      record = refreshed;
+    };
+    // CLOSE_EVENT decides whether to read the last event from the execution status.
+    // Recheck after subscribing so a completion during lookup cannot be missed.
+    if (closeOnly && historyChangeVersion !== undefined && !signal?.aborted) {
+      await refreshForPoll();
+    }
     await readHistoryPage();
     if (historyChangeVersion !== undefined && !pageData.length) {
       const deadline = monotonicNow() + this.host.pollTimeoutMs;
@@ -199,9 +211,7 @@ export class HistoryReads {
           Math.min(1_000, deadline - monotonicNow()), signal);
         if (signal?.aborted) break;
         historyChangeVersion = await this.host.asyncStore.getWorkflowHistoryChangeVersion(key);
-        const refreshed = await this.host.asyncStore.getWorkflow(key);
-        if (!refreshed) throw new RpcError(status.NOT_FOUND, 'Workflow execution was deleted while waiting for history');
-        record = refreshed;
+        await refreshForPoll();
         await readHistoryPage();
       }
     }

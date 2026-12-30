@@ -11,7 +11,9 @@ import { TemporalWorkflowService } from '../src/history/workflow-service.js';
 import { asyncifySQLiteEventStore, SQLiteEventStore } from '../src/persistence/sqlite-store.js';
 import { workflowServiceDefinition } from '../src/transport/proto-service.js';
 import { startControlPlaneHarness } from './support/control-plane-harness.js';
-import type { InProcessService, RpcResponse } from './support/in-process-service.js';
+import {
+  interposeOnce, startInProcessService, type InProcessService, type RpcResponse,
+} from './support/in-process-service.js';
 import {
   command,
   decodePayload,
@@ -306,6 +308,31 @@ test('a long poll that reaches the end of a running history returns a token that
       }
     });
   });
+
+test('a completion between execution lookup and subscribing to CLOSE_EVENT needs no polling interval', async t => {
+  const namespace = 'history-close-race';
+  let armed = false;
+  const harness = await startInProcessService(interposeOnce(
+    'getWorkflowHistoryChangeVersion', () => armed,
+    async () => driver.completeWorkflowTask(task, [command.completeWorkflow('orders-ready')]),
+  ), { pollTimeoutMs: 2_000 });
+  t.after(() => harness.close());
+  await registerNamespace(harness, namespace);
+  const driver = new WorkflowDriver(harness, namespace);
+  const workflowId = 'warehouse-export';
+  const runId = await driver.start(workflowId);
+  const task = await driver.pollWorkflowTask(workflowId + '-queue');
+  const waits = t.mock.method(harness.store, 'waitForWorkflowHistoryChange');
+  armed = true;
+
+  const result = await driver.rpc('getWorkflowExecutionHistory', {
+    execution: { workflowId, runId }, waitNewEvent: true, historyEventFilterType: CLOSE_EVENT,
+  });
+  assert.deepEqual(eventNames(pageEvents(result)), ['WORKFLOW_EXECUTION_COMPLETED']);
+  assert.deepEqual(decodePayloads(pageEvents(result)[0]!.workflowExecutionCompletedEventAttributes.result), ['orders-ready']);
+  assert.equal(tokenOf(result).length, 0);
+  assert.equal(waits.mock.callCount(), 0);
+});
 
 test('a CLOSE_EVENT long poll waits for the run to close; long polls of a closed run return immediately', async () => {
   await withLongPollDriver('history-close-long-poll', 3_000, async driver => {
