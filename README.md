@@ -2,7 +2,7 @@
 
 Run a Temporal-compatible server in Node.js. Your SDK clients start workflows and workers pick up tasks over gRPC. The server saves workflow history in SQLite locally or in a shared database across hosts.
 
-Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npmjs.com/package/temporal-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Storage and deployment guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npmjs.com/package/temporal-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/temporal-typescript/blob/main/FEATURES.md) · [Storage and deployment guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -43,3 +43,15 @@ Use `temporal --help` for options and `temporal --version` to check the installe
 Set `TEMPORAL_ADDRESS` to choose the listener. When you change the port, use the same address for the worker and client so both reach the workflow history you started with.
 
 [Configuration](docs/configuration.md) · [Deployment](docs/deployment.md) · [Operations](docs/operations.md) · [Security](docs/security.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `temporal` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/temporal" --version
+```

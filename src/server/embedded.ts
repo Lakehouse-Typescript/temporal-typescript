@@ -91,7 +91,9 @@ export interface TemporalServer {
   close(): Promise<void>;
 }
 
-export async function startTemporalServer(options: TemporalServerOptions = {}): Promise<TemporalServer & AsyncDisposable> {
+export type RunningTemporalServer = TemporalServer & AsyncDisposable;
+
+export async function startTemporalServer(options: TemporalServerOptions = {}): Promise<RunningTemporalServer> {
   const environment = { ...process.env, ...serverEnvironment(options.config ?? {}) };
   const resources = new StartupResources();
   let shutdown: (() => Promise<void>) | undefined;
