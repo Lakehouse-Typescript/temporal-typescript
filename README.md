@@ -28,6 +28,89 @@ When the health check returns `{"status":"SERVING"}`, connect your client or wor
 
 Press Ctrl+C in the first terminal to stop the service. Run `temporal` in the same directory to pick up the saved history. Use `temporal --help` for configuration options.
 
+## Run your first workflow
+
+Keep the server running. In your application directory install the SDK packages.
+
+```sh
+npm install @temporalio/client @temporalio/worker @temporalio/workflow
+```
+
+Save the workflow as `workflows.cjs`.
+
+```js
+exports.greet = async name => 'Hello, ' + name;
+```
+
+Save the worker and client as `run.cjs`. Run `node run.cjs` to print `Hello, Ada`. The worker stops when the workflow finishes.
+
+```js
+const { Worker } = require('@temporalio/worker');
+const { Client, Connection } = require('@temporalio/client');
+
+async function main() {
+  const taskQueue = 'hello';
+  const worker = await Worker.create({ workflowsPath: require.resolve('./workflows.cjs'), taskQueue });
+  const connection = await Connection.connect();
+  try {
+    const client = new Client({ connection });
+    const result = await worker.runUntil(() => client.workflow.execute('greet', {
+      taskQueue, workflowId: crypto.randomUUID(), args: ['Ada'],
+    }));
+    console.log(result);
+  } finally {
+    await connection.close();
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
+```
+
+## Run two embedded servers
+
+Each instance uses its own SQLite database and loopback ports. The service role selects which listeners start. These are the default ports.
+
+| Listener | Setting | Port |
+| --- | --- | --- |
+| SDK frontend | TEMPORAL_ADDRESS | 7233 |
+| History | TEMPORAL_HISTORY_ADDRESS | 7234 |
+| Matching | TEMPORAL_MATCHING_ADDRESS | 7235 |
+| Internal history API | TEMPORAL_HISTORY_SERVICE_ADDRESS | 7236 |
+| Admin | TEMPORAL_ADMIN_ADDRESS | 7237 |
+| REST and Nexus | TEMPORAL_HTTP_PORT | 7243 |
+| Service health | TEMPORAL_HEALTH_PORT | 7260 |
+| Matching role health | TEMPORAL_MATCHING_HEALTH_PORT | 7261 |
+| Prometheus | TEMPORAL_METRICS_PORT | 9090 |
+
+Install `temporal-typescript` locally and save this example as `servers.mjs`.
+
+```js
+import { startTemporalServer } from 'temporal-typescript';
+
+function config(base) {
+  const address = n => '127.0.0.1:' + (base + n);
+  return {
+    TEMPORAL_DATABASE: `./history-${base}.sqlite`,
+    TEMPORAL_ADDRESS: address(0),
+    TEMPORAL_HISTORY_ADDRESS: address(1),
+    TEMPORAL_MATCHING_ADDRESS: address(2),
+    TEMPORAL_HISTORY_SERVICE_ADDRESS: address(3),
+    TEMPORAL_ADMIN_ADDRESS: address(4),
+    TEMPORAL_HTTP_PORT: base + 5,
+    TEMPORAL_HEALTH_PORT: base + 6,
+    TEMPORAL_MATCHING_HEALTH_PORT: base + 7,
+    TEMPORAL_METRICS_PORT: base + 8,
+  };
+}
+
+const servers = [];
+try {
+  for (const base of [8100, 8200]) servers.push(await startTemporalServer({ config: config(base) }));
+  await new Promise(resolve => process.once('SIGINT', resolve));
+} finally {
+  await Promise.all(servers.map(server => server.close()));
+}
+```
+
 ## Support matrix
 
 The [deployment matrix](docs/usage.md#support-matrix) lists persistence options for SQLite, PostgreSQL, MySQL and Cassandra. It also covers Elasticsearch and OpenSearch visibility, running server roles on separate hosts and cross-cluster replication.
