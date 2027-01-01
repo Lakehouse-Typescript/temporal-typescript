@@ -35,7 +35,7 @@ After the API role authenticates a caller, it forwards the caller's identity to 
 
 ## Authentication failures and rate limits
 
-Failed authentications are limited per credential fingerprint, with the peer host as a fallback when a request carries no recognized credential header (`TEMPORAL_AUTH_MAX_FAILURES_PER_MINUTE`). The `caller-type: operator` priority hint is honored only for an authenticated caller with an admin role. Namespace rate-limit buckets are bounded, with least-recently-used eviction.
+The server rate-limits authentication errors by credential fingerprint and falls back to the peer host for requests that omit a recognized credential header (`TEMPORAL_AUTH_MAX_FAILURES_PER_MINUTE`). The `caller-type: operator` priority hint is honored only for an authenticated caller with an admin role. Namespace rate-limit buckets are bounded, with least-recently-used eviction.
 
 The HTTP ingress caps concurrent REST/JSON and Nexus dispatch requests per process with `TEMPORAL_HTTP_MAX_CONCURRENT_REQUESTS`. Inbound HTTP bodies share the process-wide `TEMPORAL_HTTP_MAX_IN_FLIGHT_BODY_BYTES` budget. Nexus completion callbacks also have their own process-wide request cap (`TEMPORAL_NEXUS_CALLBACK_MAX_CONCURRENT_REQUESTS`) and per-namespace rate limit. When a concurrency or body-byte budget is full, the ingress responds with HTTP 503 and a retry hint. An individual body can use its route's configured size limit while it is the only body holding the budget.
 
