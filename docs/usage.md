@@ -1,6 +1,8 @@
 # Temporal TypeScript — Storage and deployment guide
 
-[Project and setup](../README.md)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Check server readiness](#check-server-readiness) · [Support matrix](#support-matrix) · [Server defaults and configuration](#server-defaults-and-configuration) · [Configure an embedded server](#configure-an-embedded-server) · [Documentation](#documentation) · [Check error types](#check-error-types) · [Development](#development)
 
 ## Check server readiness
 
@@ -30,7 +32,7 @@ JS
 
 For Node.js tests and applications, the [programmatic API](embedding.md) starts and closes the service in the current process.
 
-To use PostgreSQL or MySQL instead of SQLite, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
+To connect to PostgreSQL or MySQL, set `TEMPORAL_DATABASE_URL`, for example `postgres://user:password@host:5432/temporal` or `mysql://user:password@host:3306/temporal`. The schema is created on first start.
 
 For negated Visibility filters (`!=`, `NOT IN`, `NOT STARTS_WITH`, `NOT (...)`), each backend has its own rule for absent attributes.
 

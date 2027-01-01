@@ -1,5 +1,7 @@
 # Configuration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 The server is configured with environment variables, read at startup, and with a Temporal-format dynamic configuration file for settings that change at runtime (see [dynamic-config.md](dynamic-config.md)). Security-related settings are described in [security.md](security.md).
 
 The server validates supplied values before startup. Defaults apply to omitted variables. For a malformed or out-of-range value the process exits with code 1 and names the variable in a single diagnostic line, `Invalid configuration: <message>`. Set `TEMPORAL_LOG_FORMAT=json` for a JSON line.

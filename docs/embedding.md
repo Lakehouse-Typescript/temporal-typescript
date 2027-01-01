@@ -1,5 +1,7 @@
 # Programmatic server
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Use the package entry point to run a Temporal server inside a Node.js process. The returned handle owns the listeners, background processors, and persistence connections.
 
 ```js

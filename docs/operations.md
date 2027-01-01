@@ -1,5 +1,9 @@
 # Operations
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Health checks](#health-checks) · [Recover an Activity after a payment succeeds](#recover-an-activity-after-a-payment-succeeds) · [Metrics](#metrics) · [Logs](#logs) · [Shutdown](#shutdown) · [Install the core server and choose optional drivers](#install-the-core-server-and-choose-optional-drivers) · [Upgrades and schema changes](#upgrades-and-schema-changes) · [Backups](#backups) · [Capacity notes](#capacity-notes)
+
 ## Health checks
 
 | Endpoint | Default | Meaning |
@@ -114,9 +118,16 @@ On `SIGTERM` or `SIGINT` the server:
 
 If a step fails, the process exits with code `1`. When `TEMPORAL_SHUTDOWN_TIMEOUT` expires (default 30 s), the server force-stops remaining work, then gives clients and stores up to five additional seconds to close before exiting with code `1`. Set the orchestrator's termination grace period to more than this timeout plus five seconds, with a little margin for scheduling.
 
-## Installing without cloud SDKs
+<a id="installing-without-cloud-sdks"></a>
 
-`npm install --omit=optional` (or `npm ci --omit=optional`) leaves out the AWS and Google Cloud SDKs and `cassandra-driver`. The server starts and runs normally on SQLite, PostgreSQL, or MySQL; only `s3://` or `gs://` archival and the AWS and Google Cloud worker compute providers need the SDKs, and each fails with `MissingOptionalPackageError` naming the package when used without it. A configuration that uses Cassandra (`TEMPORAL_PERSISTENCE_DRIVER=cassandra`, `TEMPORAL_MATCHING_PERSISTENCE_DRIVER=cassandra`, or `TEMPORAL_CASSANDRA_HISTORY_SHADOW_WRITE`) stops at startup with the same error. `test/optional-cloud-sdks.test.ts` runs the server with every optional package blocked to keep this true.
+## Install the core server and choose optional drivers
+
+For SQLite, PostgreSQL or MySQL, run `npm install --omit=optional` or `npm ci --omit=optional`. This installs the core server and leaves the AWS SDK, Google Cloud SDK and `cassandra-driver` optional.
+
+- Install the matching cloud SDK for `s3://` or `gs://` archival and for AWS or Google Cloud worker compute. If a feature needs an additional package, `MissingOptionalPackageError` names it when you use that feature.
+- Install `cassandra-driver` before starting a server with `TEMPORAL_PERSISTENCE_DRIVER=cassandra`, `TEMPORAL_MATCHING_PERSISTENCE_DRIVER=cassandra` or `TEMPORAL_CASSANDRA_HISTORY_SHADOW_WRITE`. Startup stops with the same error if the driver is absent.
+
+`test/optional-cloud-sdks.test.ts` verifies the core installation with every optional package blocked.
 
 ## Upgrades and schema changes
 

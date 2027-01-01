@@ -6,7 +6,7 @@ Node.js `^22.14.0 || >=23.6.0` · [`temporal-typescript` on npm](https://www.npm
 
 ## Quick start
 
-Install the CLI, then run `temporal` in a fresh directory. The server creates `temporal.sqlite` there to keep your workflow history.
+Start a local server for [your first workflow](#run-your-first-workflow). Install the CLI, then run `temporal` in a fresh directory. The server creates `temporal.sqlite` there to keep your workflow history.
 
 ```sh
 npm install --global temporal-typescript
@@ -121,7 +121,7 @@ Use `startTemporalServer({ config })` to run the service inside a Node.js applic
 
 ## Command line
 
-Use `temporal --help` for options and `temporal --version` to check the installed version.
+Run `temporal --help` to see available options. Run `temporal --version` to check the installed version.
 
 Set `TEMPORAL_ADDRESS` to choose the listener. When you change the port, use the same address for the worker and client so both reach the workflow history you started with.
 
@@ -129,7 +129,18 @@ Set `TEMPORAL_ADDRESS` to choose the listener. When you change the port, use the
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `temporal` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `temporal`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `temporal` from that project.
 
 ```sh
 npm install

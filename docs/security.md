@@ -1,5 +1,9 @@
 # Security
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Threat model](#threat-model) · [Network exposure](#network-exposure) · [Internal identity](#internal-identity) · [Authentication failures and rate limits](#authentication-failures-and-rate-limits) · [Outbound requests](#outbound-requests) · [Archival destinations](#archival-destinations) · [Cross-cluster replication](#cross-cluster-replication) · [Worker compute providers](#worker-compute-providers) · [Reporting a vulnerability](#reporting-a-vulnerability) · [RPC authorization](#rpc-authorization)
+
 This page describes who the server trusts, which boundary enforces each trust decision, and what an operator must configure before exposing it beyond loopback.
 
 ## Threat model

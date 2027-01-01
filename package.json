@@ -44,6 +44,7 @@
     "node": "^22.14.0 || >=23.6.0"
   },
   "scripts": {
+    "cli": "node bin/temporal-typescript.js",
     "dev": "tsx src/server.ts",
     "build": "tsc -p tsconfig.json",
     "lint": "node scripts/lint.mjs && npm run lint:eslint && npm run lint:errors",

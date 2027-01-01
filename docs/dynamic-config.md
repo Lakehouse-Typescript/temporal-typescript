@@ -1,5 +1,7 @@
 # Dynamic configuration and feature behavior
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Namespace-scoped and global settings read from the YAML file named by `TEMPORAL_DYNAMIC_CONFIG_FILE_PATH`, with the behavior each one controls.
 
 `system.enableCrossNamespaceCommands` enables child workflow starts, external signals, and external cancellation across Namespaces. It defaults to false. Global Namespaces must share a single replication cluster with the source Namespace for these commands.

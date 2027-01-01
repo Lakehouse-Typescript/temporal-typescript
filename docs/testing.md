@@ -1,5 +1,9 @@
 # Testing
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Suites](#suites) · [End-to-end suite](#end-to-end-suite) · [TypeScript SDK interoperability](#typescript-sdk-interoperability) · [In-process service tests](#in-process-service-tests) · [Cassandra](#cassandra) · [Search Visibility and distributed deployments](#search-visibility-and-distributed-deployments) · [Benchmarks](#benchmarks) · [Writing tests](#writing-tests)
+
 ## Suites
 
 | Command | What runs | Needs |

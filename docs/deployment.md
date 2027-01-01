@@ -1,5 +1,7 @@
 # Deployment
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 How the server roles fit together, how to run them as separate processes, and how to choose persistence, Visibility, and Matching backends. See [architecture.md](architecture.md) for the internals and [operations.md](operations.md) for running it.
 
 ## Roles and backends

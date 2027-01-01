@@ -1,5 +1,7 @@
 # Architecture
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 This server reimplements Temporal's services in TypeScript. It can run as one process (the `all` role) or as separate API, History, Matching, and Worker processes sharing a database.
 
 ## Components
