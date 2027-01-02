@@ -1,4 +1,4 @@
-# Temporal TypeScript
+# Temporal TypeScript - Host a durable workflow server in Node.js
 
 Run a Temporal-compatible server in Node.js. Your SDK clients start workflows and workers pick up tasks over gRPC. The server saves workflow history in SQLite locally or in a shared database across hosts.
 

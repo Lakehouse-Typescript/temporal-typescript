@@ -164,43 +164,15 @@ import { WorkflowWriteSerializer } from './workflow-write-serializer.js';
 import { HistoryReadCache, historyReadCacheMaxBytesFromEnvironment } from './history-read-cache.js';
 import { taskStartTransactionHistoryView as readTaskStartHistoryView } from './workflows/task-start-history.js';
 import type { WorkflowTaskHistorySummary } from './events.js';
+import {
+  type ChildWorkflowStartSource,
+  type InternalWorkflowSource,
+  internalWorkflowSource,
+} from './workflow-source.js';
 
 // Re-exported for existing importers of this module (server.ts validates callback tokens with it).
 export { validateNexusCompletionTokenRequestId } from './nexus/nexus-history.js';
 export type { NexusHttpResponse } from './nexus/nexus-http.js';
-
-type ChildWorkflowStartSource = NonNullable<Parameters<WorkflowStarts['startWorkflowExecution']>[2]>;
-interface InternalWorkflowSource {
-  parent?: ChildWorkflowStartSource;
-  external?: ExternalWorkflowRequestSource;
-  childClose?: { child: WorkflowKey; initiatedEventId: number; firstExecutionRunId: string };
-}
-
-function internalWorkflowSource(metadata: Metadata | undefined, trusted: boolean): InternalWorkflowSource | undefined {
-  const value = trusted ? metadata?.get(internalWorkflowSourceMetadataKey)[0] : undefined;
-  if (typeof value !== 'string' || !value) return undefined;
-  try {
-    const bytes = Buffer.from(value, 'base64url');
-    if (bytes.toString('base64url') !== value) throw new Error('Invalid encoding');
-    const source = JSON.parse(bytes.toString('utf8')) as InternalWorkflowSource;
-    const parent = source.parent;
-    const external = source.external;
-    const childClose = source.childClose;
-    if (parent && (!parent.namespaceId || !parent.namespace || !parent.workflowId || !parent.runId ||
-      !Number.isSafeInteger(parent.initiatedEventId) || parent.initiatedEventId <= 0)) throw new Error('Invalid parent');
-    if (external && (!external.externalWorkflowExecution?.workflowId || !external.externalWorkflowExecution.runId)) {
-      throw new Error('Invalid external source');
-    }
-    if (childClose && (!childClose.child?.namespaceId || !childClose.child.workflowId || !childClose.child.runId ||
-      !childClose.firstExecutionRunId || !Number.isSafeInteger(childClose.initiatedEventId) || childClose.initiatedEventId <= 0)) {
-      throw new Error('Invalid child close');
-    }
-    if (!parent && !external && !childClose) throw new Error('Missing source');
-    return source;
-  } catch {
-    throw new RpcError(status.INVALID_ARGUMENT, 'Invalid internal workflow source');
-  }
-}
 
 /**
  * Settings and collaborators of a {@link TemporalWorkflowService}. Each is optional; the defaults suit a single-process
@@ -1773,8 +1745,6 @@ export class TemporalWorkflowService {
     return this.versioningDispatch.workflowVersioningInheritance(sourceWorkflow, history, taskQueue, transition, initialVersioningBehavior, targetNamespaceId);
   }
 
-
-
   private workflowTaskDispatchRevisionNumberAsync(
     namespaceId: string,
     workflow: WorkflowRecord,
@@ -2350,7 +2320,6 @@ export class TemporalWorkflowService {
   private activityRetryStateAfter(history: Uint8Array[], scheduledEventId: number, afterEventId = 0): number | undefined {
     return this.activityState.activityRetryStateAfter(history, scheduledEventId, afterEventId);
   }
-
 
   private activityOptionsForAsync(
     record: WorkflowRecord,
